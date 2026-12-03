@@ -22,6 +22,7 @@ use std::thread::JoinHandle;
 use log::debug;
 use log::warn;
 use nix::sched::CpuSet;
+use nix::sched::sched_getaffinity;
 use nix::sched::sched_setaffinity;
 use nix::unistd::Pid;
 use nix::unistd::SysconfVar;
@@ -82,7 +83,7 @@ impl RingSet {
         if entries > IORING_MAX_ENTRIES {
             return Err(io::Error::other(format!(
                 "{largest} queues x depth {depth} exceed the {IORING_MAX_ENTRIES} entries an \
-                 io_uring holds (lower io_uring_queue_depth or raise n_threads)"
+                 io_uring holds (lower io_uring_queue_depth or raise io_uring_rings)"
             )));
         }
         let mut set = Self {
@@ -206,10 +207,31 @@ impl Drop for RingSet {
     }
 }
 
-/// Pins the calling thread, ring `index`'s, to `cpu`. A CPU this process may not run on (an
-/// offline one, or one outside its cpuset) leaves the thread where the scheduler puts it: the
-/// ring still serves its queue, only from further away.
+/// Pins the calling thread, ring `index`'s, to `cpu` when `cpu` is in the thread's allowed CPU
+/// mask (`sched_getaffinity`). A CPU excluded by `taskset` or a cpuset, or an offline one, leaves
+/// the thread on its inherited mask: the ring still serves its queue, only from further away.
 fn pin_to_cpu(index: usize, cpu: u16) {
+    let allowed = match sched_getaffinity(Pid::from_raw(0)) {
+        Ok(set) => set,
+        Err(err) => {
+            warn!(
+                "io_uring: ring {index} could not be pinned to CPU {cpu} \
+                 (sched_getaffinity: {err})"
+            );
+            return;
+        }
+    };
+    match allowed.is_set(usize::from(cpu)) {
+        Ok(true) => {}
+        Ok(false) => {
+            debug!("io_uring: ring {index} skipped pinning to CPU {cpu} (not in allowed CPU mask)");
+            return;
+        }
+        Err(err) => {
+            warn!("io_uring: ring {index} could not be pinned to CPU {cpu} ({err})");
+            return;
+        }
+    }
     let mut set = CpuSet::new();
     let pinned = set
         .set(usize::from(cpu))
@@ -352,5 +374,47 @@ mod test {
         assert_eq!(partition(4, 16), [[0], [1], [2], [3]]);
         assert_eq!(partition(4, 0), [[0, 1, 2, 3]]);
         assert!(partition(0, 3).is_empty());
+    }
+
+    #[test]
+    fn pin_to_cpu_respects_allowed_affinity_mask() {
+        fn current_cpus() -> Vec<usize> {
+            let set = sched_getaffinity(Pid::from_raw(0)).unwrap();
+            (0..CpuSet::count())
+                .filter(|&cpu| set.is_set(cpu).unwrap_or(false))
+                .collect()
+        }
+
+        let own = current_cpus();
+        if own.len() < 2 {
+            eprintln!("skipping pin_to_cpu_respects_allowed_affinity_mask: fewer than 2 CPUs");
+            return;
+        }
+        let (first, second) = (own[0], own[1]);
+
+        // Disallowed CPU: pinning is skipped and the inherited affinity stays intact.
+        let kept = std::thread::spawn(move || {
+            let mut only_first = CpuSet::new();
+            only_first.set(first).unwrap();
+            sched_setaffinity(Pid::from_raw(0), &only_first).unwrap();
+            pin_to_cpu(1, second as u16);
+            current_cpus()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(kept, [first]);
+
+        // Allowed CPU: pinning narrows the mask to that CPU alone.
+        let narrowed = std::thread::spawn(move || {
+            let mut both = CpuSet::new();
+            both.set(first).unwrap();
+            both.set(second).unwrap();
+            sched_setaffinity(Pid::from_raw(0), &both).unwrap();
+            pin_to_cpu(1, second as u16);
+            current_cpus()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(narrowed, [second]);
     }
 }

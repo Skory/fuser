@@ -13,9 +13,12 @@
   silently ignore it. `clone_fd` has no effect in this mode
 * `Config { n_threads: Some(0), .. }` is refused by `Session::new` and `Session::from_fd` with
   `InvalidInput`, instead of by `Session::run`
-* With as many rings as CPUs (`n_threads` at least the possible CPU count), each ring's thread
-  pins itself to its queue's CPU, so a request is served on the CPU that made it. Add
-  `Session::io_uring_rings()`, the number of rings serving a session, 0 over `/dev/fuse`
+* With as many rings as CPUs (`io_uring_rings` or `n_threads` at least the possible CPU count),
+  each ring's thread pins itself to its queue's CPU when that CPU is in the thread's allowed CPU
+  mask (`sched_getaffinity`), leaving CPUs excluded by `taskset` or a cpuset unpinned. Add
+  `Config::io_uring_rings` so ring count can be sized separately from `/dev/fuse` fallback
+  `n_threads`, and `Session::io_uring_rings()`, the number of rings serving a session, 0 over
+  `/dev/fuse`
 
 ## 0.19.0 - 2026-11-20
 
