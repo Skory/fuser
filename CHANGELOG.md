@@ -13,6 +13,9 @@
   silently ignore it. `clone_fd` has no effect in this mode
 * `Config { n_threads: Some(0), .. }` is refused by `Session::new` and `Session::from_fd` with
   `InvalidInput`, instead of by `Session::run`
+* With as many rings as CPUs (`n_threads` at least the possible CPU count), each ring's thread
+  pins itself to its queue's CPU, so a request is served on the CPU that made it. Add
+  `Session::io_uring_rings()`, the number of rings serving a session, 0 over `/dev/fuse`
 * **Breaking:** `Request::uid()` and `Request::gid()` return `Option<u32>`. An idmapped mount
   has no caller ids to report, so there is not always a uid. A filesystem that does not request
   `InitFlags::FUSE_ALLOW_IDMAP` is always given ids and can unwrap
