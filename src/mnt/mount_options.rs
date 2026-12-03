@@ -27,13 +27,13 @@ pub struct Config {
     /// fail. Once the kernel has been told to use the rings (in the INIT reply), a failure to
     /// deliver that reply or to register the queues is an error from the constructor as well.
     ///
-    /// Up to `n_threads` rings are created, one per worker thread but never more than the
-    /// number of possible CPUs, and the kernel's per-CPU queues are spread round-robin across
-    /// them. A separate thread keeps reading `/dev/fuse` for the requests the kernel never
-    /// sends over the ring (FORGET, INTERRUPT, notify replies), so the filesystem always sees
-    /// at least two dispatching threads: `n_threads = 1` no longer serializes callbacks, and
-    /// `forget` may run concurrently with `lookup` or `release`. `clone_fd` has no effect in
-    /// this mode.
+    /// Up to `io_uring_rings` rings are created (falling back to `n_threads`, or 1 when neither
+    /// is set), one per worker thread but never more than the number of possible CPUs, and the
+    /// kernel's per-CPU queues are spread round-robin across them. A separate thread keeps
+    /// reading `/dev/fuse` for the requests the kernel never sends over the ring (FORGET,
+    /// INTERRUPT, notify replies), so the filesystem always sees at least two dispatching
+    /// threads: `n_threads = 1` no longer serializes callbacks, and `forget` may run concurrently
+    /// with `lookup` or `release`. `clone_fd` has no effect in this mode.
     ///
     /// The ring threads are started and the queues are registered with the kernel before
     /// `Session::new` returns, and from that moment every request on the mount waits for
@@ -48,6 +48,11 @@ pub struct Config {
     /// session do. A session made with `Session::spawn` stays mounted in that state until the
     /// `BackgroundSession` is dropped or unmounted with `umount_and_join`.
     pub io_uring: bool,
+    /// Number of `io_uring` rings when `io_uring` is set, at least 1 and capped at the possible
+    /// CPU count. When `None`, `n_threads` is used (default 1). Setting this separately from
+    /// `n_threads` keeps a `/dev/fuse` fallback at `n_threads` reader threads instead of
+    /// inheriting the ring count.
+    pub io_uring_rings: Option<usize>,
     /// Entries registered per kernel queue and ring when `io_uring` is set. Default 8, at
     /// least 1. At most this many requests from one CPU are in flight in the filesystem at a
     /// time; the kernel queues the rest until an entry is committed, so size it for the
@@ -76,6 +81,7 @@ impl Default for Config {
             n_threads: None,
             clone_fd: false,
             io_uring: false,
+            io_uring_rings: None,
             io_uring_queue_depth: 8,
         }
     }
@@ -445,6 +451,7 @@ mod test {
     fn config_defaults() {
         let config = Config::default();
         assert!(!config.io_uring);
+        assert_eq!(config.io_uring_rings, None);
         assert_eq!(config.io_uring_queue_depth, 8);
         assert!(config.mount_options.is_empty());
         assert_eq!(config.acl, SessionACL::Owner);

@@ -548,10 +548,15 @@ impl<FS: Filesystem> Session<FS> {
         let payload_cap = (config.max_write as usize)
             .max(usize::from(config.max_pages()) * page_size::get())
             .max(8192);
+        let n_rings = self
+            .config
+            .io_uring_rings
+            .or(self.config.n_threads)
+            .unwrap_or(1);
         RingSet::new(
             self.ch.device(),
             self.mount.mount.lock().is_some(),
-            self.config.n_threads.unwrap_or(1),
+            n_rings,
             self.config.io_uring_queue_depth,
             payload_cap,
         )
@@ -616,6 +621,12 @@ fn validate_transport(config: &Config) -> io::Result<()> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "io_uring_queue_depth must be at least 1",
+        ));
+    }
+    if config.io_uring_rings == Some(0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "io_uring_rings must be at least 1",
         ));
     }
     Ok(())
@@ -3316,14 +3327,22 @@ mod uring_test {
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(err.to_string(), "io_uring_queue_depth must be at least 1");
-        // The depth is only checked once it matters
+        // The depth and ring count are only checked once io_uring is enabled
         assert!(
             validate_transport(&Config {
                 io_uring_queue_depth: 0,
+                io_uring_rings: Some(0),
                 ..Config::default()
             })
             .is_ok()
         );
+        let err = validate_transport(&Config {
+            io_uring_rings: Some(0),
+            ..ring_config()
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(err.to_string(), "io_uring_rings must be at least 1");
         // The thread count is checked for both transports alike
         let err = validate_transport(&Config {
             n_threads: Some(0),
@@ -3333,19 +3352,26 @@ mod uring_test {
         assert_eq!(err.to_string(), "n_threads must be at least 1");
         // Both constructors refuse before touching anything
         let tmp = tempfile::tempdir().unwrap();
-        let config = Config {
-            io_uring_queue_depth: 0,
-            ..ring_config()
-        };
-        let err = Session::new(RingFs::default(), tmp.path(), &config)
-            .err()
-            .expect("a depth of 0 must be refused");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-        let fd = OwnedFd::from(File::open("/dev/null").unwrap());
-        let err = Session::from_fd(RingFs::default(), fd, SessionACL::Owner, config)
-            .err()
-            .expect("a depth of 0 must be refused");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        for config in [
+            Config {
+                io_uring_queue_depth: 0,
+                ..ring_config()
+            },
+            Config {
+                io_uring_rings: Some(0),
+                ..ring_config()
+            },
+        ] {
+            let err = Session::new(RingFs::default(), tmp.path(), &config)
+                .err()
+                .expect("zero ring depth or count must be refused");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            let fd = OwnedFd::from(File::open("/dev/null").unwrap());
+            let err = Session::from_fd(RingFs::default(), fd, SessionACL::Owner, config)
+                .err()
+                .expect("zero ring depth or count must be refused");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
     }
 
     /// Covers the deferred path (getxattr), a reply from another thread (unlink) and a dropped reply
@@ -3727,6 +3753,126 @@ mod uring_test {
         assert_eq!(thread_affinities("fuser-ring-"), pinned);
         let bg = session.spawn().unwrap();
         assert_eq!(std::fs::read(m.path("hello.txt")).unwrap(), HELLO);
+        bg.umount_and_join().unwrap();
+        m.finish();
+    }
+
+    /// Ring pinning narrows only to CPUs already permitted by `sched_getaffinity`, so a
+    /// `taskset`-restricted process keeps its rings within its allowed mask
+    #[test]
+    fn rings_respect_inherited_cpu_affinity() {
+        let _serial = serial();
+        if let Some(why) = uring_unavailable() {
+            eprintln!("skipping rings_respect_inherited_cpu_affinity: {why}");
+            return;
+        }
+        let queues = usize::from(crate::uring::possible_cpus().unwrap());
+        let own = own_cpus();
+        if queues < 2 || own.len() < 2 {
+            eprintln!("skipping rings_respect_inherited_cpu_affinity: fewer than 2 allowed CPUs");
+            return;
+        }
+        let allowed: Vec<usize> = if own.len() >= 3 {
+            vec![own[0], own[1]]
+        } else {
+            vec![own[0]]
+        };
+        let expected_skipped = queues - allowed.len();
+        thread::spawn(move || {
+            let mut mask = nix::sched::CpuSet::new();
+            for &cpu in &allowed {
+                mask.set(cpu).unwrap();
+            }
+            nix::sched::sched_setaffinity(nix::unistd::Pid::from_raw(0), &mask).unwrap();
+            let m = Mounted::new();
+            let config = Config {
+                io_uring_rings: Some(queues),
+                ..ring_config()
+            };
+            let session = m.session(RingFs::default(), &config);
+            assert_eq!(session.io_uring_rings(), queues);
+            assert_threads("fuser-ring-", queues);
+            let expected: Vec<(usize, Vec<usize>)> = (0..queues)
+                .map(|cpu| {
+                    if allowed.contains(&cpu) {
+                        (cpu, vec![cpu])
+                    } else {
+                        (cpu, allowed.clone())
+                    }
+                })
+                .collect();
+            assert_eq!(thread_affinities("fuser-ring-"), expected);
+            assert_eq!(
+                logged(log::Level::Debug, "not in allowed CPU mask").len(),
+                expected_skipped
+            );
+            let bg = session.spawn().unwrap();
+            assert_eq!(std::fs::read(m.path("hello.txt")).unwrap(), HELLO);
+            bg.umount_and_join().unwrap();
+            m.finish();
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// `io_uring_rings` sizes the ring pool without raising the `/dev/fuse` fallback thread count
+    #[test]
+    fn io_uring_rings_sizes_rings_without_raising_dev_fuse_fallback_threads() {
+        let _serial = serial();
+        if let Some(why) = uring_unavailable() {
+            eprintln!(
+                "skipping io_uring_rings_sizes_rings_without_raising_dev_fuse_fallback_threads: \
+                 {why}"
+            );
+            return;
+        }
+        let queues = usize::from(crate::uring::possible_cpus().unwrap());
+        if queues < 2 {
+            eprintln!(
+                "skipping io_uring_rings_sizes_rings_without_raising_dev_fuse_fallback_threads: \
+                 one CPU"
+            );
+            return;
+        }
+        let dev_threads = if queues >= 3 { 2 } else { 1 };
+
+        // When rings succeed, `io_uring_rings` overrides `n_threads`.
+        let m = Mounted::new();
+        let config = Config {
+            n_threads: Some(dev_threads),
+            io_uring_rings: Some(queues),
+            ..ring_config()
+        };
+        let session = m.session(RingFs::default(), &config);
+        assert_eq!(session.io_uring_rings(), queues);
+        assert_threads("fuser-ring-", queues);
+        let bg = session.spawn().unwrap();
+        assert_eq!(std::fs::read(m.path("hello.txt")).unwrap(), HELLO);
+        bg.umount_and_join().unwrap();
+        m.finish();
+
+        // When ring creation fails and falls back to `/dev/fuse`, `n_threads` governs the readers.
+        let m = Mounted::new();
+        let fallback_config = Config {
+            n_threads: Some(dev_threads),
+            io_uring_rings: Some(queues),
+            io_uring_queue_depth: (crate::uring::ring::IORING_MAX_ENTRIES + 1) as u32,
+            ..ring_config()
+        };
+        let session = Session::new(RingFs::default(), &m.mountpoint, &fallback_config).unwrap();
+        assert_eq!(session.io_uring_rings(), 0);
+        let bg = session.spawn().unwrap();
+        assert_eq!(std::fs::read(m.path("hello.txt")).unwrap(), HELLO);
+        assert_eq!(count_threads("fuser-ring-"), 0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while thread_affinities("fuser-").len() != dev_threads {
+            assert!(
+                Instant::now() < deadline,
+                "expected {dev_threads} /dev/fuse reader threads, have {:?}",
+                thread_names()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
         bg.umount_and_join().unwrap();
         m.finish();
     }
