@@ -59,7 +59,7 @@ pkg-config = "0.3.14"
 default = []
 experimental = ["async-trait", "tokio"]
 # FUSE-over-io_uring transport (Linux 6.14+); the module is compiled out elsewhere
-io-uring = ["dep:io-uring", "nix/mman", "nix/event", "nix/feature"]
+io-uring = ["dep:io-uring", "nix/mman", "nix/event", "nix/feature", "nix/sched"]
 libfuse = []
 libfuse2 = ["libfuse"]
 libfuse3 = ["libfuse"]

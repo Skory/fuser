@@ -20,6 +20,10 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 
 use log::debug;
+use log::warn;
+use nix::sched::CpuSet;
+use nix::sched::sched_setaffinity;
+use nix::unistd::Pid;
 use nix::unistd::SysconfVar;
 
 use crate::dev_fuse::DevFuse;
@@ -88,8 +92,13 @@ impl RingSet {
             registered: Vec::new(),
             handler_tx: Vec::new(),
         };
+        // With a ring for every queue, each ring serves the requests of one CPU, which the
+        // kernel queues there: run its thread on that CPU, so a request is served where it was
+        // made instead of waking another CPU (and, in a VM, another vCPU) twice a request
+        let pinned = rings.len() == usize::from(n_queues);
         let mut bodies = Vec::new();
         for (index, qids) in rings.into_iter().enumerate() {
+            let cpu = pinned.then(|| qids[0]);
             // The cheapest and likeliest refusal (a sandbox without io_uring) comes first
             let (sq, cq) = ring_sizes(qids.len() * depth as usize);
             let io = RingIo::open(sq, cq)
@@ -100,7 +109,12 @@ impl RingSet {
             let (handler_tx, handler_rx) = mpsc::channel();
             bodies.push((format!("fuser-ring-{index}"), {
                 let ring = Arc::clone(&ring);
-                move || ring.thread_main(io, go_rx, registered_tx, handler_rx)
+                move || {
+                    if let Some(cpu) = cpu {
+                        pin_to_cpu(index, cpu);
+                    }
+                    ring.thread_main(io, go_rx, registered_tx, handler_rx)
+                }
             }));
             set.rings.push(ring);
             set.go.push(go_tx);
@@ -159,6 +173,11 @@ impl RingSet {
         Ok(())
     }
 
+    /// How many rings serve the session.
+    pub(crate) fn len(&self) -> usize {
+        self.rings.len()
+    }
+
     #[cfg(test)]
     pub(crate) fn rings(&self) -> &[Arc<Ring>] {
         &self.rings
@@ -184,6 +203,20 @@ impl Drop for RingSet {
             self.shutdown();
             debug!("io_uring: detaching {} ring threads", self.threads.len());
         }
+    }
+}
+
+/// Pins the calling thread, ring `index`'s, to `cpu`. A CPU this process may not run on (an
+/// offline one, or one outside its cpuset) leaves the thread where the scheduler puts it: the
+/// ring still serves its queue, only from further away.
+fn pin_to_cpu(index: usize, cpu: u16) {
+    let mut set = CpuSet::new();
+    let pinned = set
+        .set(usize::from(cpu))
+        .and_then(|()| sched_setaffinity(Pid::from_raw(0), &set));
+    match pinned {
+        Ok(()) => debug!("io_uring: ring {index} pinned to CPU {cpu}"),
+        Err(err) => warn!("io_uring: ring {index} could not be pinned to CPU {cpu} ({err})"),
     }
 }
 

@@ -544,6 +544,17 @@ impl<FS: Filesystem> Session<FS> {
         self.mount.umount()
     }
 
+    /// How many io_uring rings serve this session: 0 when it runs over `/dev/fuse` reads and
+    /// writes, because `Config::io_uring` was off or the kernel could not serve rings (it is
+    /// older than 6.14, or `fuse.enable_uring` is off). Known once `new` returns.
+    pub fn io_uring_rings(&self) -> usize {
+        #[cfg(all(feature = "io-uring", target_os = "linux"))]
+        if let Some(ring) = &self.ring {
+            return ring.len();
+        }
+        0
+    }
+
     /// Returns a thread-safe object that can be used to unmount the Filesystem
     pub fn unmount_callable(&mut self) -> SessionUnmounter {
         SessionUnmounter {
@@ -3265,6 +3276,87 @@ mod uring_test {
             logged(log::Level::Debug, "ring 1 exited, in_kernel=0").len(),
             1
         );
+        m.finish();
+    }
+
+    /// The CPUs each thread named `prefix<n>` may run on, by `n`
+    fn thread_affinities(prefix: &str) -> Vec<(usize, Vec<usize>)> {
+        let mut found: Vec<(usize, Vec<usize>)> = std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .filter_map(|task| {
+                let task = task.ok()?;
+                let name = std::fs::read_to_string(task.path().join("comm")).ok()?;
+                let index = name.trim().strip_prefix(prefix)?.parse().ok()?;
+                let tid: i32 = task.file_name().to_str()?.parse().ok()?;
+                let set = nix::sched::sched_getaffinity(nix::unistd::Pid::from_raw(tid)).ok()?;
+                let cpus = (0..nix::sched::CpuSet::count())
+                    .filter(|&cpu| set.is_set(cpu).unwrap_or(false))
+                    .collect();
+                Some((index, cpus))
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// The CPUs this process may run on
+    fn own_cpus() -> Vec<usize> {
+        let set = nix::sched::sched_getaffinity(nix::unistd::Pid::from_raw(0)).unwrap();
+        (0..nix::sched::CpuSet::count())
+            .filter(|&cpu| set.is_set(cpu).unwrap_or(false))
+            .collect()
+    }
+
+    /// A ring for every queue serves one CPU's requests, so its thread runs on that CPU
+    #[test]
+    fn a_ring_for_every_cpu_runs_on_its_cpu() {
+        let _serial = serial();
+        if let Some(why) = uring_unavailable() {
+            eprintln!("skipping a_ring_for_every_cpu_runs_on_its_cpu: {why}");
+            return;
+        }
+        let queues = usize::from(crate::uring::possible_cpus().unwrap());
+        if own_cpus() != (0..queues).collect::<Vec<_>>() {
+            eprintln!("skipping a_ring_for_every_cpu_runs_on_its_cpu: not every CPU is ours");
+            return;
+        }
+        let m = Mounted::new();
+        let config = Config {
+            n_threads: Some(queues),
+            ..ring_config()
+        };
+        let session = m.session(RingFs::default(), &config);
+        assert_eq!(session.io_uring_rings(), queues);
+        assert_threads("fuser-ring-", queues);
+        let pinned: Vec<(usize, Vec<usize>)> = (0..queues).map(|cpu| (cpu, vec![cpu])).collect();
+        assert_eq!(thread_affinities("fuser-ring-"), pinned);
+        let bg = session.spawn().unwrap();
+        assert_eq!(std::fs::read(m.path("hello.txt")).unwrap(), HELLO);
+        bg.umount_and_join().unwrap();
+        m.finish();
+    }
+
+    /// A ring that serves several CPUs' queues stays wherever the scheduler puts it
+    #[test]
+    fn fewer_rings_than_cpus_are_not_pinned() {
+        let _serial = serial();
+        if let Some(why) = uring_unavailable() {
+            eprintln!("skipping fewer_rings_than_cpus_are_not_pinned: {why}");
+            return;
+        }
+        let queues = usize::from(crate::uring::possible_cpus().unwrap());
+        if queues < 2 {
+            eprintln!("skipping fewer_rings_than_cpus_are_not_pinned: one CPU");
+            return;
+        }
+        let m = Mounted::new();
+        let session = m.session(RingFs::default(), &ring_config());
+        assert_eq!(session.io_uring_rings(), 1);
+        assert_threads("fuser-ring-", 1);
+        assert_eq!(thread_affinities("fuser-ring-"), [(0, own_cpus())]);
+        let bg = session.spawn().unwrap();
+        assert_eq!(std::fs::read(m.path("hello.txt")).unwrap(), HELLO);
+        bg.umount_and_join().unwrap();
         m.finish();
     }
 
