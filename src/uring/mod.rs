@@ -83,7 +83,7 @@ impl RingSet {
         if entries > IORING_MAX_ENTRIES {
             return Err(io::Error::other(format!(
                 "{largest} queues x depth {depth} exceed the {IORING_MAX_ENTRIES} entries an \
-                 io_uring holds (lower io_uring_queue_depth or raise n_threads)"
+                 io_uring holds (lower io_uring_queue_depth or raise io_uring_rings)"
             )));
         }
         let mut set = Self {
@@ -214,8 +214,9 @@ fn pin_to_cpu(index: usize, cpu: u16) {
     let allowed = match sched_getaffinity(Pid::from_raw(0)) {
         Ok(set) => set,
         Err(err) => {
-            debug!(
-                "io_uring: ring {index} skipped pinning to CPU {cpu} (sched_getaffinity: {err})"
+            warn!(
+                "io_uring: ring {index} could not be pinned to CPU {cpu} \
+                 (sched_getaffinity: {err})"
             );
             return;
         }
@@ -227,7 +228,7 @@ fn pin_to_cpu(index: usize, cpu: u16) {
             return;
         }
         Err(err) => {
-            debug!("io_uring: ring {index} skipped pinning to CPU {cpu} ({err})");
+            warn!("io_uring: ring {index} could not be pinned to CPU {cpu} ({err})");
             return;
         }
     }

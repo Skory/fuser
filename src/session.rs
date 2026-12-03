@@ -3803,7 +3803,7 @@ mod uring_test {
                 .collect();
             assert_eq!(thread_affinities("fuser-ring-"), expected);
             assert_eq!(
-                logged(log::Level::Debug, "not in allowed CPU mask").len(),
+                logged_by("fuser-ring-", log::Level::Debug, "not in allowed CPU mask").len(),
                 expected_skipped
             );
             let bg = session.spawn().unwrap();
@@ -4504,7 +4504,7 @@ mod uring_test {
             warned[0],
             format!(
                 "io_uring requested but {queues} queues x depth {depth} exceed the 32768 entries \
-                 an io_uring holds (lower io_uring_queue_depth or raise n_threads); using \
+                 an io_uring holds (lower io_uring_queue_depth or raise io_uring_rings); using \
                  /dev/fuse"
             )
         );
