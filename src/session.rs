@@ -6,6 +6,7 @@
 //! for filesystem operations under its mount point.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::fs::File;
 use std::io;
 use std::os::fd::AsFd;
@@ -13,6 +14,8 @@ use std::os::fd::BorrowedFd;
 use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
 use std::thread::{self};
 
@@ -58,6 +61,16 @@ use crate::uring::ring::RingCommit;
 /// FUSE recommends at least 128k, max 16M. The FUSE default is 16M on macOS
 /// and 128k on other systems.
 pub(crate) const MAX_WRITE_SIZE: usize = 16 * 1024 * 1024;
+
+/// Identifies a spawned session, so that a `BackgroundSession` can tell whether it is
+/// being dropped or joined from one of that session's own threads. 0 is no session
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// The spawned session this thread runs, or 0. Set on the session's background
+    /// thread and inherited by its worker threads, which run the filesystem callbacks
+    static CURRENT_SESSION: Cell<u64> = const { Cell::new(0) };
+}
 
 /// The minimum write size the kernel will honor: process_init_reply() in the
 /// kernel's fs/fuse/inode.c clamps a smaller negotiated max_write up to 4096,
@@ -266,10 +279,15 @@ impl<FS: Filesystem> Session<FS> {
         let kernel_abi = self.proto_version;
         // Take the fuse_session, so that we can unmount it
         let mount = std::mem::take(&mut *self.mount.mount.lock());
+        let id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
         let guard = thread::Builder::new()
             .name("fuser-bg".to_string())
-            .spawn(move || self.run())?;
+            .spawn(move || {
+                CURRENT_SESSION.set(id);
+                self.run()
+            })?;
         Ok(BackgroundSession {
+            id,
             guard: Some(guard),
             sender,
             fuse_device,
@@ -679,6 +697,9 @@ impl Drop for ExitNotice {
 #[cfg(all(feature = "io-uring", target_os = "linux"))]
 struct RingHandler<FS: Filesystem> {
     ctx: SessionEventLoop<FS>,
+    /// The spawned session this ring serves, for `CURRENT_SESSION`: ring threads start in
+    /// `Session::new`, before the session knows it will be spawned
+    session: u64,
     exit: ExitNotice,
     /// A callback panicked on this ring: it no longer enters the filesystem, as a `/dev/fuse`
     /// reader that died does not either; other rings and the reader are unaffected
@@ -688,6 +709,7 @@ struct RingHandler<FS: Filesystem> {
 #[cfg(all(feature = "io-uring", target_os = "linux"))]
 impl<FS: Filesystem> crate::uring::ring::FetchHandler for RingHandler<FS> {
     fn handle(&mut self, commit: RingCommit, request: &[u8]) {
+        CURRENT_SESSION.set(self.session);
         if self.panicked {
             return commit.commit_errno(Errno::EIO);
         }
@@ -724,9 +746,11 @@ fn serve_ring<FS: Filesystem>(
         debug!("clone_fd has no effect with io_uring");
     }
     let (events_tx, events) = std::sync::mpsc::channel();
+    let session = CURRENT_SESSION.get();
     ring.serve(|index| {
         Box::new(RingHandler {
             ctx: event_loop(format!("fuser-ring-{index}"), ch.clone()),
+            session,
             exit: ExitNotice {
                 events: events_tx.clone(),
                 thread: index + 1,
@@ -774,9 +798,16 @@ pub(crate) fn spawn_named<F>(
 where
     F: FnOnce() -> io::Result<()> + Send + 'static,
 {
+    // A spawned session's worker threads are its own too: they run its callbacks
+    let session = CURRENT_SESSION.get();
     threads
         .into_iter()
-        .map(|(name, body)| thread::Builder::new().name(name).spawn(body))
+        .map(|(name, body)| {
+            thread::Builder::new().name(name).spawn(move || {
+                CURRENT_SESSION.set(session);
+                body()
+            })
+        })
         .collect()
 }
 
@@ -893,9 +924,12 @@ impl<FS: Filesystem> SessionEventLoop<FS> {
 /// The background session data structure
 ///
 /// Dropping this unmounts the filesystem and blocks until the session has ended,
-/// which guarantees that `Filesystem::destroy` has run when drop returns. Because
-/// of that, it must not be dropped from within a filesystem callback, which runs
-/// on the session thread being waited for. For a session created via
+/// which guarantees that `Filesystem::destroy` has run when drop returns. The
+/// session's own threads, which run the filesystem callbacks and `destroy`, cannot
+/// wait for it to end: dropped there, it unmounts and leaves the session to end on
+/// its own, and `join` and `umount_and_join` return an error. Waiting can still
+/// deadlock if the dropping thread holds something `destroy` or a callback in
+/// progress needs, such as a lock. For a session created via
 /// `Session::from_fd` there is no mount to remove, so dropping cannot end the
 /// session and leaves its thread detached; end the session externally and use
 /// `join` to wait for it instead. The thread is likewise left detached, with a
@@ -905,6 +939,8 @@ impl<FS: Filesystem> SessionEventLoop<FS> {
 /// is still in use, or an unmount helper that failed without reporting it).
 #[derive(Debug)]
 pub struct BackgroundSession {
+    /// Which spawned session this is, as recorded in `CURRENT_SESSION`
+    id: u64,
     /// Thread guard of the background session. None once joined.
     guard: Option<JoinHandle<io::Result<()>>>,
     /// Object for creating Notifiers for client use
@@ -929,7 +965,14 @@ const UNMOUNT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl BackgroundSession {
     /// Unmount the filesystem and join the background thread, returning the
-    /// session result. `Filesystem::destroy` has run when this returns.
+    /// session result. `Filesystem::destroy` has run when this returns `Ok`.
+    ///
+    /// # Errors
+    /// Besides the session's own result: the unmount's error if it failed, and
+    /// `EBUSY` if the filesystem is still in use a few seconds after a lazy unmount
+    /// detached it. Either way the session thread is left detached, as waiting for
+    /// it could block indefinitely; a detached filesystem's session ends once it is
+    /// no longer in use.
     pub fn umount_and_join(mut self) -> io::Result<()> {
         if let Some(mount) = self.mount.take() {
             if let Err(err) = mount.umount() {
@@ -939,6 +982,23 @@ impl BackgroundSession {
                 self.guard.take();
                 return Err(err);
             }
+            // On one of the session's own threads the connection cannot end before this
+            // returns, which is reported below rather than waited out
+            if !self.on_session_thread()
+                && !crate::mnt::connection_ended(&self.fuse_device, UNMOUNT_WAIT)
+            {
+                // Lazily detached but still in use, which can last indefinitely (a
+                // shell's working directory, say). An eager unmount would have failed
+                // with EBUSY here, so report the same
+                warn!("FUSE connection still alive after unmount; detaching session thread");
+                self.guard.take();
+                return Err(io::Error::from_raw_os_error(libc::EBUSY));
+            }
+        }
+        if self.on_session_thread() {
+            // Unmounted, so the session ends once this callback returns
+            self.guard.take();
+            return Err(Self::own_thread_error());
         }
         self.join_impl()
     }
@@ -955,7 +1015,24 @@ impl BackgroundSession {
     /// Join the filesystem thread without unmounting first: blocks until
     /// something else ends the session, e.g. an external unmount.
     pub fn join(mut self) -> io::Result<()> {
+        if self.on_session_thread() {
+            self.guard.take();
+            return Err(Self::own_thread_error());
+        }
         self.join_impl()
+    }
+
+    /// Whether the current thread is one of this session's own, which the session
+    /// cannot end without: joining it from here would wait on itself
+    fn on_session_thread(&self) -> bool {
+        CURRENT_SESSION.get() == self.id
+    }
+
+    fn own_thread_error() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::Deadlock,
+            "cannot wait for a FUSE session from one of its own threads",
+        )
     }
 
     fn join_impl(&mut self) -> io::Result<()> {
@@ -988,6 +1065,12 @@ impl Drop for BackgroundSession {
             // Still mounted, so the session is still running and joining would
             // block indefinitely
             warn!("Failed to unmount filesystem during drop: {err}");
+            return;
+        }
+        if self.on_session_thread() {
+            // Waiting here would wait on this very thread, so the session is left to
+            // end once the callback returns
+            warn!("BackgroundSession dropped on one of its own threads; not waiting for it");
             return;
         }
         // The connection can end asynchronously (e.g. auto_unmount), and some
@@ -1660,14 +1743,14 @@ mod test {
             &Config::default(),
         )
         .unwrap();
-        // FUSE_STATX arrived in ABI 7.38. An older kernel answers statx(2) out of
+        // FUSE_STATX arrived in ABI 7.39. An older kernel answers statx(2) out of
         // FUSE_GETATTR without ever asking, so there is nothing to assert against
         let supported = session
             .proto_version
             .is_some_and(|v| v >= crate::ll::fuse_abi::FUSE_STATX_VERSION);
         let bg = session.spawn().unwrap();
         if !supported {
-            eprintln!("skipping statx: the kernel's FUSE protocol predates 7.38");
+            eprintln!("skipping statx: the kernel's FUSE protocol predates 7.39");
             bg.umount_and_join().unwrap();
             ManuallyDrop::into_inner(tmp);
             return;
@@ -1716,7 +1799,7 @@ mod test {
         // mask, btime and basic stats out of the reply and ignores this field, so the
         // immutable and append-only bits set above go nowhere. Asserted so that this stops
         // being true loudly rather than silently, since the wire format has carried the field
-        // since 7.38 and only the kernel's use of it is missing
+        // since 7.39 and only the kernel's use of it is missing
         assert_eq!(
             buf.stx_attributes, 0,
             "STATX_ATTR_* from a FUSE filesystem is dropped by the kernel; if this now \
@@ -2327,6 +2410,318 @@ mod test {
                 }
             }
         }
+    }
+
+    /// A filesystem holding its own BackgroundSession, which `getattr` ends as
+    /// `in_getattr` says, and `destroy` drops if still held - both on the session's own
+    /// threads
+    struct SelfEndingFs {
+        session: Arc<Mutex<Option<BackgroundSession>>>,
+        in_getattr: Option<fn(BackgroundSession) -> io::Result<()>>,
+        results: std::sync::mpsc::Sender<io::Result<()>>,
+    }
+
+    impl Filesystem for SelfEndingFs {
+        fn getattr(
+            &self,
+            _req: &Request,
+            ino: crate::INodeNo,
+            _fh: Option<crate::FileHandle>,
+            reply: crate::ReplyAttr,
+        ) {
+            if let Some(end) = self.in_getattr {
+                if let Some(session) = self.session.lock().take() {
+                    self.results.send(end(session)).unwrap();
+                }
+            }
+            let now = std::time::SystemTime::now();
+            reply.attr(
+                &std::time::Duration::ZERO,
+                &crate::FileAttr {
+                    ino,
+                    size: 0,
+                    blocks: 0,
+                    atime: now,
+                    mtime: now,
+                    ctime: now,
+                    crtime: now,
+                    kind: crate::FileType::Directory,
+                    perm: 0o755,
+                    nlink: 2,
+                    uid: 0,
+                    gid: 0,
+                    rdev: 0,
+                    blksize: 4096,
+                    flags: 0,
+                },
+            );
+        }
+
+        fn destroy(&mut self) {
+            // Whatever is still held is dropped here, on the session's own thread
+            drop(self.session.lock().take());
+            self.results.send(Ok(())).unwrap();
+        }
+    }
+
+    /// What a SelfEndingFs reports: the result of ending itself in `getattr`, if it
+    /// does, then that `destroy` ran
+    struct SelfEnding {
+        received: std::sync::mpsc::Receiver<io::Result<()>>,
+        abort_path: Option<std::path::PathBuf>,
+    }
+
+    impl SelfEnding {
+        /// The next report. A session that waits on itself never sends one, and leaves
+        /// any request it is serving - possibly from this very process, which could then
+        /// never exit - waiting with it, so the connection is aborted before failing
+        fn next(&self, what: &str) -> io::Result<()> {
+            match self.received.recv_timeout(SELF_ENDING_WAIT) {
+                Ok(result) => result,
+                Err(_) => {
+                    if let Some(abort_path) = &self.abort_path {
+                        let _ = std::fs::write(abort_path, "1");
+                    }
+                    panic!("{what}");
+                }
+            }
+        }
+    }
+
+    /// Spawn a SelfEndingFs, handing it its own BackgroundSession
+    fn spawn_self_ending(
+        mountpoint: &Path,
+        in_getattr: Option<fn(BackgroundSession) -> io::Result<()>>,
+    ) -> SelfEnding {
+        spawn_self_ending_with(mountpoint, in_getattr, &Config::default())
+    }
+
+    /// `spawn_self_ending` with a `config` of the caller's
+    fn spawn_self_ending_with(
+        mountpoint: &Path,
+        in_getattr: Option<fn(BackgroundSession) -> io::Result<()>>,
+        config: &Config,
+    ) -> SelfEnding {
+        let (results, received) = std::sync::mpsc::channel();
+        let session = Arc::new(Mutex::new(None));
+        let fs = SelfEndingFs {
+            session: session.clone(),
+            in_getattr,
+            results,
+        };
+        let bg = Session::new(fs, mountpoint, config)
+            .unwrap()
+            .spawn()
+            .unwrap();
+        *session.lock() = Some(bg);
+        SelfEnding {
+            received,
+            // Found while mounted: a lazily detached mount leaves the mount table
+            abort_path: fusectl_abort_path(mountpoint),
+        }
+    }
+
+    const SELF_ENDING_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    fn stat_in_background(path: &Path) {
+        let path = path.to_path_buf();
+        std::thread::spawn(move || std::fs::metadata(path));
+    }
+
+    /// Dropping a BackgroundSession in `destroy`, which runs on the thread the drop
+    /// would join, must neither panic on joining itself nor block
+    #[test]
+    fn drop_on_the_session_thread_does_not_join_itself() {
+        let tmp = ManuallyDrop::new(tempfile::tempdir().unwrap());
+        let mountpoint = tmp.path().canonicalize().unwrap();
+        let session = spawn_self_ending(&mountpoint, None);
+        let _ = std::fs::metadata(&mountpoint);
+
+        // Ending the session from outside runs destroy, which drops the session
+        let unmounted = ["fusermount3", "fusermount"].iter().any(|bin| {
+            std::process::Command::new(bin)
+                .arg("-u")
+                .arg(&mountpoint)
+                .status()
+                .is_ok_and(|status| status.success())
+        });
+        if !unmounted {
+            // No fusermount binary available; umount(2) requires root
+            let path = std::ffi::CString::new(mountpoint.as_os_str().as_encoded_bytes()).unwrap();
+            nix::mount::umount(path.as_c_str()).unwrap();
+        }
+        session
+            .next("destroy must return after dropping its own session")
+            .unwrap();
+        ManuallyDrop::into_inner(tmp);
+    }
+
+    /// Unmounting and joining from a filesystem callback cannot wait for the session,
+    /// which ends only once the callback returns, so it must report that rather than
+    /// block or panic - and the unmount must still take effect
+    #[test]
+    fn umount_and_join_on_the_session_thread_reports_deadlock() {
+        let tmp = ManuallyDrop::new(tempfile::tempdir().unwrap());
+        let mountpoint = tmp.path().canonicalize().unwrap();
+        let session = spawn_self_ending(&mountpoint, Some(BackgroundSession::umount_and_join));
+        // Off this thread, so that a callback that never returns fails the test rather
+        // than hanging it
+        stat_in_background(&mountpoint);
+
+        let err = session
+            .next("umount_and_join must return promptly on the session's own thread")
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Deadlock);
+        // The unmount went ahead, so the session ends and destroy runs
+        session
+            .next("the session must end after unmounting itself")
+            .unwrap();
+        ManuallyDrop::into_inner(tmp);
+    }
+
+    /// The same from a callback on a ring thread, which starts before the session is spawned
+    /// and so learns which session it serves from its handler
+    #[cfg(all(feature = "io-uring", target_os = "linux"))]
+    #[test]
+    fn umount_and_join_on_a_ring_thread_reports_deadlock() {
+        let uring = std::fs::read_to_string("/sys/module/fuse/parameters/enable_uring");
+        if uring.map(|v| v.trim() != "Y").unwrap_or(true) {
+            eprintln!("skipping umount_and_join_on_a_ring_thread_reports_deadlock: no io_uring");
+            return;
+        }
+        let tmp = ManuallyDrop::new(tempfile::tempdir().unwrap());
+        let mountpoint = tmp.path().canonicalize().unwrap();
+        let config = Config {
+            io_uring: true,
+            ..Config::default()
+        };
+        let session = spawn_self_ending_with(
+            &mountpoint,
+            Some(BackgroundSession::umount_and_join),
+            &config,
+        );
+        stat_in_background(&mountpoint);
+
+        let err = session
+            .next("umount_and_join must return promptly on a ring thread")
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Deadlock);
+        session
+            .next("the session must end after unmounting itself")
+            .unwrap();
+        ManuallyDrop::into_inner(tmp);
+    }
+
+    /// Dropping a BackgroundSession in a callback must not wait for the session either
+    #[test]
+    fn drop_in_a_callback_does_not_wait() {
+        let tmp = ManuallyDrop::new(tempfile::tempdir().unwrap());
+        let mountpoint = tmp.path().canonicalize().unwrap();
+        let session = spawn_self_ending(
+            &mountpoint,
+            Some(|session| {
+                drop(session);
+                Ok(())
+            }),
+        );
+        let started = std::time::Instant::now();
+        stat_in_background(&mountpoint);
+        session.next("the callback must return").unwrap();
+        // Waiting for the connection to end would take the full UNMOUNT_WAIT, since the
+        // request the callback is serving keeps the filesystem in use
+        assert!(
+            started.elapsed() < UNMOUNT_WAIT,
+            "drop in a callback waited {:?}",
+            started.elapsed()
+        );
+        session
+            .next("the session must end after the callback dropped it")
+            .unwrap();
+        ManuallyDrop::into_inner(tmp);
+    }
+
+    /// A lazy unmount succeeds while the filesystem is in use, but the session goes
+    /// on until it no longer is, which may be never. umount_and_join must report
+    /// that rather than wait for it
+    #[test]
+    fn umount_and_join_reports_a_filesystem_still_in_use() {
+        use std::time::SystemTime;
+
+        use crate::FileAttr;
+        use crate::FileHandle;
+        use crate::FileType;
+        use crate::INodeNo;
+        use crate::ReplyAttr;
+
+        /// Serves getattr, which is all that opening the mount root needs
+        struct RootDirFs {
+            destroyed: std::sync::mpsc::Sender<()>,
+        }
+        impl Filesystem for RootDirFs {
+            fn getattr(
+                &self,
+                _req: &Request,
+                ino: INodeNo,
+                _fh: Option<FileHandle>,
+                reply: ReplyAttr,
+            ) {
+                let now = SystemTime::now();
+                reply.attr(
+                    &std::time::Duration::from_secs(1),
+                    &FileAttr {
+                        ino,
+                        size: 0,
+                        blocks: 0,
+                        atime: now,
+                        mtime: now,
+                        ctime: now,
+                        crtime: now,
+                        kind: FileType::Directory,
+                        perm: 0o755,
+                        nlink: 2,
+                        uid: 0,
+                        gid: 0,
+                        rdev: 0,
+                        blksize: 4096,
+                        flags: 0,
+                    },
+                );
+            }
+
+            fn destroy(&mut self) {
+                let _ = self.destroyed.send(());
+            }
+        }
+
+        let tmp = ManuallyDrop::new(tempfile::tempdir().unwrap());
+        let mountpoint = tmp.path().canonicalize().unwrap();
+        let (destroyed, destroy_seen) = std::sync::mpsc::channel();
+        let bg = Session::new(RootDirFs { destroyed }, &mountpoint, &Config::default())
+            .unwrap()
+            .spawn()
+            .unwrap();
+        // The kernel forwards requests only after the init reply was processed, so a
+        // completed operation proves the session loop is past the handshake
+        let _ = std::fs::metadata(&mountpoint);
+
+        let busy = std::fs::File::open(&mountpoint).unwrap();
+        // On another thread, so that waiting for the session fails the test rather
+        // than hanging it
+        let (result, returned) = std::sync::mpsc::channel();
+        std::thread::spawn(move || result.send(bg.umount_and_join()));
+        let Ok(result) = returned.recv_timeout(UNMOUNT_WAIT * 2) else {
+            drop(busy);
+            panic!("umount_and_join waited for a filesystem still in use");
+        };
+        let err = result.expect_err("a filesystem still in use must be reported");
+        assert_eq!(err.raw_os_error(), Some(libc::EBUSY));
+
+        // It was detached all the same, so releasing it ends the session
+        drop(busy);
+        destroy_seen
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the session must end once the filesystem is no longer in use");
+        ManuallyDrop::into_inner(tmp);
     }
 
     /// The fusectl abort file for the FUSE mount at `mountpoint`: the connection
