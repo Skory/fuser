@@ -37,6 +37,9 @@ pub(crate) enum RequestError {
     ShortRead(usize, usize),
     /// Insufficient argument data.
     InsufficientData,
+    /// The lengths of a request fetched into separate buffers do not add up: the header's
+    /// `len`, then the bytes of the `op_in` area and of the payload.
+    SplitLength(u32, usize, usize),
 }
 
 /// Unique ID for a request from the kernel
@@ -219,6 +222,10 @@ impl fmt::Display for RequestError {
                 write!(f, "Short read of FUSE request ({len} < {total})")
             }
             RequestError::InsufficientData => write!(f, "Insufficient argument data"),
+            RequestError::SplitLength(len, op_in, payload) => write!(
+                f,
+                "Malformed split FUSE request (len {len}, op_in area {op_in}, payload {payload})"
+            ),
         }
     }
 }
@@ -1509,7 +1516,9 @@ mod op {
         #[expect(dead_code)]
         header: &'a fuse_in_header,
         #[expect(dead_code)]
-        arg: &'a [u8],
+        arg: &'a fuse_notify_retrieve_in,
+        #[expect(dead_code)]
+        data: &'a [u8],
     }
 
     /// `BatchForget`: TODO: merge with Forget
@@ -1761,11 +1770,10 @@ mod op {
     pub(crate) fn parse<'a>(
         header: &'a fuse_in_header,
         opcode: &fuse_opcode,
-        data: &'a [u8],
+        mut data: ArgumentIterator<'a>,
         // Only the setxattr layout depends on this, and that is not reachable on macOS
         #[cfg_attr(target_os = "macos", allow(unused_variables))] negotiated: InitFlags,
     ) -> Option<Operation<'a>> {
-        let mut data = ArgumentIterator::new(data);
         Some(match opcode {
             fuse_opcode::FUSE_LOOKUP => Operation::Lookup(Lookup {
                 header,
@@ -1831,7 +1839,7 @@ mod op {
                 let out = Write {
                     header,
                     arg: data.fetch()?,
-                    data: data.fetch_all(),
+                    data: data.fetch_all()?,
                 };
                 assert!(out.data().len() == out.arg.size as usize);
                 out
@@ -1863,7 +1871,7 @@ mod op {
                     arg,
                     setxattr_flags,
                     name: data.fetch_str()?,
-                    value: data.fetch_all(),
+                    value: data.fetch_all()?,
                 };
                 // A value length that disagrees with the header means the layout was
                 // misread; reject the request rather than taking down the session
@@ -1896,7 +1904,7 @@ mod op {
                     // or on macOS, or on FreeBSD.
                     // So we copy as much as available, and zerofill the rest.
                     let mut arg = fuse_init_in::new_zeroed();
-                    let data = data.fetch_all();
+                    let data = data.fetch_all()?;
                     // The oldest version of FUSE we support has four fields.
                     if data.len() < offset_of!(fuse_init_in, flags2) {
                         return None;
@@ -1957,7 +1965,7 @@ mod op {
             fuse_opcode::FUSE_IOCTL => Operation::IoCtl(IoCtl {
                 header,
                 arg: data.fetch()?,
-                data: data.fetch_all(),
+                data: data.fetch_all()?,
             }),
             fuse_opcode::FUSE_POLL => Operation::Poll(Poll {
                 header,
@@ -1965,7 +1973,8 @@ mod op {
             }),
             fuse_opcode::FUSE_NOTIFY_REPLY => Operation::NotifyReply(NotifyReply {
                 header,
-                arg: data.fetch_all(),
+                arg: data.fetch()?,
+                data: data.fetch_all()?,
             }),
             fuse_opcode::FUSE_BATCH_FORGET => {
                 let arg = data.fetch()?;
@@ -2296,7 +2305,10 @@ impl fmt::Display for Operation<'_> {
 #[derive(Debug)]
 pub(crate) struct AnyRequest<'a> {
     header: &'a fuse_in_header,
+    /// The arguments, or for a split request the first argument (`in_args[0]`)
     data: &'a [u8],
+    /// The rest of a split request's arguments; empty for a contiguous one
+    tail: &'a [u8],
     /// Capabilities negotiated during INIT. Some request layouts depend on them, so a
     /// request parsed without them (i.e. during the handshake itself) must assume none
     negotiated: InitFlags,
@@ -2340,8 +2352,8 @@ impl<'a> AnyRequest<'a> {
             |e: num_enum::TryFromPrimitiveError<_>| RequestError::UnknownOperation(e.number),
         )?;
         // Parse/check operation arguments
-        op::parse(self.header, &opcode, self.data, self.negotiated)
-            .ok_or(RequestError::InsufficientData)
+        let args = ArgumentIterator::split(self.data, self.tail);
+        op::parse(self.header, &opcode, args, self.negotiated).ok_or(RequestError::InsufficientData)
     }
 
     /// Records the capabilities negotiated during INIT, which some later request
@@ -2392,8 +2404,56 @@ impl<'a> TryFrom<&'a [u8]> for AnyRequest<'a> {
         Ok(Self {
             header,
             data: &data[size_of::<fuse_in_header>()..header.len as usize],
+            tail: &[],
             // The handshake parses INIT itself, whose layout never varies; callers
             // dispatching later requests set this from the negotiated result
+            negotiated: InitFlags::empty(),
+        })
+    }
+}
+
+impl<'a> AnyRequest<'a> {
+    /// Parses a request that an io_uring buffer-pool queue fetched into separate buffers:
+    /// `in_out` and `op_in` are the areas of the entry's `fuse_uring_req_header`, and
+    /// `payload` is the `payload_sz` bytes the kernel wrote to the pool buffer.
+    ///
+    /// `op_in` holds `in_args[0]` and the payload the remaining arguments, so the bytes the
+    /// request uses of `op_in` are what the header's `len` leaves after the header and the
+    /// payload. `op_in` and `payload` must start 8-byte aligned, as the ring's mappings do.
+    ///
+    /// # Errors
+    ///
+    /// [`RequestError::ShortReadHeader`] if `in_out` cannot hold a `fuse_in_header`, and
+    /// [`RequestError::SplitLength`] if the lengths leave a negative, oversized or unaligned
+    /// part of `op_in`.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the buffer-pool transport is the caller")
+    )]
+    pub(crate) fn from_split(
+        in_out: &'a [u8],
+        op_in: &'a [u8],
+        payload: &'a [u8],
+    ) -> Result<Self, RequestError> {
+        let mut header_iter = ArgumentIterator::new(in_out);
+        let header: &fuse_in_header = header_iter
+            .fetch()
+            .ok_or(RequestError::ShortReadHeader(in_out.len()))?;
+        // A length that is not a multiple of 8 would misalign the payload's arguments relative
+        // to the contiguous layout; the kernel's in_args[0] structs never have one
+        let data = (header.len as usize)
+            .checked_sub(size_of::<fuse_in_header>() + payload.len())
+            .filter(|op_in_len| op_in_len % 8 == 0)
+            .and_then(|op_in_len| op_in.get(..op_in_len))
+            .ok_or(RequestError::SplitLength(
+                header.len,
+                op_in.len(),
+                payload.len(),
+            ))?;
+        Ok(Self {
+            header,
+            data,
+            tail: payload,
             negotiated: InitFlags::empty(),
         })
     }
@@ -2406,7 +2466,9 @@ mod tests {
 
     use crate::StatxMask;
     use crate::ll::request::*;
+    use crate::ll::test::AlignedBuf;
     use crate::ll::test::AlignedData;
+    use crate::ll::test::Rng;
 
     #[cfg(target_endian = "big")]
     const INIT_REQUEST: AlignedData<[u8; 104]> = AlignedData([
@@ -2924,5 +2986,274 @@ mod tests {
             }
             _ => panic!("Unexpected request operation"),
         }
+    }
+
+    /// `args` behind a `fuse_in_header` whose `len` covers them.
+    fn with_header(opcode: u32, args: &[u8]) -> Vec<u8> {
+        let len = (size_of::<fuse_in_header>() + args.len()) as u32;
+        let mut request = Vec::new();
+        request.extend_from_slice(&len.to_ne_bytes());
+        request.extend_from_slice(&opcode.to_ne_bytes());
+        request.extend_from_slice(&0xdead_beef_baad_f00d_u64.to_ne_bytes()); // unique
+        request.extend_from_slice(&0x1122_3344_5566_7788_u64.to_ne_bytes()); // nodeid
+        request.extend_from_slice(&0xc001_d00d_u32.to_ne_bytes()); // uid
+        request.extend_from_slice(&0xc001_cafe_u32.to_ne_bytes()); // gid
+        request.extend_from_slice(&0xc0de_ba5e_u32.to_ne_bytes()); // pid
+        request.extend_from_slice(&0_u32.to_ne_bytes()); // padding
+        assert_eq!(request.len(), size_of::<fuse_in_header>());
+        request.extend_from_slice(args);
+        request
+    }
+
+    /// Parses `request` whole, and split as a buffer-pool queue fetches it, with
+    /// `in_args[0]` taking the first `p` argument bytes, for every `p` that fits the
+    /// `op_in` area. `units` are the lengths of the arguments in the order the parser
+    /// fetches them. A split between two arguments parses to the same operation, one
+    /// inside an argument is rejected, and one that is not a multiple of 8 is refused
+    /// before parsing.
+    fn check_split_parse(request: &[u8], units: &[usize], negotiated: InitFlags, rng: &mut Rng) {
+        let header_sz = size_of::<fuse_in_header>();
+        let args = &request[header_sz..];
+        assert_eq!(
+            units.iter().sum::<usize>(),
+            args.len(),
+            "units cover the arguments"
+        );
+        let boundaries: Vec<usize> = (0..=units.len()).map(|n| units[..n].iter().sum()).collect();
+
+        let whole = AlignedBuf::new(request);
+        let mut contiguous = AnyRequest::try_from(whole.bytes()).unwrap();
+        contiguous.set_negotiated(negotiated);
+        let expected = format!("{:?}", contiguous.operation().unwrap());
+
+        let mut in_out = [0u8; abi::FUSE_URING_IN_OUT_HEADER_SZ];
+        in_out[..header_sz].copy_from_slice(&request[..header_sz]);
+        let in_out = AlignedBuf::new(&in_out);
+        for p in 0..=args.len().min(abi::FUSE_URING_OP_IN_OUT_SZ) {
+            // The kernel leaves stale bytes after in_args[0]; they must not be read
+            let mut op_in = rng.bytes(abi::FUSE_URING_OP_IN_OUT_SZ);
+            op_in[..p].copy_from_slice(&args[..p]);
+            let op_in = AlignedBuf::new(&op_in);
+            let payload = AlignedBuf::new(&args[p..]);
+            let split = AnyRequest::from_split(in_out.bytes(), op_in.bytes(), payload.bytes());
+            if p % 8 != 0 {
+                assert!(
+                    matches!(split, Err(RequestError::SplitLength(..))),
+                    "split at {p}: {split:?}"
+                );
+                continue;
+            }
+            let mut split = split.unwrap();
+            split.set_negotiated(negotiated);
+            assert_eq!(split.unique(), contiguous.unique());
+            assert_eq!(split.nodeid(), contiguous.nodeid());
+            match split.operation() {
+                Ok(op) if boundaries.contains(&p) => {
+                    assert_eq!(format!("{op:?}"), expected, "split at {p}");
+                }
+                Err(RequestError::InsufficientData) if !boundaries.contains(&p) => {}
+                other => panic!("split at {p} of {boundaries:?}: {other:?}"),
+            }
+        }
+    }
+
+    /// Every fixed request vector above, split at every point of its `op_in` area.
+    #[test]
+    #[cfg(all(target_endian = "little", not(target_os = "macos")))]
+    fn split_parse_matches_vectors() {
+        let mut rng = Rng::new(0x5eed_0003);
+        let vectors: [(&[u8], &[usize], InitFlags); 11] = [
+            (&INIT_REQUEST[..], &[64], InitFlags::empty()),
+            (&MKNOD_REQUEST[..], &[16, 8], InitFlags::empty()),
+            (&RENAME_REQUEST[..], &[8, 8, 8], InitFlags::empty()),
+            (&SETXATTR_REQUEST[..], &[8, 7, 3], InitFlags::empty()),
+            (
+                &SETXATTR_EXT_REQUEST[..],
+                &[8, 8, 7, 3],
+                InitFlags::FUSE_SETXATTR_EXT,
+            ),
+            (&OPEN_KILL_SUIDGID_REQUEST[..], &[8], InitFlags::empty()),
+            (
+                &CREATE_KILL_SUIDGID_REQUEST[..],
+                &[16, 8],
+                InitFlags::empty(),
+            ),
+            (&SETATTR_KILL_SUIDGID_REQUEST[..], &[88], InitFlags::empty()),
+            (&SYNCFS_REQUEST[..], &[8], InitFlags::empty()),
+            (&TMPFILE_REQUEST[..], &[16, 2], InitFlags::empty()),
+            (&STATX_REQUEST[..], &[24], InitFlags::empty()),
+        ];
+        for (request, units, negotiated) in vectors {
+            check_split_parse(request, units, negotiated, &mut rng);
+        }
+    }
+
+    /// Random requests of every opcode the ring can carry, split at every point of their
+    /// `op_in` area, so splits fall before, inside and after each struct and name.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn split_parse_matches_random_requests() {
+        use std::mem::offset_of;
+
+        use fuse_opcode::*;
+
+        use crate::ll::fuse_abi::*;
+
+        /// One argument, in the order the parser fetches them.
+        #[derive(Clone, Copy)]
+        enum Arg {
+            Struct(usize),
+            Name,
+            Data,
+        }
+        use Arg::*;
+
+        let layouts = || -> Vec<(fuse_opcode, Vec<Arg>)> {
+            vec![
+                (FUSE_LOOKUP, vec![Name]),
+                (FUSE_FORGET, vec![Struct(size_of::<fuse_forget_in>())]),
+                (FUSE_GETATTR, vec![Struct(size_of::<fuse_getattr_in>())]),
+                (FUSE_SETATTR, vec![Struct(size_of::<fuse_setattr_in>())]),
+                (FUSE_READLINK, vec![]),
+                (FUSE_SYMLINK, vec![Name, Name]),
+                (FUSE_MKNOD, vec![Struct(size_of::<fuse_mknod_in>()), Name]),
+                (FUSE_MKDIR, vec![Struct(size_of::<fuse_mkdir_in>()), Name]),
+                (FUSE_UNLINK, vec![Name]),
+                (FUSE_RMDIR, vec![Name]),
+                (
+                    FUSE_RENAME,
+                    vec![Struct(size_of::<fuse_rename_in>()), Name, Name],
+                ),
+                (FUSE_LINK, vec![Struct(size_of::<fuse_link_in>()), Name]),
+                (FUSE_OPEN, vec![Struct(size_of::<fuse_open_in>())]),
+                (FUSE_READ, vec![Struct(size_of::<fuse_read_in>())]),
+                (FUSE_WRITE, vec![Struct(size_of::<fuse_write_in>()), Data]),
+                (FUSE_STATFS, vec![]),
+                (FUSE_RELEASE, vec![Struct(size_of::<fuse_release_in>())]),
+                (FUSE_FSYNC, vec![Struct(size_of::<fuse_fsync_in>())]),
+                (
+                    FUSE_SETXATTR,
+                    vec![Struct(size_of::<fuse_setxattr_in>()), Name, Data],
+                ),
+                (
+                    FUSE_GETXATTR,
+                    vec![Struct(size_of::<fuse_getxattr_in>()), Name],
+                ),
+                (FUSE_LISTXATTR, vec![Struct(size_of::<fuse_getxattr_in>())]),
+                (FUSE_REMOVEXATTR, vec![Name]),
+                (FUSE_FLUSH, vec![Struct(size_of::<fuse_flush_in>())]),
+                (FUSE_OPENDIR, vec![Struct(size_of::<fuse_open_in>())]),
+                (FUSE_READDIR, vec![Struct(size_of::<fuse_read_in>())]),
+                (FUSE_RELEASEDIR, vec![Struct(size_of::<fuse_release_in>())]),
+                (FUSE_FSYNCDIR, vec![Struct(size_of::<fuse_fsync_in>())]),
+                (FUSE_GETLK, vec![Struct(size_of::<fuse_lk_in>())]),
+                (FUSE_SETLK, vec![Struct(size_of::<fuse_lk_in>())]),
+                (FUSE_SETLKW, vec![Struct(size_of::<fuse_lk_in>())]),
+                (FUSE_ACCESS, vec![Struct(size_of::<fuse_access_in>())]),
+                (FUSE_CREATE, vec![Struct(size_of::<fuse_create_in>()), Name]),
+                (FUSE_INTERRUPT, vec![Struct(size_of::<fuse_interrupt_in>())]),
+                (FUSE_BMAP, vec![Struct(size_of::<fuse_bmap_in>())]),
+                (FUSE_DESTROY, vec![]),
+                (FUSE_IOCTL, vec![Struct(size_of::<fuse_ioctl_in>()), Data]),
+                (FUSE_POLL, vec![Struct(size_of::<fuse_poll_in>())]),
+                (
+                    FUSE_NOTIFY_REPLY,
+                    vec![Struct(size_of::<fuse_notify_retrieve_in>()), Data],
+                ),
+                // The forget_one array is one fetch; its length is set from `count` below
+                (
+                    FUSE_BATCH_FORGET,
+                    vec![Struct(size_of::<fuse_batch_forget_in>()), Data],
+                ),
+                (FUSE_FALLOCATE, vec![Struct(size_of::<fuse_fallocate_in>())]),
+                (FUSE_READDIRPLUS, vec![Struct(size_of::<fuse_read_in>())]),
+                (
+                    FUSE_RENAME2,
+                    vec![Struct(size_of::<fuse_rename2_in>()), Name, Name],
+                ),
+                (FUSE_LSEEK, vec![Struct(size_of::<fuse_lseek_in>())]),
+                (
+                    FUSE_COPY_FILE_RANGE,
+                    vec![Struct(size_of::<fuse_copy_file_range_in>())],
+                ),
+                (FUSE_SYNCFS, vec![Struct(size_of::<fuse_syncfs_in>())]),
+                (
+                    FUSE_TMPFILE,
+                    vec![Struct(size_of::<fuse_create_in>()), Name],
+                ),
+                (FUSE_STATX, vec![Struct(size_of::<fuse_statx_in>())]),
+            ]
+        };
+
+        let mut rng = Rng::new(0x5eed_0004);
+        for _ in 0..if cfg!(miri) { 1 } else { 40 } {
+            for (opcode, layout) in layouts() {
+                let mut args = Vec::new();
+                let mut units = Vec::new();
+                for arg in layout {
+                    let bytes = match arg {
+                        Struct(size) => rng.bytes(size),
+                        Name => {
+                            let len = rng.below(20);
+                            let mut name: Vec<u8> = rng.bytes(len).iter().map(|b| b | 1).collect();
+                            name.push(0);
+                            name
+                        }
+                        Data if matches!(opcode, FUSE_BATCH_FORGET) => {
+                            let count = rng.below(4);
+                            rng.bytes(size_of::<fuse_forget_one>() * count)
+                        }
+                        Data => {
+                            let len = rng.below(64);
+                            rng.bytes(len)
+                        }
+                    };
+                    units.push(bytes.len());
+                    args.extend_from_slice(&bytes);
+                }
+                // Fields the parser checks against the rest of the request: the bytes after
+                // the first `n` arguments
+                let after = |n: usize| (args.len() - units[..n].iter().sum::<usize>()) as u32;
+                let patch = match opcode {
+                    FUSE_WRITE => Some((offset_of!(fuse_write_in, size), after(1))),
+                    FUSE_SETXATTR => Some((offset_of!(fuse_setxattr_in, size), after(2))),
+                    FUSE_BATCH_FORGET => Some((
+                        offset_of!(fuse_batch_forget_in, count),
+                        after(1) / size_of::<fuse_forget_one>() as u32,
+                    )),
+                    _ => None,
+                };
+                if let Some((offset, value)) = patch {
+                    args[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
+                }
+                let request = with_header(opcode as u32, &args);
+                check_split_parse(&request, &units, InitFlags::empty(), &mut rng);
+            }
+        }
+    }
+
+    #[test]
+    fn split_lengths_are_checked() {
+        let header_sz = size_of::<fuse_in_header>();
+        let in_out = AlignedBuf::new(&with_header(fuse_opcode::FUSE_OPEN as u32, &[0; 8]));
+        let op_in = AlignedBuf::new(&[0; abi::FUSE_URING_OP_IN_OUT_SZ]);
+        let ok = AnyRequest::from_split(in_out.bytes(), op_in.bytes(), &[]).unwrap();
+        assert!(matches!(ok.operation(), Ok(Operation::Open(_))));
+        // A payload longer than the header's len leaves a negative op_in length
+        let payload = AlignedBuf::new(&[0; 16]);
+        assert!(matches!(
+            AnyRequest::from_split(in_out.bytes(), op_in.bytes(), payload.bytes()),
+            Err(RequestError::SplitLength(48, 128, 16))
+        ));
+        // in_args[0] larger than the op_in area
+        let big = AlignedBuf::new(&with_header(fuse_opcode::FUSE_WRITE as u32, &[0; 136]));
+        assert!(matches!(
+            AnyRequest::from_split(&big.bytes()[..header_sz], op_in.bytes(), &[]),
+            Err(RequestError::SplitLength(176, 128, 0))
+        ));
+        assert!(matches!(
+            AnyRequest::from_split(&in_out.bytes()[..header_sz - 1], op_in.bytes(), &[]),
+            Err(RequestError::ShortReadHeader(39))
+        ));
     }
 }

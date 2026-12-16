@@ -125,6 +125,9 @@ bitflags! {
         const FUSE_OVER_IO_URING = 1 << 41;
         /// kernel supports request timeout
         const FUSE_REQUEST_TIMEOUT = 1 << 42;
+        /// kernel supports io_uring payload buffer pools and zero-copy queues (ABI 7.46);
+        /// only meaningful from the kernel, which ignores it in the reply
+        const FUSE_HAS_IO_URING_BUFPOOL = 1 << 43;
 
         /// filesystem supports the `RENAME_SWAP` flag of `renamex_np(2)`.
         /// Requesting this also selects macFUSE's extended `fuse_rename_in` layout
@@ -158,5 +161,18 @@ impl InitFlags {
     pub(crate) fn pair(self) -> (u32, u32) {
         let bits = self.bits();
         (bits as u32, (bits >> 32) as u32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::InitFlags;
+
+    /// `FUSE_HAS_IO_URING_BUFPOOL` of `include/uapi/linux/fuse.h` at v7.3 is `1ULL << 43`, a bit
+    /// of the `flags2` half
+    #[test]
+    fn io_uring_bufpool_bit() {
+        assert_eq!(InitFlags::FUSE_HAS_IO_URING_BUFPOOL.bits(), 1 << 43);
+        assert_eq!(InitFlags::FUSE_HAS_IO_URING_BUFPOOL.pair(), (0, 1 << 11));
     }
 }

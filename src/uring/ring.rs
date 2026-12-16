@@ -620,6 +620,7 @@ fn cmd_bytes(qid: u16, commit_id: u64) -> [u8; 80] {
         commit_id,
         qid,
         padding: [0; 6],
+        arg: abi::fuse_uring_cmd_arg::NONE,
     };
     let mut cmd = [0u8; 80];
     cmd[..size_of::<abi::fuse_uring_cmd_req>()].copy_from_slice(req.as_bytes());

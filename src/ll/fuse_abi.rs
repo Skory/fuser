@@ -870,7 +870,7 @@ pub(crate) const FUSE_URING_IN_OUT_HEADER_SZ: usize = 128;
 pub(crate) const FUSE_URING_OP_IN_OUT_SZ: usize = 128;
 
 /// Commands carried in `io_uring_sqe.cmd_op` for `IORING_OP_URING_CMD` on `/dev/fuse`.
-/// Since ABI 7.42. 7.46 adds `ADD_QUEUE = 3` and `ADD_BUFPOOL = 4`, not declared here
+/// Since ABI 7.42; `ADD_QUEUE` and `ADD_BUFPOOL` since 7.46
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, TryFromPrimitive)]
 #[allow(non_camel_case_types)]
@@ -878,19 +878,43 @@ pub(crate) enum fuse_uring_cmd {
     FUSE_IO_URING_CMD_INVALID = 0,
     FUSE_IO_URING_CMD_REGISTER = 1,
     FUSE_IO_URING_CMD_COMMIT_AND_FETCH = 2,
+    /// Creates queue `qid` with `fuse_uring_cmd_req.flags`. Since ABI 7.46
+    FUSE_IO_URING_CMD_ADD_QUEUE = 3,
+    /// Gives queue `qid` the payload pool in `fuse_uring_cmd_arg::bufpool`. Since ABI 7.46
+    FUSE_IO_URING_CMD_ADD_BUFPOOL = 4,
 }
 
+/// `fuse_uring_cmd_req.flags` of `ADD_QUEUE`: the kernel registers the pages of opted-in
+/// reads and writes in the entry's fixed-buffer slot. Needs `CAP_SYS_ADMIN` and a pool.
+/// Since ABI 7.46
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the zero-copy transport is the user")
+)]
+pub(crate) const FUSE_URING_ZERO_COPY: u64 = 1 << 0;
+
+/// `fuse_uring_ent_in_out.flags` on fetch: this request's pages sit in the entry's
+/// fixed-buffer slot, not in the payload buffer. Since ABI 7.46
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the zero-copy transport is the user")
+)]
+pub(crate) const FUSE_URING_ENT_ZERO_COPY: u64 = 1 << 0;
+
 /// Trailer of `fuse_uring_req_header`, written by the kernel on fetch and by userspace on
-/// commit. Since ABI 7.42. `padding` becomes `offset` in 7.46 and must be sent as zero
+/// commit. Since ABI 7.42
 #[repr(C)]
 #[derive(Debug, Clone, Copy, FromBytes, IntoBytes, KnownLayout, Immutable)]
 pub(crate) struct fuse_uring_ent_in_out {
+    /// `FUSE_URING_ENT_ZERO_COPY` on fetch
     pub(crate) flags: u64,
     /// The request's `unique`, echoed in `fuse_uring_cmd_req.commit_id`
     pub(crate) commit_id: u64,
     /// Bytes valid in the payload buffer, in either direction
     pub(crate) payload_sz: u32,
-    pub(crate) padding: u32,
+    /// Byte offset of the request's payload buffer inside the queue's pool, set on fetch
+    /// when the queue has one. Was padding before ABI 7.46; userspace sends it as zero
+    pub(crate) offset: u32,
     pub(crate) reserved: u64,
 }
 
@@ -905,16 +929,79 @@ pub(crate) struct fuse_uring_req_header {
     pub(crate) ring_ent_in_out: fuse_uring_ent_in_out,
 }
 
-/// The command data in the 80-byte area of an SQE128. Since ABI 7.42. 7.46 grows this to
-/// 40 bytes with a trailing union; the rest of the 80-byte cmd area must be zero
+/// The command data at the front of the 80-byte area of an SQE128, the rest of which is
+/// zero. Fields a command does not use are zero too: the kernel refuses some that are not
+/// (`flags` of ADD_BUFPOOL, `bufpool.reserved`, a zero-copy index on another queue). Since
+/// ABI 7.42; `arg` since 7.46
 #[repr(C)]
 #[derive(Debug, Clone, Copy, FromBytes, IntoBytes, KnownLayout, Immutable)]
 pub(crate) struct fuse_uring_cmd_req {
+    /// `FUSE_URING_ZERO_COPY` for `ADD_QUEUE`, otherwise 0
     pub(crate) flags: u64,
-    /// 0 for REGISTER
+    /// The fetched `commit_id` for COMMIT_AND_FETCH, otherwise 0
     pub(crate) commit_id: u64,
     pub(crate) qid: u16,
     pub(crate) padding: [u8; 6],
+    pub(crate) arg: fuse_uring_cmd_arg,
+}
+
+/// `fuse_uring_cmd_req.bufpool`: one contiguous pool that the kernel cuts into buffers of
+/// its maximum payload size. Since ABI 7.46
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, KnownLayout, Immutable)]
+pub(crate) struct fuse_uring_bufpool {
+    /// Base address of the pool; with `IORING_URING_CMD_FIXED` an address inside fixed
+    /// buffer `sqe.buf_index`
+    pub(crate) uaddr: u64,
+    /// Bytes in the pool, so one pool is under 4 GiB
+    pub(crate) len: u32,
+    /// Must be zero
+    pub(crate) reserved: u32,
+}
+
+/// The anonymous union that ends `fuse_uring_cmd_req`: `fuse_uring_bufpool bufpool` for
+/// `ADD_BUFPOOL`, `uint16_t ent_zero_copy_buf_index` for REGISTER, zero for the rest.
+///
+/// Kept as bytes because a Rust union could not derive `IntoBytes`; the constructors write
+/// exactly the bytes the C union member would, and leave the others zero. Since ABI 7.46
+#[repr(C, align(8))]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, FromBytes, IntoBytes, KnownLayout, Immutable,
+)]
+pub(crate) struct fuse_uring_cmd_arg([u8; size_of::<fuse_uring_bufpool>()]);
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the buffer-pool and zero-copy transports are the users"
+    )
+)]
+impl fuse_uring_cmd_arg {
+    /// The union with no live member, as every command before ABI 7.46 sends it
+    pub(crate) const NONE: Self = Self([0; size_of::<fuse_uring_bufpool>()]);
+
+    /// The `bufpool` member, for `ADD_BUFPOOL`
+    pub(crate) fn bufpool(uaddr: u64, len: u32) -> Self {
+        let mut arg = Self::NONE;
+        arg.0.copy_from_slice(
+            fuse_uring_bufpool {
+                uaddr,
+                len,
+                reserved: 0,
+            }
+            .as_bytes(),
+        );
+        arg
+    }
+
+    /// The `ent_zero_copy_buf_index` member, for REGISTER on a zero-copy queue: the slot of
+    /// the server's fixed-buffer table where the kernel puts this entry's request pages
+    pub(crate) fn ent_zero_copy_buf_index(index: u16) -> Self {
+        let mut arg = Self::NONE;
+        arg.0[..size_of::<u16>()].copy_from_slice(index.as_bytes());
+        arg
+    }
 }
 
 #[cfg(test)]
@@ -930,7 +1017,7 @@ mod test {
         assert_eq!(offset_of!(fuse_uring_ent_in_out, flags), 0);
         assert_eq!(offset_of!(fuse_uring_ent_in_out, commit_id), 8);
         assert_eq!(offset_of!(fuse_uring_ent_in_out, payload_sz), 16);
-        assert_eq!(offset_of!(fuse_uring_ent_in_out, padding), 20);
+        assert_eq!(offset_of!(fuse_uring_ent_in_out, offset), 20);
         assert_eq!(offset_of!(fuse_uring_ent_in_out, reserved), 24);
     }
 
@@ -943,14 +1030,26 @@ mod test {
         assert_eq!(offset_of!(fuse_uring_req_header, ring_ent_in_out), 256);
     }
 
+    /// `struct fuse_uring_cmd_req` of `include/uapi/linux/fuse.h` at v7.3: 24 bytes of fixed
+    /// fields, then the union, whose largest member is the 16-byte `bufpool` struct
     #[test]
     fn uring_cmd_req_layout() {
-        assert_eq!(size_of::<fuse_uring_cmd_req>(), 24);
+        assert_eq!(size_of::<fuse_uring_cmd_req>(), 40);
         assert_eq!(align_of::<fuse_uring_cmd_req>(), align_of::<u64>());
         assert_eq!(offset_of!(fuse_uring_cmd_req, flags), 0);
         assert_eq!(offset_of!(fuse_uring_cmd_req, commit_id), 8);
         assert_eq!(offset_of!(fuse_uring_cmd_req, qid), 16);
         assert_eq!(offset_of!(fuse_uring_cmd_req, padding), 18);
+        assert_eq!(offset_of!(fuse_uring_cmd_req, arg), 24);
+        assert_eq!(size_of::<fuse_uring_cmd_arg>(), 16);
+        assert_eq!(align_of::<fuse_uring_cmd_arg>(), align_of::<u64>());
+        assert_eq!(size_of::<fuse_uring_bufpool>(), 16);
+        assert_eq!(align_of::<fuse_uring_bufpool>(), align_of::<u64>());
+        assert_eq!(offset_of!(fuse_uring_bufpool, uaddr), 0);
+        assert_eq!(offset_of!(fuse_uring_bufpool, len), 8);
+        assert_eq!(offset_of!(fuse_uring_bufpool, reserved), 12);
+        // The SQE128 command area the struct must fit in
+        assert!(size_of::<fuse_uring_cmd_req>() <= 80);
     }
 
     #[test]
@@ -960,18 +1059,51 @@ mod test {
             commit_id: 0x1112_1314_1516_1718,
             qid: 0x2122,
             padding: [0x31, 0x32, 0x33, 0x34, 0x35, 0x36],
+            arg: fuse_uring_cmd_arg::bufpool(0x4142_4344_4546_4748, 0x5152_5354),
         };
         let bytes = req.as_bytes();
-        assert_eq!(bytes.len(), 24);
+        assert_eq!(bytes.len(), 40);
         assert_eq!(&bytes[..8], &0x0102_0304_0506_0708u64.to_ne_bytes());
         assert_eq!(&bytes[8..16], &0x1112_1314_1516_1718u64.to_ne_bytes());
         assert_eq!(&bytes[16..18], &0x2122u16.to_ne_bytes());
-        assert_eq!(&bytes[18..], &[0x31, 0x32, 0x33, 0x34, 0x35, 0x36]);
+        assert_eq!(&bytes[18..24], &[0x31, 0x32, 0x33, 0x34, 0x35, 0x36]);
+        assert_eq!(&bytes[24..32], &0x4142_4344_4546_4748u64.to_ne_bytes());
+        assert_eq!(&bytes[32..36], &0x5152_5354u32.to_ne_bytes());
+        assert_eq!(&bytes[36..], &[0; 4], "bufpool.reserved");
         let back = fuse_uring_cmd_req::read_from_bytes(bytes).unwrap();
         assert_eq!(back.flags, req.flags);
         assert_eq!(back.commit_id, req.commit_id);
         assert_eq!(back.qid, req.qid);
         assert_eq!(back.padding, req.padding);
+        assert_eq!(back.arg, req.arg);
+        let pool = fuse_uring_bufpool::read_from_bytes(back.arg.as_bytes()).unwrap();
+        assert_eq!(
+            pool,
+            fuse_uring_bufpool {
+                uaddr: 0x4142_4344_4546_4748,
+                len: 0x5152_5354,
+                reserved: 0,
+            }
+        );
+    }
+
+    /// The u16 member of the C union starts at the union's first byte, in either byte order
+    #[test]
+    fn uring_cmd_arg_members() {
+        assert_eq!(fuse_uring_cmd_arg::NONE.as_bytes(), &[0; 16]);
+        assert_eq!(fuse_uring_cmd_arg::default(), fuse_uring_cmd_arg::NONE);
+        let idx = fuse_uring_cmd_arg::ent_zero_copy_buf_index(0xA1B2);
+        assert_eq!(&idx.as_bytes()[..2], &0xA1B2u16.to_ne_bytes());
+        assert_eq!(&idx.as_bytes()[2..], &[0; 14]);
+        let pool = fuse_uring_cmd_arg::bufpool(u64::MAX, u32::MAX);
+        assert_eq!(&pool.as_bytes()[..12], &[0xFF; 12]);
+        assert_eq!(&pool.as_bytes()[12..], &[0; 4]);
+    }
+
+    #[test]
+    fn uring_zero_copy_flags() {
+        assert_eq!(FUSE_URING_ZERO_COPY, 1);
+        assert_eq!(FUSE_URING_ENT_ZERO_COPY, 1);
     }
 
     #[test]
@@ -993,7 +1125,7 @@ mod test {
         assert_eq!(hdr.ring_ent_in_out.flags, 0x0102_0304_0506_0708);
         assert_eq!(hdr.ring_ent_in_out.commit_id, 0x1112_1314_1516_1718);
         assert_eq!(hdr.ring_ent_in_out.payload_sz, 0x2122_2324);
-        assert_eq!(hdr.ring_ent_in_out.padding, 0x3132_3334);
+        assert_eq!(hdr.ring_ent_in_out.offset, 0x3132_3334);
         assert_eq!(hdr.ring_ent_in_out.reserved, 0x5152_5354_5556_5758);
         assert_eq!(hdr.as_bytes(), &bytes);
     }
@@ -1006,13 +1138,20 @@ mod test {
         assert_eq!(FUSE_IO_URING_CMD_INVALID as u32, 0);
         assert_eq!(FUSE_IO_URING_CMD_REGISTER as u32, 1);
         assert_eq!(FUSE_IO_URING_CMD_COMMIT_AND_FETCH as u32, 2);
+        assert_eq!(FUSE_IO_URING_CMD_ADD_QUEUE as u32, 3);
+        assert_eq!(FUSE_IO_URING_CMD_ADD_BUFPOOL as u32, 4);
         assert_eq!(fuse_uring_cmd::try_from(0), Ok(FUSE_IO_URING_CMD_INVALID));
         assert_eq!(fuse_uring_cmd::try_from(1), Ok(FUSE_IO_URING_CMD_REGISTER));
         assert_eq!(
             fuse_uring_cmd::try_from(2),
             Ok(FUSE_IO_URING_CMD_COMMIT_AND_FETCH)
         );
-        assert_eq!(fuse_uring_cmd::try_from(3).unwrap_err().number, 3);
+        assert_eq!(fuse_uring_cmd::try_from(3), Ok(FUSE_IO_URING_CMD_ADD_QUEUE));
+        assert_eq!(
+            fuse_uring_cmd::try_from(4),
+            Ok(FUSE_IO_URING_CMD_ADD_BUFPOOL)
+        );
+        assert_eq!(fuse_uring_cmd::try_from(5).unwrap_err().number, 5);
         assert!(fuse_uring_cmd::try_from(u32::MAX).is_err());
     }
 

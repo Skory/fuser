@@ -295,6 +295,9 @@ mod test {
     use std::io::IoSlice;
     use std::ops::Deref;
     use std::ops::DerefMut;
+
+    use zerocopy::IntoBytes;
+
     /// If we want to be able to cast bytes to our fuse C struct types we need it
     /// to be aligned.  This struct helps getting &[u8]s which are 8 byte aligned.
     #[cfg(test)]
@@ -310,6 +313,52 @@ mod test {
     impl<T> DerefMut for AlignedData<T> {
         fn deref_mut(&mut self) -> &mut Self::Target {
             &mut self.0
+        }
+    }
+
+    /// An 8-byte aligned copy of some bytes, standing in for a separate kernel-shared buffer.
+    pub(crate) struct AlignedBuf {
+        words: Vec<u64>,
+        len: usize,
+    }
+
+    impl AlignedBuf {
+        pub(crate) fn new(bytes: &[u8]) -> Self {
+            let mut words = vec![0u64; bytes.len().div_ceil(8)];
+            words.as_mut_bytes()[..bytes.len()].copy_from_slice(bytes);
+            Self {
+                words,
+                len: bytes.len(),
+            }
+        }
+
+        pub(crate) fn bytes(&self) -> &[u8] {
+            &self.words.as_bytes()[..self.len]
+        }
+    }
+
+    /// xorshift64*: deterministic, so a failing randomized test reproduces from its seed.
+    pub(crate) struct Rng(u64);
+
+    impl Rng {
+        pub(crate) fn new(seed: u64) -> Self {
+            Self(seed | 1)
+        }
+
+        pub(crate) fn next_u64(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        /// A value in `0..n`.
+        pub(crate) fn below(&mut self, n: usize) -> usize {
+            (self.next_u64() % n as u64) as usize
+        }
+
+        pub(crate) fn bytes(&mut self, len: usize) -> Vec<u8> {
+            (0..len).map(|_| self.next_u64() as u8).collect()
         }
     }
 
