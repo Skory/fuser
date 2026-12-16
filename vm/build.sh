@@ -1,0 +1,24 @@
+#!/bin/sh
+# Builds what the guest runs, inside the fuser-uring-vm image so the binaries match its
+# userspace: the examples (debug, io-uring feature), bench_fs and fuser-tests (release), and
+# the test binaries of `cargo test --features io-uring`, listed in target/vm/tests.list.
+# Runs as the calling user; output goes to target/vm. Environment: VM_JOBS (8).
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+mkdir -p "$root/target/vm"
+exec docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e JOBS="${VM_JOBS:-8}" \
+  -e CARGO_HOME=/work/target/vm/cargo-home -e CARGO_TARGET_DIR=/work/target/vm \
+  -e RUSTFLAGS="${RUSTFLAGS:-}" -v "$root:/work" -w /work "${IMAGE:-fuser-uring-vm}" sh -euc '
+    cargo build -j "$JOBS" --features io-uring --examples
+    cargo build -j "$JOBS" --release --features io-uring --example bench_fs --example hello
+    cargo build -j "$JOBS" --release -p fuser-tests
+    cargo test -j "$JOBS" --features io-uring --no-run --message-format=json \
+      | python3 -c "
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get(\"reason\") == \"compiler-artifact\" and msg[\"profile\"][\"test\"] and msg[\"executable\"]:
+        print(msg[\"executable\"])
+" > target/vm/tests.list
+    echo "test binaries:"; cat target/vm/tests.list
+  '

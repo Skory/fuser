@@ -1,14 +1,19 @@
-//! Transport benchmark: the `bench_fs` example over `/dev/fuse` and over io_uring, each on its
-//! own mount, under the same workloads (`dd` streams, `stat` and `pread` loops). Runs on the
-//! host as root; the numbers depend on the machine, so compare transports within one run only.
+//! Transport benchmark: filesystems serving one file `data` (the `bench_fs` example over
+//! `/dev/fuse` and over io_uring, optionally libfuse's `passthrough_hp` over io_uring), all
+//! mounted at once and measured in turns. Each repetition runs every workload on every
+//! transport back to back, in an order that rotates, so a noisy stretch of the host lands on
+//! all columns alike. Runs as root; the numbers depend on the machine, so compare transports
+//! within one run only.
 
-use std::fmt::Write;
+use std::fmt::Write as _;
 use std::fs::File;
+use std::io::Write as _;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Instant;
+use std::time::SystemTime;
 
 use anyhow::Context;
 use anyhow::anyhow;
@@ -31,36 +36,59 @@ use crate::unmount::MountGuard;
 use crate::unmount::Unmount;
 use crate::unmount::kill_and_unmount;
 
-/// Compare the `/dev/fuse` and io_uring transports on the `bench_fs` example.
+/// Compare FUSE transports on one file served by each of them.
 #[derive(Args)]
 pub(crate) struct TransportBenchArgs {
     /// Repetitions of each workload; the table shows the median and the min-max spread
     #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..))]
     reps: u32,
-    /// Transports to measure
+    /// Transports to measure; the libfuse ones need --backing-dir
     #[arg(long, value_delimiter = ',', default_value = "dev,uring")]
     transports: Vec<Transport>,
-    /// Worker threads of the filesystem; more than one over /dev/fuse also sets --clone-fd
+    /// Workloads to run
+    #[arg(long, value_enum, default_value_t = Suite::Classic)]
+    suite: Suite,
+    /// Worker threads of bench_fs; more than one over /dev/fuse also sets --clone-fd
     #[arg(long, default_value_t = 1)]
     n_threads: usize,
     /// Serve reads with reply.data() from a heap buffer instead of reply.fill()
     #[arg(long)]
     reply_data: bool,
-    /// CPUs for dd and the small-request loops, in taskset -c syntax (e.g. 8-15). The
-    /// filesystem keeps the CPUs this process started with unless --server-cpus is given
+    /// Directory holding the file `data` that every filesystem serves (bench_fs --backing,
+    /// the source of passthrough_hp). Without it bench_fs serves a sparse in-memory file
+    #[arg(long)]
+    backing_dir: Option<PathBuf>,
+    /// libfuse build tree whose example/passthrough_hp the libfuse transports run
+    #[arg(long, default_value = "/opt/libfuse/build")]
+    libfuse_build: PathBuf,
+    /// max_write of every filesystem, in bytes; each one's default if unset
+    #[arg(long)]
+    max_write: Option<u32>,
+    /// Write every run (one workload, one transport, one repetition) as a TSV row here
+    #[arg(long)]
+    raw: Option<PathBuf>,
+    /// TSV of host samples written by vm/host-load.sh, joined to the runs by time
+    #[arg(long)]
+    host_load: Option<PathBuf>,
+    /// CPUs for the client workloads, in taskset -c syntax (e.g. 8-15). The filesystems
+    /// keep the CPUs this process started with unless --server-cpus is given
     #[arg(long)]
     client_cpus: Option<String>,
-    /// CPUs for the filesystem process, in taskset -c syntax
+    /// CPUs for the filesystem processes, in taskset -c syntax
     #[arg(long)]
     server_cpus: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum Transport {
-    /// Reads and writes on /dev/fuse
+    /// bench_fs, reads and writes on /dev/fuse
     Dev,
-    /// FUSE-over-io_uring
+    /// bench_fs over FUSE-over-io_uring
     Uring,
+    /// libfuse passthrough_hp over io_uring, a payload buffer per ring entry
+    LibfuseUring,
+    /// libfuse passthrough_hp over io_uring with kernel buffer pools (Linux 7.3+)
+    LibfuseBufpool,
 }
 
 impl Transport {
@@ -68,17 +96,44 @@ impl Transport {
         match self {
             Transport::Dev => "/dev/fuse",
             Transport::Uring => "io_uring",
+            Transport::LibfuseUring => "libfuse io_uring",
+            Transport::LibfuseBufpool => "libfuse bufpool",
         }
+    }
+
+    fn is_libfuse(self) -> bool {
+        matches!(self, Transport::LibfuseUring | Transport::LibfuseBufpool)
+    }
+
+    fn uses_ring(self) -> bool {
+        self != Transport::Dev
     }
 }
 
-/// Bytes each workload covers; `bench_fs` serves a larger file, so no request hits its end.
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Suite {
+    /// dd streams, stat and pread loops on a file opened with FOPEN_DIRECT_IO
+    Classic,
+    /// fio sync-engine matrix (4k/128k/1M, read/write, O_DIRECT/buffered, 1/4 jobs), 4k random
+    /// read at QD1, stat and 4k pread loops, on a file served through the page cache
+    Plan,
+}
+
+/// Bytes each streaming workload covers; the in-memory `bench_fs` file is larger, so no
+/// request hits its end, and a backing file must be at least this long.
 const SPAN: u64 = 1 << 30;
 const KIB: u64 = 1 << 10;
 const MIB: u64 = 1 << 20;
+const GIB: f64 = (1u64 << 30) as f64;
 const DATA_FILE: &str = "data";
-const NAME_WIDTH: usize = 26;
-const CELL_WIDTH: usize = 28;
+/// Upper bound of one fio run, so a slow transport cannot stall the whole matrix; fio reports
+/// the rate over the bytes it moved.
+const FIO_RUNTIME_SECS: u32 = 15;
+/// Clock ticks per second of the utime and stime fields of /proc/<pid>/stat (USER_HZ, fixed
+/// by the procfs ABI on x86 and arm64).
+const USER_HZ: f64 = 100.0;
+const NAME_WIDTH: usize = 28;
+const CELL_WIDTH: usize = 26;
 const GUTTER: &str = "  ";
 
 #[derive(Clone, Copy)]
@@ -94,11 +149,38 @@ enum Workload {
         threads: usize,
         iters: u64,
     },
+    /// One fio run with the sync engine over `SPAN` bytes, split evenly between the jobs.
+    Fio(Fio),
 }
 
-/// The workloads every transport runs, in table order. The kernel splits requests above its
+#[derive(Clone, Copy)]
+struct Fio {
+    pattern: Pattern,
+    block: u64,
+    direct: bool,
+    jobs: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pattern {
+    Read,
+    Write,
+    RandRead,
+}
+
+impl Pattern {
+    fn fio_rw(self) -> &'static str {
+        match self {
+            Pattern::Read => "read",
+            Pattern::Write => "write",
+            Pattern::RandRead => "randread",
+        }
+    }
+}
+
+/// The workloads of the README table, in table order. The kernel splits requests above its
 /// `max_pages` (1 MiB here), so larger `dd` blocks would measure 1 MiB requests again.
-fn workloads() -> Vec<Workload> {
+fn classic_workloads() -> Vec<Workload> {
     let mut list = Vec::new();
     for block in [4 * KIB, 128 * KIB, MIB] {
         for write in [false, true] {
@@ -123,11 +205,99 @@ fn workloads() -> Vec<Workload> {
     list
 }
 
+/// The workloads of the zero-copy plan's benchmark section, in table order.
+fn plan_workloads() -> Vec<Workload> {
+    let mut list = Vec::new();
+    for block in [4 * KIB, 128 * KIB, MIB] {
+        for pattern in [Pattern::Read, Pattern::Write] {
+            for direct in [true, false] {
+                for jobs in [1, 4] {
+                    list.push(Workload::Fio(Fio {
+                        pattern,
+                        block,
+                        direct,
+                        jobs,
+                    }));
+                }
+            }
+        }
+    }
+    list.push(Workload::Fio(Fio {
+        pattern: Pattern::RandRead,
+        block: 4 * KIB,
+        direct: true,
+        jobs: 1,
+    }));
+    for threads in [1, 8] {
+        list.push(Workload::Stat {
+            threads,
+            iters: 100_000,
+        });
+    }
+    for threads in [1, 8] {
+        list.push(Workload::Pread {
+            size: 4096,
+            threads,
+            iters: 100_000,
+        });
+    }
+    list
+}
+
 fn size_label(bytes: u64) -> String {
     if bytes < MIB {
         format!("{}k", bytes / KIB)
     } else {
         format!("{}M", bytes / MIB)
+    }
+}
+
+/// The unit of a workload's rate, which also decides how its server CPU time is normalized.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Unit {
+    MegabytesPerSec,
+    OpsPerSec,
+}
+
+impl Unit {
+    fn label(self) -> &'static str {
+        match self {
+            Unit::MegabytesPerSec => "MB/s",
+            Unit::OpsPerSec => "ops/s",
+        }
+    }
+
+    /// The unit of [`Work::cpu_cost`] for work measured in this unit.
+    fn cost_label(self) -> &'static str {
+        match self {
+            Unit::MegabytesPerSec => "s/GiB",
+            Unit::OpsPerSec => "us/op",
+        }
+    }
+
+    /// Decimals that keep the CPU cost readable: a few ms per GiB, a few us per op.
+    fn cost_decimals(self) -> usize {
+        match self {
+            Unit::MegabytesPerSec => 3,
+            Unit::OpsPerSec => 1,
+        }
+    }
+}
+
+/// What one run moved, for the per-byte or per-operation server CPU cost.
+#[derive(Clone, Copy)]
+enum Work {
+    Bytes(u64),
+    Ops(u64),
+}
+
+impl Work {
+    /// Server CPU seconds per GiB moved, or microseconds per operation.
+    fn cpu_cost(self, cpu_secs: f64) -> f64 {
+        match self {
+            Work::Bytes(bytes) => cpu_secs / (bytes as f64 / GIB),
+            Work::Ops(ops) => cpu_secs * 1e6 / ops as f64,
+        }
     }
 }
 
@@ -142,46 +312,67 @@ impl Workload {
             Workload::Pread { size, threads, .. } => {
                 format!("pread {} x{threads}", size_label(*size as u64))
             }
+            Workload::Fio(Fio {
+                pattern: Pattern::RandRead,
+                block,
+                ..
+            }) => format!("randread {} direct QD1", size_label(*block)),
+            Workload::Fio(fio) => {
+                let mode = if fio.direct { "direct" } else { "buffered" };
+                let rw = fio.pattern.fio_rw();
+                format!("{rw} {} {mode} x{}", size_label(fio.block), fio.jobs)
+            }
         }
     }
 
-    fn unit(&self) -> &'static str {
+    fn unit(&self) -> Unit {
         match self {
-            Workload::Dd { .. } => "MB/s",
-            Workload::Stat { .. } | Workload::Pread { .. } => "ops/s",
+            Workload::Dd { .. }
+            | Workload::Fio(Fio {
+                pattern: Pattern::Read | Pattern::Write,
+                ..
+            }) => Unit::MegabytesPerSec,
+            Workload::Stat { .. } | Workload::Pread { .. } | Workload::Fio(_) => Unit::OpsPerSec,
         }
     }
 
-    /// Runs the workload once against `data` and returns its rate in `unit()`.
-    fn run(&self, data: &Path) -> anyhow::Result<f64> {
+    /// Runs the workload once against `data` and returns its rate in `unit()` and its work.
+    fn run(&self, data: &Path) -> anyhow::Result<(f64, Work)> {
         match *self {
-            Workload::Dd { block, write } => dd(data, block, write),
-            Workload::Stat { threads, iters } => small_ops(threads, iters, |iters| {
-                for _ in 0..iters {
-                    std::fs::metadata(data).context("stat failed")?;
-                }
-                Ok(())
-            }),
+            Workload::Dd { block, write } => Ok((dd(data, block, write)?, Work::Bytes(SPAN))),
+            Workload::Stat { threads, iters } => {
+                let rate = small_ops(threads, iters, |iters| {
+                    for _ in 0..iters {
+                        std::fs::metadata(data).context("stat failed")?;
+                    }
+                    Ok(())
+                })?;
+                Ok((rate, Work::Ops(iters * threads as u64)))
+            }
             Workload::Pread {
                 size,
                 threads,
                 iters,
-            } => small_ops(threads, iters, |iters| {
-                let file = File::open(data).context("Failed to open data file")?;
-                let mut buf = vec![0u8; size];
-                let blocks = SPAN / size as u64;
-                for i in 0..iters {
-                    // Odd multiplier modulo a power of two: a permutation of the blocks, so
-                    // offsets are scattered and repeat only after `blocks` calls. Every thread
-                    // walks the same sequence, which is harmless without caching
-                    let offset = i.wrapping_mul(2_654_435_761) % blocks * size as u64;
-                    let n = file.read_at(&mut buf, offset).context("pread failed")?;
-                    if n != size {
-                        bail!("short pread: {n} of {size} bytes at offset {offset}");
+            } => {
+                let rate = small_ops(threads, iters, |iters| {
+                    let file = File::open(data).context("Failed to open data file")?;
+                    let mut buf = vec![0u8; size];
+                    let blocks = SPAN / size as u64;
+                    for i in 0..iters {
+                        // Odd multiplier modulo a power of two: a permutation of the blocks,
+                        // so offsets are scattered and repeat only after `blocks` calls. Every
+                        // thread walks the same sequence, which is harmless without caching
+                        let offset = i.wrapping_mul(2_654_435_761) % blocks * size as u64;
+                        let n = file.read_at(&mut buf, offset).context("pread failed")?;
+                        if n != size {
+                            bail!("short pread: {n} of {size} bytes at offset {offset}");
+                        }
                     }
-                }
-                Ok(())
-            }),
+                    Ok(())
+                })?;
+                Ok((rate, Work::Ops(iters * threads as u64)))
+            }
+            Workload::Fio(fio) => run_fio(data, fio),
         }
     }
 }
@@ -215,6 +406,70 @@ fn dd(data: &Path, block: u64, write: bool) -> anyhow::Result<f64> {
     Ok(SPAN as f64 / secs / 1e6)
 }
 
+/// Runs fio with cold caches and returns decimal MB/s (ops/s for random reads) and the work.
+fn run_fio(data: &Path, fio: Fio) -> anyhow::Result<(f64, Work)> {
+    // Buffered reads would otherwise be served from the page cache the previous run left
+    std::fs::write("/proc/sys/vm/drop_caches", "3").context("Failed to drop caches")?;
+    let per_job = SPAN / fio.jobs;
+    let output = std::process::Command::new("fio")
+        .arg("--name=bench")
+        .arg(format!("--filename={}", data.display()))
+        .args(["--ioengine=sync", "--thread", "--group_reporting"])
+        .args(["--output-format=terse", "--terse-version=3"])
+        .arg(format!("--rw={}", fio.pattern.fio_rw()))
+        .arg(format!("--bs={}", fio.block))
+        .arg(format!("--direct={}", u8::from(fio.direct)))
+        .arg(format!("--numjobs={}", fio.jobs))
+        .arg(format!("--size={per_job}"))
+        .arg(format!("--offset_increment={per_job}"))
+        .arg(format!("--runtime={FIO_RUNTIME_SECS}"))
+        .output()
+        .context("Failed to run fio")?;
+    if !output.status.success() {
+        bail!(
+            "fio failed:\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let (kib, runtime_ms) = parse_fio_terse(&stdout, fio.pattern == Pattern::Write)
+        .with_context(|| format!("Unexpected fio output:\n{stdout}"))?;
+    let bytes = kib * KIB;
+    let secs = runtime_ms as f64 / 1e3;
+    Ok(match fio.pattern {
+        Pattern::RandRead => {
+            let ops = bytes / fio.block;
+            (ops as f64 / secs, Work::Ops(ops))
+        }
+        Pattern::Read | Pattern::Write => (bytes as f64 / secs / 1e6, Work::Bytes(bytes)),
+    })
+}
+
+/// KiB moved and runtime in ms of the read or write side of a terse v3 group line.
+fn parse_fio_terse(output: &str, write: bool) -> anyhow::Result<(u64, u64)> {
+    // Fields are 1-based in fio's documentation: 6 and 9 are read KiB and runtime, 47 and 50
+    // the write ones
+    let (kib_field, runtime_field) = if write { (46, 49) } else { (5, 8) };
+    let line = output
+        .lines()
+        .find(|line| line.starts_with("3;"))
+        .context("no terse v3 line")?;
+    let fields: Vec<&str> = line.split(';').collect();
+    let field = |i: usize| -> anyhow::Result<u64> {
+        fields
+            .get(i)
+            .with_context(|| format!("no field {}", i + 1))?
+            .parse()
+            .with_context(|| format!("field {} is not an integer", i + 1))
+    };
+    let (kib, runtime_ms) = (field(kib_field)?, field(runtime_field)?);
+    if kib == 0 || runtime_ms == 0 {
+        bail!("fio moved {kib} KiB in {runtime_ms} ms");
+    }
+    Ok((kib, runtime_ms))
+}
+
 /// Runs `worker(iters)`, a loop of that many operations, on each of `threads` threads and
 /// returns the aggregate ops/s over the wall time of all of them.
 fn small_ops<F>(threads: usize, iters: u64, worker: F) -> anyhow::Result<f64>
@@ -244,7 +499,8 @@ struct Stats {
 }
 
 impl Stats {
-    fn of(values: &mut [f64]) -> Self {
+    fn of(mut values: Vec<f64>) -> Self {
+        assert!(!values.is_empty(), "stats of no values");
         values.sort_by(f64::total_cmp);
         let mid = values.len() / 2;
         let median = if values.len() % 2 == 1 {
@@ -259,61 +515,420 @@ impl Stats {
         }
     }
 
-    fn cell(&self, unit: &str) -> String {
+    /// `median (min-max) unit`, with `decimals` digits after the point.
+    fn cell(&self, decimals: usize, unit: &str) -> String {
         let Stats { median, min, max } = self;
-        format!("{median:.0} ({min:.0}-{max:.0}) {unit}")
+        format!("{median:.decimals$} ({min:.decimals$}-{max:.decimals$}) {unit}")
     }
 }
 
-/// Runs every workload `reps` times and returns the stats in `workloads` order.
-fn run_workloads(data: &Path, workloads: &[Workload], reps: u32) -> anyhow::Result<Vec<Stats>> {
-    workloads
-        .iter()
-        .map(|workload| {
-            let mut values = (0..reps)
-                .map(|_| workload.run(data))
-                .collect::<anyhow::Result<Vec<_>>>()
-                .with_context(|| format!("workload '{}' failed", workload.name()))?;
-            let stats = Stats::of(&mut values);
-            eprintln!(
-                "  {:<NAME_WIDTH$}{GUTTER}{:>CELL_WIDTH$}",
-                workload.name(),
-                stats.cell(workload.unit())
-            );
-            Ok(stats)
+/// Aggregate CPU time of the machine, from the first line of /proc/stat.
+#[derive(Clone, Copy)]
+struct CpuTimes {
+    busy: u64,
+    steal: u64,
+    total: u64,
+}
+
+impl CpuTimes {
+    fn now() -> anyhow::Result<Self> {
+        let stat = std::fs::read_to_string("/proc/stat").context("Failed to read /proc/stat")?;
+        let line = stat.lines().next().context("empty /proc/stat")?;
+        // cpu user nice system idle iowait irq softirq steal guest guest_nice; guest time is
+        // already in user
+        let ticks: Vec<u64> = line
+            .split_whitespace()
+            .skip(1)
+            .take(8)
+            .map(str::parse)
+            .collect::<Result<_, _>>()
+            .with_context(|| format!("Unexpected /proc/stat line: {line}"))?;
+        let [user, nice, system, idle, iowait, irq, softirq, steal] = ticks[..] else {
+            bail!("Unexpected /proc/stat line: {line}");
+        };
+        Ok(Self {
+            busy: user + nice + system + irq + softirq,
+            steal,
+            total: user + nice + system + idle + iowait + irq + softirq + steal,
+        })
+    }
+
+    /// Busy and steal percentages of all CPUs between `self` and `later`.
+    fn percent_until(self, later: Self) -> (f64, f64) {
+        let total = later.total.saturating_sub(self.total).max(1) as f64;
+        let busy = later.busy.saturating_sub(self.busy) as f64;
+        let steal = later.steal.saturating_sub(self.steal) as f64;
+        (100.0 * busy / total, 100.0 * steal / total)
+    }
+}
+
+/// CPU seconds process `pid` has run so far: the sum of its live threads' run time from
+/// /proc/<pid>/task/*/schedstat (nanoseconds), or utime plus stime from /proc/<pid>/stat
+/// (10 ms ticks, but counting exited threads) where schedstat is missing.
+fn process_cpu_secs(pid: u32) -> anyhow::Result<f64> {
+    if let Some(secs) = schedstat_secs(pid) {
+        return Ok(secs);
+    }
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .with_context(|| format!("Failed to read /proc/{pid}/stat"))?;
+    // The command name may contain spaces; fields 14 and 15 (utime, stime) count from after it
+    let (_, rest) = stat
+        .rsplit_once(") ")
+        .context("Unexpected /proc/<pid>/stat")?;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    let ticks = |i: usize| -> anyhow::Result<u64> {
+        Ok(fields
+            .get(i)
+            .context("short /proc/<pid>/stat")?
+            .parse::<u64>()?)
+    };
+    Ok((ticks(11)? + ticks(12)?) as f64 / USER_HZ)
+}
+
+fn schedstat_secs(pid: u32) -> Option<f64> {
+    let mut nanos = 0u64;
+    for task in std::fs::read_dir(format!("/proc/{pid}/task")).ok()? {
+        let schedstat = std::fs::read_to_string(task.ok()?.path().join("schedstat")).ok()?;
+        nanos += schedstat.split_whitespace().next()?.parse::<u64>().ok()?;
+    }
+    Some(nanos as f64 / 1e9)
+}
+
+fn load1() -> anyhow::Result<f64> {
+    let loadavg =
+        std::fs::read_to_string("/proc/loadavg").context("Failed to read /proc/loadavg")?;
+    Ok(loadavg
+        .split_whitespace()
+        .next()
+        .context("empty /proc/loadavg")?
+        .parse()?)
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
+}
+
+/// One workload on one transport in one repetition.
+struct Run {
+    rep: u32,
+    workload: usize,
+    transport: usize,
+    rate: f64,
+    /// Server CPU per unit of work, see [`Work::cpu_cost`].
+    cpu_cost: f64,
+    start_ms: u64,
+    end_ms: u64,
+    guest_load1: f64,
+    guest_busy: f64,
+    guest_steal: f64,
+    host: Option<HostLoad>,
+}
+
+/// What a filesystem under test looks like to the workload thread.
+struct Target {
+    data: PathBuf,
+    pid: u32,
+}
+
+/// Runs every workload on every target `reps` times. Within a repetition each workload runs on
+/// all targets back to back; the order rotates with the repetition and the workload, so no
+/// target always goes first after a different workload.
+fn run_interleaved(
+    targets: &[Target],
+    workloads: &[Workload],
+    names: &[&str],
+    reps: u32,
+) -> anyhow::Result<Vec<Run>> {
+    let mut runs = Vec::new();
+    for rep in 0..reps {
+        for (w, workload) in workloads.iter().enumerate() {
+            for k in 0..targets.len() {
+                let t = (k + rep as usize + w) % targets.len();
+                let target = &targets[t];
+                let guest_load1 = load1()?;
+                let cpu_before = CpuTimes::now()?;
+                let server_before = process_cpu_secs(target.pid)?;
+                let start_ms = unix_ms();
+                let (rate, work) = workload.run(&target.data).with_context(|| {
+                    format!("workload '{}' failed on {}", workload.name(), names[t])
+                })?;
+                let end_ms = unix_ms();
+                let server_secs = process_cpu_secs(target.pid)? - server_before;
+                let (guest_busy, guest_steal) = cpu_before.percent_until(CpuTimes::now()?);
+                eprintln!(
+                    "rep {}/{reps} {:<NAME_WIDTH$} {:<17} {rate:>10.0} {}",
+                    rep + 1,
+                    workload.name(),
+                    names[t],
+                    workload.unit().label()
+                );
+                runs.push(Run {
+                    rep,
+                    workload: w,
+                    transport: t,
+                    rate,
+                    cpu_cost: work.cpu_cost(server_secs),
+                    start_ms,
+                    end_ms,
+                    guest_load1,
+                    guest_busy,
+                    guest_steal,
+                    host: None,
+                });
+            }
+        }
+    }
+    Ok(runs)
+}
+
+/// Host load over one run: the mean of the host samples inside it.
+#[derive(Clone, Copy)]
+struct HostLoad {
+    load1: f64,
+    /// Busy percentage of all host CPUs.
+    busy: f64,
+    /// `busy` minus the VM's own container, i.e. everything else on the host.
+    other: f64,
+}
+
+/// Reads `unix_ms load1 busy other` rows written by vm/host-load.sh.
+fn read_host_samples(path: &Path) -> anyhow::Result<Vec<(u64, HostLoad)>> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("Failed to read {}", path.display()))?;
+    text.lines()
+        .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
+        .map(|line| {
+            let parse = || -> Option<(u64, HostLoad)> {
+                let mut fields = line.split('\t');
+                let ms = fields.next()?.parse().ok()?;
+                let mut next = || fields.next()?.parse().ok();
+                let load = HostLoad {
+                    load1: next()?,
+                    busy: next()?,
+                    other: next()?,
+                };
+                Some((ms, load))
+            };
+            parse().with_context(|| format!("Unexpected host sample: {line}"))
         })
         .collect()
 }
 
-/// How to start `bench_fs`, apart from the transport.
-struct Server<'a> {
-    exe: &'a Path,
+/// The mean host load over `[start_ms, end_ms]`, or the nearest sample for runs shorter than
+/// the sampling interval.
+fn host_load_during(samples: &[(u64, HostLoad)], start_ms: u64, end_ms: u64) -> Option<HostLoad> {
+    let inside: Vec<HostLoad> = samples
+        .iter()
+        .filter(|(ms, _)| (start_ms..=end_ms).contains(ms))
+        .map(|(_, load)| *load)
+        .collect();
+    if inside.is_empty() {
+        let mid = (start_ms + end_ms) / 2;
+        let (ms, load) = samples.iter().min_by_key(|(ms, _)| ms.abs_diff(mid))?;
+        // A sample further away than a few intervals describes some other time
+        return (ms.abs_diff(mid) <= 5_000).then_some(*load);
+    }
+    let n = inside.len() as f64;
+    Some(HostLoad {
+        load1: inside.iter().map(|load| load.load1).sum::<f64>() / n,
+        busy: inside.iter().map(|load| load.busy).sum::<f64>() / n,
+        other: inside.iter().map(|load| load.other).sum::<f64>() / n,
+    })
+}
+
+/// How to start the filesystems, apart from the transport.
+struct Servers<'a> {
+    bench_fs: &'a Path,
+    passthrough_hp: PathBuf,
     cpus: Option<&'a str>,
     n_threads: usize,
     reply_data: bool,
+    suite: Suite,
+    backing_dir: Option<&'a Path>,
+    max_write: Option<u32>,
+}
+
+impl Servers<'_> {
+    fn command(&self, transport: Transport, mount_path: &str) -> anyhow::Result<Command> {
+        let exe = if transport.is_libfuse() {
+            self.passthrough_hp.as_path()
+        } else {
+            self.bench_fs
+        };
+        let mut command = match self.cpus {
+            Some(cpus) => {
+                let mut command = Command::new("taskset");
+                command.args(["-c", cpus]).arg(exe);
+                command
+            }
+            None => Command::new(exe),
+        };
+        if transport.is_libfuse() {
+            let backing_dir = self
+                .backing_dir
+                .context("the libfuse transports need --backing-dir")?;
+            // --nocache: zero attribute and entry TTLs and no FOPEN_KEEP_CACHE, as bench_fs
+            command.args(["--foreground", "--nocache", "--nopassthrough"]);
+            if self.suite == Suite::Classic {
+                command.arg("--direct-io");
+            }
+            if let Some(max_write) = self.max_write {
+                command.arg(format!("--max-write={max_write}"));
+            }
+            command.args(["-o", "io_uring"]);
+            if transport == Transport::LibfuseBufpool {
+                command.args(["-o", "io_uring_bufpool"]);
+            }
+            command.arg(backing_dir).arg(mount_path);
+            command.env("FUSE_INIT_STATUS", "1");
+            return Ok(command);
+        }
+        let n_threads = self.n_threads.to_string();
+        command.args([mount_path, "--n-threads", &n_threads]);
+        match transport {
+            Transport::Dev if self.n_threads > 1 => {
+                command.arg("--clone-fd");
+            }
+            Transport::Dev => {}
+            _ => {
+                command.arg("--io-uring");
+            }
+        }
+        if self.reply_data {
+            command.arg("--reply-data");
+        }
+        if self.suite == Suite::Plan {
+            command.arg("--cached");
+        }
+        if let Some(backing_dir) = self.backing_dir {
+            command.arg("--backing").arg(backing_dir.join(DATA_FILE));
+        }
+        if let Some(max_write) = self.max_write {
+            command.arg(format!("--max-write={max_write}"));
+        }
+        command.env("RUST_LOG", "warn");
+        Ok(command)
+    }
+}
+
+/// A mounted filesystem under test.
+struct Mount {
+    transport: Transport,
+    dir: CanonicalTempDir,
+    guard: MountGuard,
+    pid: u32,
+    log: NamedTempFile,
+}
+
+impl Mount {
+    fn path_str(&self) -> anyhow::Result<&str> {
+        self.dir.path().to_str().context("Mount path is not UTF-8")
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.log.path()).unwrap_or_default()
+    }
+
+    /// Fails if the filesystem is not on the transport its column names.
+    fn check_transport(&self) -> anyhow::Result<()> {
+        let log = self.log();
+        match self.transport {
+            Transport::Dev => Ok(()),
+            Transport::Uring if log.contains(FALLBACK) => {
+                bail!("bench_fs fell back to /dev/fuse:\n{log}")
+            }
+            Transport::Uring => Ok(()),
+            _ if !log.contains("io_uring=on") => {
+                bail!("passthrough_hp is not on io_uring:\n{log}")
+            }
+            Transport::LibfuseBufpool if log.contains("io_uring_bufpool=off") => {
+                bail!("passthrough_hp runs without buffer pools:\n{log}")
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+async fn mount(servers: &Servers<'_>, transport: Transport) -> anyhow::Result<Mount> {
+    let dir = CanonicalTempDir::new()?;
+    let log = NamedTempFile::new().context("Failed to create log file")?;
+    let mount_path = dir.path().to_str().context("Mount path is not UTF-8")?;
+    let mut command = servers.command(transport, mount_path)?;
+    let child = command
+        .env(Fusermount::ENV_VAR, Fusermount::False.as_path())
+        .stdout(Stdio::from(log.reopen()?))
+        .stderr(Stdio::from(log.reopen()?))
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| {
+            let program = command.as_std().get_program().to_string_lossy();
+            format!("Failed to start {program}")
+        })?;
+    let pid = child.id().context("filesystem exited at once")?;
+    let guard = MountGuard::new(child, mount_path);
+    let mount = Mount {
+        transport,
+        dir,
+        guard,
+        pid,
+        log,
+    };
+    let ready = async {
+        wait_for_fuse_mount(mount.dir.path()).await?;
+        // The mount is visible before the session has answered INIT, which is where it
+        // settles on the transport; the first request cannot complete until then, so after it
+        // the transport is in the log
+        tokio::fs::metadata(mount.dir.path().join(DATA_FILE))
+            .await
+            .context("Failed to stat the data file")?;
+        mount.check_transport()
+    };
+    ready
+        .await
+        .with_context(|| format!("{} log:\n{}", transport.name(), mount.log()))?;
+    Ok(mount)
 }
 
 pub(crate) async fn run_transport_bench(args: TransportBenchArgs) -> anyhow::Result<()> {
     let TransportBenchArgs {
         reps,
         mut transports,
+        suite,
         n_threads,
         reply_data,
+        backing_dir,
+        libfuse_build,
+        max_write,
+        raw,
+        host_load,
         client_cpus,
         server_cpus,
     } = args;
-    if transports.contains(&Transport::Uring) && !uring_enabled().await {
-        eprintln!("note: {ENABLE_URING} is not Y, skipping the io_uring transport");
-        transports.retain(|transport| *transport != Transport::Uring);
+    if transports.iter().any(|t| t.uses_ring()) && !uring_enabled().await {
+        eprintln!("note: {ENABLE_URING} is not Y, skipping the io_uring transports");
+        transports.retain(|transport| !transport.uses_ring());
     }
     if transports.is_empty() {
         bail!("No transport to measure");
     }
+    if let Some(dir) = &backing_dir {
+        let len = std::fs::metadata(dir.join(DATA_FILE))
+            .with_context(|| format!("No {DATA_FILE} in {}", dir.display()))?
+            .len();
+        if len < SPAN {
+            bail!(
+                "{DATA_FILE} in {} has {len} bytes, at least {SPAN} needed",
+                dir.display()
+            );
+        }
+    }
 
-    let exe = cargo_build_example_release("bench_fs", &[Feature::IoUring]).await?;
+    let bench_fs = cargo_build_example_release("bench_fs", &[Feature::IoUring]).await?;
 
-    // Pinning this process also pins what it spawns, so without its own CPUs the filesystem
-    // is given the mask the process started with
+    // Pinning this process also pins what it spawns, so without their own CPUs the filesystems
+    // are given the mask the process started with
     let server_cpus = match (&client_cpus, server_cpus) {
         (Some(_), None) => Some(current_affinity().await?),
         (_, server_cpus) => server_cpus,
@@ -329,37 +944,188 @@ pub(crate) async fn run_transport_bench(args: TransportBenchArgs) -> anyhow::Res
              ordering. Pin both, e.g. --client-cpus 8-15 --server-cpus 16-31 on one node"
         ),
     }
-    let server = Server {
-        exe: &exe,
+    let servers = Servers {
+        bench_fs: &bench_fs,
+        passthrough_hp: libfuse_build.join("example/passthrough_hp"),
         cpus: server_cpus.as_deref(),
         n_threads,
         reply_data,
+        suite,
+        backing_dir: backing_dir.as_deref(),
+        max_write,
     };
 
-    let workloads = workloads();
-    let mut results = Vec::new();
-    for transport in transports {
-        eprintln!("\n=== bench_fs over {} ===", transport.name());
-        let stats = bench_transport(&server, transport, &workloads, reps).await?;
-        results.push((transport, stats));
+    let mut mounts = Vec::new();
+    for transport in &transports {
+        eprintln!("mounting {}", transport.name());
+        mounts.push(mount(&servers, *transport).await?);
+    }
+    let workloads = match suite {
+        Suite::Classic => classic_workloads(),
+        Suite::Plan => plan_workloads(),
+    };
+    let targets: Vec<Target> = mounts
+        .iter()
+        .map(|mount| Target {
+            data: mount.dir.path().join(DATA_FILE),
+            pid: mount.pid,
+        })
+        .collect();
+    let names: Vec<&'static str> = transports.iter().map(|t| t.name()).collect();
+    let mut runs = {
+        let workloads = workloads.clone();
+        let names = names.clone();
+        tokio::task::spawn_blocking(move || run_interleaved(&targets, &workloads, &names, reps))
+            .await
+            .context("workload thread panicked")??
+    };
+
+    for mount in mounts {
+        // A fallback after the first request would have changed the numbers too
+        mount.check_transport()?;
+        let path = mount.path_str()?.to_owned();
+        kill_and_unmount(mount.guard.disarm(), Unmount::Manual, &path).await?;
     }
 
-    let mut table = format!("\n{:<NAME_WIDTH$}", "workload");
-    for (transport, _) in &results {
-        write!(table, "{GUTTER}{:>CELL_WIDTH$}", transport.name())?;
-    }
-    for (i, workload) in workloads.iter().enumerate() {
-        write!(table, "\n{:<NAME_WIDTH$}", workload.name())?;
-        for (_, stats) in &results {
-            write!(
-                table,
-                "{GUTTER}{:>CELL_WIDTH$}",
-                stats[i].cell(workload.unit())
-            )?;
+    if let Some(path) = &host_load {
+        let samples = read_host_samples(path)?;
+        for run in &mut runs {
+            run.host = host_load_during(&samples, run.start_ms, run.end_ms);
         }
     }
-    println!("{table}\nmedian (min-max) of {reps} runs");
+    if let Some(path) = &raw {
+        write_raw(path, &runs, &workloads, &names)?;
+    }
+    println!("{}", report(&runs, &workloads, &names, reps)?);
     Ok(())
+}
+
+/// The rate table, the server CPU table and the load of each repetition.
+fn report(
+    runs: &[Run],
+    workloads: &[Workload],
+    names: &[&str],
+    reps: u32,
+) -> anyhow::Result<String> {
+    let cell = |w: usize, t: usize, cpu: bool| -> String {
+        let values: Vec<f64> = runs
+            .iter()
+            .filter(|run| run.workload == w && run.transport == t)
+            .map(|run| if cpu { run.cpu_cost } else { run.rate })
+            .collect();
+        let unit = workloads[w].unit();
+        if cpu {
+            Stats::of(values).cell(unit.cost_decimals(), unit.cost_label())
+        } else {
+            Stats::of(values).cell(0, unit.label())
+        }
+    };
+    let mut out = String::new();
+    for (title, cpu) in [("rate", false), ("server CPU", true)] {
+        write!(out, "\n{:<NAME_WIDTH$}", format!("workload ({title})"))?;
+        for name in names {
+            write!(out, "{GUTTER}{name:>CELL_WIDTH$}")?;
+        }
+        for (w, workload) in workloads.iter().enumerate() {
+            write!(out, "\n{:<NAME_WIDTH$}", workload.name())?;
+            for t in 0..names.len() {
+                write!(out, "{GUTTER}{:>CELL_WIDTH$}", cell(w, t, cpu))?;
+            }
+        }
+        writeln!(out, "\nmedian (min-max) of {reps} runs")?;
+    }
+
+    writeln!(
+        out,
+        "\nload per repetition, mean (max) over its runs: guest busy % and steal % of all \
+         vCPUs during each run, guest load1 at each run's start; host busy % of all CPUs and \
+         'other', host busy minus this VM's container"
+    )?;
+    writeln!(
+        out,
+        "{:>4}{GUTTER}{:>8}{GUTTER}{:>14}{GUTTER}{:>14}{GUTTER}{:>12}{GUTTER}{:>12}{GUTTER}{:>14}{GUTTER}{:>14}",
+        "rep",
+        "seconds",
+        "guest busy",
+        "guest steal",
+        "guest load1",
+        "host load1",
+        "host busy",
+        "host other"
+    )?;
+    for rep in 0..reps {
+        let rep_runs: Vec<&Run> = runs.iter().filter(|run| run.rep == rep).collect();
+        let seconds = match (rep_runs.first(), rep_runs.last()) {
+            (Some(first), Some(last)) => (last.end_ms - first.start_ms) as f64 / 1e3,
+            _ => continue,
+        };
+        let mean_max = |values: Vec<f64>| -> String {
+            if values.is_empty() {
+                return "-".to_owned();
+            }
+            let mean = values.iter().sum::<f64>() / values.len() as f64;
+            let max = values.iter().copied().fold(f64::MIN, f64::max);
+            format!("{mean:.1} ({max:.1})")
+        };
+        let host = |field: fn(&HostLoad) -> f64| -> String {
+            mean_max(
+                rep_runs
+                    .iter()
+                    .filter_map(|run| run.host.as_ref().map(field))
+                    .collect(),
+            )
+        };
+        writeln!(
+            out,
+            "{:>4}{GUTTER}{seconds:>8.0}{GUTTER}{:>14}{GUTTER}{:>14}{GUTTER}{:>12}{GUTTER}{:>12}{GUTTER}{:>14}{GUTTER}{:>14}",
+            rep + 1,
+            mean_max(rep_runs.iter().map(|run| run.guest_busy).collect()),
+            mean_max(rep_runs.iter().map(|run| run.guest_steal).collect()),
+            mean_max(rep_runs.iter().map(|run| run.guest_load1).collect()),
+            host(|load| load.load1),
+            host(|load| load.busy),
+            host(|load| load.other),
+        )?;
+    }
+    Ok(out)
+}
+
+fn write_raw(
+    path: &Path,
+    runs: &[Run],
+    workloads: &[Workload],
+    names: &[&str],
+) -> anyhow::Result<()> {
+    let mut out = String::from(
+        "rep\tworkload\ttransport\trate\tunit\tserver_cpu\tcpu_unit\tstart_unix_ms\tend_unix_ms\t\
+         guest_load1\tguest_busy_pct\tguest_steal_pct\thost_load1\thost_busy_pct\thost_other_pct\n",
+    );
+    for run in runs {
+        let workload = &workloads[run.workload];
+        let host = match run.host {
+            Some(host) => format!("{:.2}\t{:.1}\t{:.1}", host.load1, host.busy, host.other),
+            None => "\t\t".to_owned(),
+        };
+        writeln!(
+            out,
+            "{}\t{}\t{}\t{:.1}\t{}\t{:.4}\t{}\t{}\t{}\t{:.2}\t{:.1}\t{:.2}\t{host}",
+            run.rep + 1,
+            workload.name(),
+            names[run.transport],
+            run.rate,
+            workload.unit().label(),
+            run.cpu_cost,
+            workload.unit().cost_label(),
+            run.start_ms,
+            run.end_ms,
+            run.guest_load1,
+            run.guest_busy,
+            run.guest_steal,
+        )?;
+    }
+    File::create(path)
+        .and_then(|mut file| file.write_all(out.as_bytes()))
+        .with_context(|| format!("Failed to write {}", path.display()))
 }
 
 /// The CPU list this process may run on, in `taskset -c` syntax.
@@ -374,89 +1140,49 @@ async fn current_affinity() -> anyhow::Result<String> {
     Ok(cpus.to_owned())
 }
 
-/// Fails with the mount log attached if the session fell back to `/dev/fuse` although the ring
-/// was requested, so a column labelled io_uring never shows `/dev/fuse` numbers.
-async fn bench_transport(
-    server: &Server<'_>,
-    transport: Transport,
-    workloads: &[Workload],
-    reps: u32,
-) -> anyhow::Result<Vec<Stats>> {
-    let log_file = NamedTempFile::new().context("Failed to create log file")?;
-    let result = bench_transport_inner(server, transport, workloads, reps, &log_file).await;
-    let log = std::fs::read_to_string(log_file.path()).unwrap_or_default();
-    match result {
-        Ok(_) if log.contains(FALLBACK) => bail!("bench_fs fell back to /dev/fuse:\n{log}"),
-        result => result.with_context(|| format!("bench_fs log:\n{log}")),
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-async fn bench_transport_inner(
-    server: &Server<'_>,
-    transport: Transport,
-    workloads: &[Workload],
-    reps: u32,
-    log_file: &NamedTempFile,
-) -> anyhow::Result<Vec<Stats>> {
-    let mount_dir = CanonicalTempDir::new()?;
-    let mount_path_str = mount_dir
-        .path()
-        .to_str()
-        .context("Mount path is not UTF-8")?;
-
-    let mut command = match server.cpus {
-        Some(cpus) => {
-            let mut command = Command::new("taskset");
-            command.args(["-c", cpus]).arg(server.exe);
-            command
-        }
-        None => Command::new(server.exe),
-    };
-    let n_threads = server.n_threads.to_string();
-    command.args([mount_path_str, "--n-threads", &n_threads]);
-    match transport {
-        Transport::Dev => {
-            if server.n_threads > 1 {
-                command.arg("--clone-fd");
-            }
-        }
-        Transport::Uring => {
-            command.arg("--io-uring");
-        }
-    }
-    if server.reply_data {
-        command.arg("--reply-data");
-    }
-    let fuse_process = command
-        .env("RUST_LOG", "warn")
-        .env(Fusermount::ENV_VAR, Fusermount::False.as_path())
-        .stderr(Stdio::from(log_file.reopen()?))
-        .kill_on_drop(true)
-        .spawn()
-        .with_context(|| {
-            let program = command.as_std().get_program().to_string_lossy();
-            format!("Failed to start {program}")
-        })?;
-    let guard = MountGuard::new(fuse_process, mount_path_str);
-
-    wait_for_fuse_mount(mount_dir.path()).await?;
-    // The mount is visible before the session has answered INIT, which is where it settles on
-    // the transport; the first request cannot complete until then, so after it the fallback
-    // warning is in the log if there is one
-    let data: PathBuf = mount_dir.path().join(DATA_FILE);
-    tokio::fs::metadata(&data)
-        .await
-        .context("Failed to stat the data file")?;
-    let log = std::fs::read_to_string(log_file.path()).context("Failed to read bench_fs log")?;
-    if log.contains(FALLBACK) {
-        bail!("bench_fs fell back to /dev/fuse");
+    #[test]
+    fn parses_fio_terse_read_and_write_sides() {
+        let mut fields = vec!["0"; 130];
+        fields[0] = "3";
+        fields[5] = "1048576";
+        fields[8] = "512";
+        fields[46] = "2048";
+        fields[49] = "4";
+        let line = fields.join(";");
+        assert_eq!(parse_fio_terse(&line, false).unwrap(), (1_048_576, 512));
+        assert_eq!(parse_fio_terse(&line, true).unwrap(), (2048, 4));
+        fields[46] = "0";
+        assert!(parse_fio_terse(&fields.join(";"), true).is_err());
     }
 
-    let workloads = workloads.to_vec();
-    let stats = tokio::task::spawn_blocking(move || run_workloads(&data, &workloads, reps))
-        .await
-        .context("workload thread panicked")??;
+    #[test]
+    fn host_load_is_the_mean_inside_a_run_or_the_nearest_sample() {
+        let load = |busy| HostLoad {
+            load1: 1.0,
+            busy,
+            other: busy / 2.0,
+        };
+        let samples = [
+            (1_000, load(10.0)),
+            (2_000, load(30.0)),
+            (9_000, load(50.0)),
+        ];
+        let inside = host_load_during(&samples, 500, 2_500).unwrap();
+        assert_eq!(inside.busy, 20.0);
+        let nearest = host_load_during(&samples, 8_700, 8_800).unwrap();
+        assert_eq!(nearest.busy, 50.0);
+        assert!(host_load_during(&samples, 20_000, 20_100).is_none());
+    }
 
-    kill_and_unmount(guard.disarm(), Unmount::Manual, mount_path_str).await?;
-    Ok(stats)
+    #[test]
+    fn stats_median_of_even_and_odd_counts() {
+        let odd = Stats::of(vec![3.0, 1.0, 2.0]);
+        assert_eq!((odd.median, odd.min, odd.max), (2.0, 1.0, 3.0));
+        let even = Stats::of(vec![4.0, 1.0, 2.0, 3.0]);
+        assert_eq!(even.median, 2.5);
+    }
 }

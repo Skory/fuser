@@ -1,0 +1,63 @@
+# Kernel VM harness
+
+Runs the FUSE-over-io_uring tests and benchmarks on a kernel newer than the host's. QEMU/KVM
+and virtme-ng run inside the `fuser-uring-vm` Docker image, so the host needs only Docker and
+a readable and writable `/dev/kvm`: no root and no host packages. The default guest kernel is
+the prebuilt Ubuntu mainline 7.3.9, the first release line with the buffer-pool and zero-copy
+io_uring commands (FUSE 7.46). It boots in about 10 seconds.
+
+```sh
+make vm_test                  # image, guest build, then the test suite in a 7.3.9 guest
+make vm_test KERNEL=v7.2.15   # any kernel.ubuntu.com/mainline version
+make vm_bench                 # transport-bench, the plan suite, about 15 minutes
+vm/vm.sh /work/vm/guest/probe.sh   # one command in a guest, as root
+```
+
+| File | Role |
+|---|---|
+| `Dockerfile` | Debian trixie with QEMU, virtme-ng, virtiofsd, the Rust toolchain of `rust-toolchain`, fio, pjdfstest at the revision of `pjdfs.Dockerfile`, libfuse master (`/opt/libfuse/build`) |
+| `vm.sh` | boots a guest and runs one command in it as root |
+| `build.sh` | builds the guest's binaries in the image, as the calling user, into `target/vm` |
+| `host-load.sh` | samples host load once a second while a guest runs, for `transport-bench --host-load` |
+| `guest/test.sh` | `make vm_test`: smoke, lib tests, `fuser-tests linux-io-uring` and `simple`, pjdfstest over io_uring, `dmesg` check |
+| `guest/bench.sh` | `make vm_bench`: `transport-bench` on a 1 GiB file in guest tmpfs |
+
+The guest sees the repository read-only at `/work` and `vm/out` read-write at `/var/out`; its
+root is the image's filesystem with tmpfs over `/tmp`, `/var` and `/etc`, so mounts and
+scratch files go to `/tmp` or `/dev/shm`. `fuse.enable_uring=1` is on the kernel command line.
+The tree is read-only in the guest, so `fuser-tests` takes its examples from `target/vm`
+(`FUSER_TESTS_PREBUILT`) instead of building them.
+
+`vm.sh` reads `KERNEL`, `CPUS` (4), `MEM` (4G), `CPUSET` (`0-7`, the P-cores of the i7-1260P
+this was written on; empty for no pinning), `VM_CACHE` (`vm/.cache`, about 380 MB per kernel),
+`VM_NAME` and `HOST_LOAD`. `make vm_bench BENCH_ARGS='...'` overrides the benchmark arguments;
+`PJDFS=0` is not passed through `make`, run `vm/vm.sh env PJDFS=0 /work/vm/guest/test.sh`
+to skip pjdfstest (about 3 minutes).
+
+Two virtme-ng 1.35 quirks are handled in `vm.sh` and the image: it looks for modules under
+`lib/` while the Ubuntu debs unpack them under `usr/lib/` (a symlink in the cache), and the
+guest needs `udev` to load `virtio_console`.
+
+## Benchmark noise
+
+The guest shares the host's CPUs with everything else on it. `transport-bench` therefore
+mounts all transports at once and runs each workload on every transport back to back in a
+rotating order, and records per run the guest's busy and steal percentages and load, and
+from `host-load.sh` the host's load, busy percentage and busy percentage outside the VM's
+container. The last table of its output summarizes them per repetition; `vm/out/bench.tsv`
+has every run. Count a difference only where the min-max spreads are disjoint, and rerun
+repetitions whose host "other" load is high.
+
+## Known failures at the time of writing
+
+- `session::uring_test::dropped_from_fd_session_aborts_the_connection` fails intermittently
+  as root in the guest, on 7.3.9 (2 of 9 full runs) and on 7.2.15 (1 of 9): the `stat`
+  after dropping the session gets `ECANCELED` instead of `ENOTCONN`/`ECONNABORTED`. The
+  ring is torn down while the connection still takes requests, and a request handed to an
+  entry whose command is being cancelled ends with `-ECANCELED`
+  (`fuse_uring_send_in_task`, `fs/fuse/dev_uring.c`). On a host it only runs as root.
+- On a host with `fuse.enable_uring=Y` and fusectl mounted, as non-root,
+  `ring_session_ends_cleanly_after_abort` and `teardown_ends_a_ring_whose_entries_are_all_held`
+  fail every time: after the abort they detach the mount with `umount2`, which needs root
+  for a `fusermount3` mount, and each run leaves its mount behind in `/tmp`
+  (`fusermount3 -u -z` removes them). Both pass as root in the guest.
