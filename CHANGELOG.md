@@ -19,6 +19,9 @@
   `Config::io_uring_rings` so ring count can be sized separately from `/dev/fuse` fallback
   `n_threads`, and `Session::io_uring_rings()`, the number of rings serving a session, 0 over
   `/dev/fuse`
+* Add `InitFlags::FUSE_HAS_IO_URING_BUFPOOL` and, with the `io-uring` feature,
+  `FopenFlags::FOPEN_IO_URING_ZERO_COPY` (FUSE ABI 7.46, Linux 7.3). fuser does not act on
+  either yet: the kernel copies as before for a file opened with the flag
 
 ## 0.19.0 - 2026-11-20
 
