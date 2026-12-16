@@ -3,3 +3,5 @@
 .idea/
 logs/
 docker-cargo-caches/
+/vm/out/
+/vm/.cache/

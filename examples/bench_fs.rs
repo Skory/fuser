@@ -1,11 +1,17 @@
-//! An in-memory filesystem for measuring transport cost: a single sparse file `data` whose
-//! reads and writes do no work beyond touching the payload. Attributes have a zero TTL and the
-//! file is opened with `FOPEN_DIRECT_IO`, so every `stat` and `read` reaches the filesystem.
-//! `fuser-tests transport-bench` mounts it over `/dev/fuse` and over io_uring.
+//! A filesystem for measuring transport cost: a single file `data`. By default it is sparse and
+//! in memory, and reads and writes do no work beyond touching the payload; with `--backing` it
+//! is a view of a real file, read with `pread` into the reply and written with `pwrite`.
+//! Attributes have a zero TTL and the file is opened with `FOPEN_DIRECT_IO` unless `--cached`,
+//! so every `stat` and `read` reaches the filesystem. `fuser-tests transport-bench` mounts it
+//! over `/dev/fuse` and over io_uring.
 
 mod common;
 
 use std::ffi::OsStr;
+use std::fs::File;
+use std::io;
+use std::os::unix::fs::FileExt;
+use std::path::PathBuf;
 use std::time::Duration;
 use std::time::UNIX_EPOCH;
 
@@ -17,6 +23,7 @@ use fuser::FileType;
 use fuser::Filesystem;
 use fuser::FopenFlags;
 use fuser::INodeNo;
+use fuser::KernelConfig;
 use fuser::LockOwner;
 use fuser::OpenFlags;
 use fuser::ReplyAttr;
@@ -41,10 +48,17 @@ struct Args {
     /// Serve reads with `reply.data()` from a heap buffer instead of `reply.fill()`
     #[clap(long)]
     reply_data: bool,
-    /// Serve reads through the page cache instead of `FOPEN_DIRECT_IO` (for manual runs;
-    /// `transport-bench` does not use it)
+    /// Serve buffered opens through the page cache instead of `FOPEN_DIRECT_IO`, so they get
+    /// readahead; `O_DIRECT` opens get `FOPEN_DIRECT_IO` with parallel direct writes
     #[clap(long)]
     cached: bool,
+    /// Serve `data` from this file with pread/pwrite instead of from memory; `--size-gib`
+    /// is then ignored
+    #[clap(long)]
+    backing: Option<PathBuf>,
+    /// Largest write request the kernel may send, in bytes
+    #[clap(long)]
+    max_write: Option<u32>,
 }
 
 const TTL: Duration = Duration::ZERO;
@@ -92,11 +106,23 @@ fn data_attr(size: u64) -> FileAttr {
 
 struct BenchFs {
     data: FileAttr,
+    /// Where the bytes of `data` live; `None` serves `FILL_BYTE`s and discards writes.
+    backing: Option<File>,
     reply_data: bool,
     cached: bool,
+    max_write: Option<u32>,
 }
 
 impl Filesystem for BenchFs {
+    fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> io::Result<()> {
+        if let Some(max_write) = self.max_write {
+            config.set_max_write(max_write).map_err(|limit| {
+                io::Error::other(format!("max_write {max_write} out of range, limit {limit}"))
+            })?;
+        }
+        Ok(())
+    }
+
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         if parent == INodeNo::ROOT && name.to_str() == Some(DATA_NAME) {
             reply.entry(&TTL, &self.data, fuser::Generation(0));
@@ -117,14 +143,18 @@ impl Filesystem for BenchFs {
         &self,
         _req: &Request,
         _ino: INodeNo,
-        _flags: OpenFlags,
+        flags: OpenFlags,
         _kill_suid_gid: bool,
         reply: ReplyOpen,
     ) {
-        let flags = if self.cached {
-            FopenFlags::empty()
-        } else {
+        let flags = if !self.cached {
             FopenFlags::FOPEN_DIRECT_IO
+        } else if flags.0 & libc::O_DIRECT != 0 {
+            // As libfuse's passthrough_hp does: the kernel serializes O_DIRECT writes to a
+            // file unless it is opened FOPEN_DIRECT_IO with FOPEN_PARALLEL_DIRECT_WRITES
+            FopenFlags::FOPEN_DIRECT_IO | FopenFlags::FOPEN_PARALLEL_DIRECT_WRITES
+        } else {
+            FopenFlags::empty()
         };
         reply.opened(FileHandle(1), flags);
     }
@@ -144,14 +174,20 @@ impl Filesystem for BenchFs {
             return reply.error(Errno::ENOENT);
         }
         let n = self.data.size.saturating_sub(offset).min(u64::from(size)) as usize;
-        if self.reply_data {
-            let buf = vec![FILL_BYTE; n];
-            reply.data(&buf);
-        } else {
-            reply.fill(n, |buf| {
+        match (&self.backing, self.reply_data) {
+            (None, false) => reply.fill(n, |buf| {
                 buf.fill(FILL_BYTE);
                 Ok(n)
-            });
+            }),
+            (None, true) => reply.data(&vec![FILL_BYTE; n]),
+            (Some(file), false) => reply.fill(n, |buf| read_full(file, buf, offset)),
+            (Some(file), true) => {
+                let mut buf = vec![0; n];
+                match read_full(file, &mut buf, offset) {
+                    Ok(len) => reply.data(&buf[..len]),
+                    Err(errno) => reply.error(errno),
+                }
+            }
         }
     }
 
@@ -160,14 +196,20 @@ impl Filesystem for BenchFs {
         _req: &Request,
         _ino: INodeNo,
         _fh: FileHandle,
-        _offset: u64,
+        offset: u64,
         data: &[u8],
         _write_flags: WriteFlags,
         _flags: OpenFlags,
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        reply.written(data.len() as u32);
+        let Some(file) = &self.backing else {
+            return reply.written(data.len() as u32);
+        };
+        match file.write_all_at(data, offset) {
+            Ok(()) => reply.written(data.len() as u32),
+            Err(err) => reply.error(Errno::from(err)),
+        }
     }
 
     fn readdir(
@@ -196,15 +238,39 @@ impl Filesystem for BenchFs {
     }
 }
 
-fn main() {
+/// Reads `buf.len()` bytes at `offset`, fewer only at the end of the file.
+fn read_full(file: &File, buf: &mut [u8], offset: u64) -> Result<usize, Errno> {
+    let mut done = 0;
+    while done < buf.len() {
+        match file.read_at(&mut buf[done..], offset + done as u64) {
+            Ok(0) => break,
+            Ok(n) => done += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(Errno::from(err)),
+        }
+    }
+    Ok(done)
+}
+
+fn main() -> io::Result<()> {
     let args = Args::parse();
     env_logger::init();
 
     let cfg = args.common_args.config();
+    let (backing, size) = match &args.backing {
+        Some(path) => {
+            let file = File::options().read(true).write(true).open(path)?;
+            let size = file.metadata()?.len();
+            (Some(file), size)
+        }
+        None => (None, args.size_gib << 30),
+    };
     let fs = BenchFs {
-        data: data_attr(args.size_gib << 30),
+        data: data_attr(size),
+        backing,
         reply_data: args.reply_data,
         cached: args.cached,
+        max_write: args.max_write,
     };
-    fuser::mount(fs, &args.common_args.mount_point, &cfg).unwrap();
+    fuser::mount(fs, &args.common_args.mount_point, &cfg)
 }

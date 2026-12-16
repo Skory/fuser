@@ -105,6 +105,24 @@ test_passthrough:
 bench:
 	cargo run --release -p fuser-tests -- transport-bench
 
+# FUSE-over-io_uring on a newer kernel than the host's: QEMU/KVM inside the fuser-uring-vm
+# image, no root or host packages needed, only /dev/kvm and Docker. See vm/README.md
+KERNEL ?= v7.3.9
+BENCH_ARGS ?= --suite plan --reps 5 --transports dev,uring,libfuse-uring,libfuse-bufpool \
+ --n-threads 4 --max-write 1048576
+
+vm_image:
+	$(DOCKER) build -t fuser-uring-vm vm/
+
+vm_build: vm_image
+	vm/build.sh
+
+vm_test: vm_build
+	KERNEL=$(KERNEL) vm/vm.sh /work/vm/guest/test.sh
+
+vm_bench: vm_build
+	KERNEL=$(KERNEL) HOST_LOAD=vm/out/host-load.tsv vm/vm.sh /work/vm/guest/bench.sh $(BENCH_ARGS)
+
 test: pre mount_tests pjdfs_tests xfstests
 	cargo test
 
