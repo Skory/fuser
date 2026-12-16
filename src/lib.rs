@@ -50,6 +50,7 @@ pub use crate::ll::request::INodeNo;
 pub use crate::ll::request::LockOwner;
 pub use crate::ll::request::Version;
 pub use crate::mnt::mount_options::Config;
+pub use crate::mnt::mount_options::IoUringMode;
 pub use crate::mnt::mount_options::MountOption;
 pub use crate::notify::Notifier;
 pub use crate::notify::PollHandle;
@@ -404,6 +405,9 @@ pub struct KernelConfig {
     default_permissions: bool,
     /// The session's ACL, for the same reason
     acl: SessionACL,
+    /// `max_pages` is capped at `max_write`'s pages (`fit_io_uring_pools`)
+    #[cfg(all(feature = "io-uring", target_os = "linux"))]
+    pages_fit_write: bool,
 }
 
 impl KernelConfig {
@@ -429,6 +433,8 @@ impl KernelConfig {
             kernel_abi,
             default_permissions,
             acl,
+            #[cfg(all(feature = "io-uring", target_os = "linux"))]
+            pages_fit_write: false,
         }
     }
 
@@ -589,6 +595,42 @@ impl KernelConfig {
         self.requested |= InitFlags::FUSE_OVER_IO_URING;
     }
 
+    /// Makes the kernel's io_uring payload size exactly `io_uring_payload_size`, which a
+    /// buffer pool needs, since the kernel cuts a pool at that size without reporting it.
+    ///
+    /// `max_write` is rounded down to whole pages and `max_pages` capped at its pages, so the
+    /// `max_pages * PAGE_SIZE` term no longer depends on the kernel's `max_pages_limit`, and
+    /// every buffer of a pool is page aligned. Both only shrink, so no request grows beyond
+    /// what the filesystem configured; reads larger than `max_write` are split.
+    #[cfg(all(feature = "io-uring", target_os = "linux"))]
+    pub(crate) fn fit_io_uring_pools(&mut self) {
+        let page = page_size::get() as u32;
+        if self.max_write >= page {
+            self.max_write -= self.max_write % page;
+        }
+        self.pages_fit_write = true;
+    }
+
+    /// The payload size of the kernel's io_uring queues for this INIT reply,
+    /// `max(8192, max_write, max_pages * PAGE_SIZE)` (`fuse_uring_create`), with the kernel's
+    /// `max_write` (at least 4096) and `max_pages` (this reply's clamped to `max_pages_limit`
+    /// when `FUSE_MAX_PAGES` is negotiated, else 32). The limit is unknown here, so this is
+    /// an upper bound, and exact after `fit_io_uring_pools`.
+    #[cfg(all(feature = "io-uring", target_os = "linux"))]
+    pub(crate) fn io_uring_payload_size(&self) -> usize {
+        /// `FUSE_DEFAULT_MAX_PAGES_PER_REQ` of `fs/fuse/fuse_i.h`
+        const DEFAULT_MAX_PAGES: usize = 32;
+        let negotiated = self.requested & self.capabilities;
+        let pages = if negotiated.contains(InitFlags::FUSE_MAX_PAGES) {
+            usize::from(self.max_pages())
+        } else {
+            DEFAULT_MAX_PAGES
+        };
+        (self.max_write.max(MIN_WRITE_SIZE as u32) as usize)
+            .max(pages * page_size::get())
+            .max(8192)
+    }
+
     /// Set the maximum number of pending background requests. Such as readahead requests.
     ///
     /// On success returns the previous value.
@@ -627,7 +669,14 @@ impl KernelConfig {
     }
 
     fn max_pages(&self) -> u16 {
-        ((max(self.max_write, self.max_readahead) - 1) / page_size::get() as u32) as u16 + 1
+        let page = page_size::get() as u32;
+        let pages = ((max(self.max_write, self.max_readahead) - 1) / page) as u16 + 1;
+        #[cfg(all(feature = "io-uring", target_os = "linux"))]
+        if self.pages_fit_write {
+            // At least one page: the kernel treats 0 as 1
+            return pages.min((self.max_write / page) as u16).max(1);
+        }
+        pages
     }
 }
 
@@ -1521,6 +1570,71 @@ mod tests {
         assert_eq!(attr.perm, 0o400);
     }
 
+    /// A pool's buffers are cut at the kernel's payload size, so after the fit
+    /// `io_uring_payload_size` must be exactly `fuse_uring_create`'s
+    /// `max(8192, max_write, max_pages * PAGE_SIZE)`, and page aligned
+    #[cfg(all(feature = "io-uring", target_os = "linux"))]
+    #[test]
+    fn io_uring_pools_fit_the_kernel_payload_size() {
+        let page = page_size::get();
+        let config = |caps: InitFlags, max_write: usize, readahead: usize| {
+            let mut c = KernelConfig::new(
+                caps,
+                readahead as u32,
+                Version(7, 46),
+                false,
+                SessionACL::All,
+            );
+            c.set_max_write(max_write as u32).unwrap();
+            c
+        };
+        let max_pages = InitFlags::FUSE_MAX_PAGES;
+        // The kernel caps max_pages at max_pages_limit (256 by default), so before the fit
+        // this is only an upper bound
+        for (caps, max_write, readahead, before, after) in [
+            // Not page aligned: rounded down, so every buffer starts on a page
+            (max_pages, (1 << 20) + 4, 1 << 20, (1 << 20) + page, 1 << 20),
+            // Readahead past max_write no longer raises max_pages
+            (max_pages, 64 << 10, 1 << 20, 1 << 20, 64 << 10),
+            // The 8192 floor, and max_write below a page asks for one page
+            (max_pages, 4096, 4096, 8192.max(page), 8192.max(page)),
+            (max_pages, 5000, 4096, 8192.max(2 * page), 8192.max(page)),
+            // Without FUSE_MAX_PAGES the kernel keeps 32 pages whatever the reply says
+            (
+                InitFlags::empty(),
+                64 << 10,
+                1 << 20,
+                32 * page,
+                (32 * page).max(64 << 10),
+            ),
+            (InitFlags::empty(), 4 << 20, 1 << 20, 4 << 20, 4 << 20),
+        ] {
+            let mut c = config(caps, max_write, readahead);
+            let case = format!("{caps:?} max_write {max_write} readahead {readahead}");
+            assert_eq!(c.io_uring_payload_size(), before, "{case}");
+            c.fit_io_uring_pools();
+            assert_eq!(c.io_uring_payload_size(), after, "{case}");
+            assert!(c.max_write as usize <= max_write, "{case}: only shrinks");
+            assert!(c.max_write as usize >= MIN_WRITE_SIZE, "{case}");
+            if max_write >= page {
+                assert_eq!(c.max_write as usize % page, 0, "{case}");
+            }
+            let pages = usize::from(c.max_pages());
+            assert!(pages >= 1);
+            assert!(pages * page <= (c.max_write as usize).max(page), "{case}");
+            if caps.contains(max_pages) {
+                // Whatever the sysctl's max_pages_limit
+                for limit in [1, 32, 256, usize::from(u16::MAX)] {
+                    let kernel = (c.max_write as usize)
+                        .max(MIN_WRITE_SIZE)
+                        .max(pages.min(limit) * page)
+                        .max(8192);
+                    assert_eq!(kernel, after, "{case}, max_pages_limit {limit}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn kernel_config_set_max_write_bounds() {
         let mut config = KernelConfig::new(
@@ -1699,7 +1813,7 @@ mod tests {
         use zerocopy::IntoBytes;
 
         use crate::ll::fuse_abi::{fuse_in_header, fuse_init_in, fuse_opcode};
-        use crate::uring::staging::test::in_header;
+        use crate::uring::fetch::test::in_header;
 
         let init_request = |flags: InitFlags| -> Vec<u8> {
             let (flags_lo, flags_hi) = (flags | InitFlags::FUSE_INIT_EXT).pair();

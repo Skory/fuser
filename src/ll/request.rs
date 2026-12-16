@@ -2427,8 +2427,11 @@ impl<'a> AnyRequest<'a> {
     /// [`RequestError::SplitLength`] if the lengths leave a negative, oversized or unaligned
     /// part of `op_in`.
     #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the buffer-pool transport is the caller")
+        not(any(test, all(feature = "io-uring", target_os = "linux"))),
+        expect(
+            dead_code,
+            reason = "only the io_uring transport fetches split requests"
+        )
     )]
     pub(crate) fn from_split(
         in_out: &'a [u8],
@@ -3230,6 +3233,59 @@ mod tests {
                 check_split_parse(&request, &units, InitFlags::empty(), &mut rng);
             }
         }
+    }
+
+    /// A NOTIFY_REPLY's `fuse_notify_retrieve_in` is 40 bytes; fewer, whole or split,
+    /// is refused, wherever the missing bytes would have been
+    #[test]
+    fn short_notify_reply_is_refused() {
+        let header_sz = size_of::<fuse_in_header>();
+        let opcode = fuse_opcode::FUSE_NOTIFY_REPLY as u32;
+        assert_eq!(size_of::<abi::fuse_notify_retrieve_in>(), 40);
+        let op_in = |args: &[u8]| {
+            let mut area = [0u8; abi::FUSE_URING_OP_IN_OUT_SZ];
+            area[..args.len()].copy_from_slice(args);
+            AlignedBuf::new(&area)
+        };
+        let parsed = |request: Result<AnyRequest<'_>, RequestError>| {
+            request.and_then(|r| r.operation().map(|op| format!("{op:?}")))
+        };
+        for len in [0, 8, 32, 39] {
+            let request = with_header(opcode, &vec![7; len]);
+            let whole = AlignedBuf::new(&request);
+            assert!(
+                matches!(
+                    parsed(AnyRequest::try_from(whole.bytes())),
+                    Err(RequestError::InsufficientData)
+                ),
+                "{len} bytes"
+            );
+            let in_out = AlignedBuf::new(&request[..header_sz]);
+            let args = &request[header_sz..];
+            // All in in_args[0], or the 8-aligned part there and the rest in the payload
+            let at = len - len % 8;
+            for (first, rest) in [(len, 0), (at, len - at), (0, len)] {
+                if first % 8 != 0 {
+                    continue;
+                }
+                let payload = AlignedBuf::new(&args[first..first + rest]);
+                let area = op_in(&args[..first]);
+                let split = AnyRequest::from_split(in_out.bytes(), area.bytes(), payload.bytes());
+                assert!(
+                    matches!(parsed(split), Err(RequestError::InsufficientData)),
+                    "{len} bytes split at {first}"
+                );
+            }
+        }
+        // 40 bytes and no data is a complete reply
+        let request = with_header(opcode, &[0; 40]);
+        let in_out = AlignedBuf::new(&request[..header_sz]);
+        let area = op_in(&request[header_sz..]);
+        let split = AnyRequest::from_split(in_out.bytes(), area.bytes(), &[]);
+        assert!(matches!(
+            split.unwrap().operation(),
+            Ok(Operation::NotifyReply(_))
+        ));
     }
 
     #[test]

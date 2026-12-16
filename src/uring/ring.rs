@@ -36,31 +36,60 @@ use zerocopy::IntoBytes;
 use crate::dev_fuse::DevFuse;
 use crate::ll::Errno;
 use crate::ll::fuse_abi as abi;
+use crate::uring::fetch::FetchError;
+use crate::uring::fetch::PayloadBuf;
+use crate::uring::fetch::PayloadSource;
+use crate::uring::fetch::Pool;
+use crate::uring::fetch::SplitRequest;
+use crate::uring::fetch::fetch;
 use crate::uring::mem::FLAGS_OFFSET;
 use crate::uring::mem::HEADER_SZ;
 use crate::uring::mem::PAYLOAD_SZ_OFFSET;
 use crate::uring::mem::RingMemory;
-use crate::uring::staging::StagingError;
-use crate::uring::staging::stage_request;
 
 /// `user_data` of the eventfd poll. Entry `user_data` is `qid << 32 | idx`, so it never gets here.
 pub(crate) const WAKE: u64 = u64::MAX;
+/// `user_data` of a setup command (ADD_QUEUE, ADD_BUFPOOL), which runs alone on the ring.
+const SETUP: u64 = u64::MAX - 1;
+/// How often a setup command answered `-EAGAIN` is retried, 1 ms apart: the kernel says
+/// that until it has processed the INIT reply, which it does before the reply's write returns.
+const SETUP_RETRIES: u32 = 100;
 /// `io_uring_sqe.len` is a `u32` at this byte offset in the uapi layout.
 const SQE_LEN_OFFSET: usize = 24;
 const OUT_HEADER_SZ: usize = size_of::<abi::fuse_out_header>();
 /// Largest SQ io_uring accepts; the CQ may be twice that.
 pub(crate) const IORING_MAX_ENTRIES: usize = 32768;
 
-/// Called once per fetched request with the commit handle and the contiguous request bytes.
-/// The slice is valid only for the duration of the call.
+/// Called once per fetched request with the commit handle and the request. The request's
+/// slices are valid only for the duration of the call.
 pub(crate) trait FetchHandler: Send {
-    fn handle(&mut self, commit: RingCommit, request: &[u8]);
+    fn handle(&mut self, commit: RingCommit, request: SplitRequest<'_>);
 }
 
-impl<F: FnMut(RingCommit, &[u8]) + Send> FetchHandler for F {
-    fn handle(&mut self, commit: RingCommit, request: &[u8]) {
+impl<F: FnMut(RingCommit, SplitRequest<'_>) + Send> FetchHandler for F {
+    fn handle(&mut self, commit: RingCommit, request: SplitRequest<'_>) {
         self(commit, request)
     }
+}
+
+/// How a ring's queues receive request and reply payloads, decided once at setup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Payloads {
+    /// Each entry registers its own buffer.
+    PerEntry,
+    /// Each queue registers a pool of `nr_bufs` buffers (Linux 7.3), and the kernel lends one
+    /// to each request that needs it until the request is committed.
+    Pool { nr_bufs: u32 },
+}
+
+/// What a ring thread sets up once released.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Setup {
+    /// Register the queues with these payloads.
+    Use(Payloads),
+    /// Try pools of `nr_bufs` buffers; the first `ADD_QUEUE` tells whether the kernel has them,
+    /// and a kernel that refuses it with `EINVAL` gets per-entry buffers instead.
+    Probe { nr_bufs: u32 },
 }
 
 /// Submission and completion queue sizes for a ring of `entries` entries. The kernel needs
@@ -119,6 +148,32 @@ impl RingIo {
         self.io.submit()
     }
 
+    /// Runs one setup command alone on the ring and returns its CQE result. Before REGISTER
+    /// nothing else is in flight, so the only CQE is the command's.
+    fn run_setup(&mut self, sqe: &squeue::Entry128) -> io::Result<i32> {
+        #[cfg(test)]
+        if let Some(res) = self.hooks.setup_result() {
+            self.hooks.setup_sqes.push(test::sqe_bytes(sqe.clone()));
+            return Ok(res);
+        }
+        self.push_or_submit(sqe)?;
+        loop {
+            match self.io.submit_and_wait(1) {
+                Err(e) if e.raw_os_error() == Some(libc::EINTR) => continue,
+                other => other?,
+            };
+            if let Some(cqe) = self.io.completion().next() {
+                if cqe.user_data() != SETUP {
+                    return Err(io::Error::other(format!(
+                        "unexpected CQE {:#x} during setup",
+                        cqe.user_data()
+                    )));
+                }
+                return Ok(cqe.result());
+            }
+        }
+    }
+
     /// Submits the queue and waits for one CQE; `timed` bounds the wait to 10 ms.
     fn submit_and_wait(&mut self, timed: bool) -> io::Result<usize> {
         if timed {
@@ -159,6 +214,8 @@ pub(crate) struct Ring {
     wake: EventFd,
     live: Mutex<Live>,
     entries: Box<[RingEntry]>,
+    /// Set by the ring thread before its first REGISTER.
+    payloads: OnceLock<Payloads>,
     /// Dropped only when `live.in_kernel` is zero; otherwise leaked, see `Drop`.
     mem: ManuallyDrop<RingMemory>,
     #[cfg(test)]
@@ -210,14 +267,20 @@ impl Live {
     }
 }
 
-/// `libc::iovec` holds `*mut c_void`, so this newtype carries the `Send + Sync` impls.
-/// Invariant: both iovecs point into `Ring::mem`, which outlives every SQE that names them.
-struct EntryIov([libc::iovec; 2]);
+/// The `iovec[2]` of an entry's REGISTER: `own` names the header and the entry's own payload
+/// buffer, `pooled` the header and `{NULL, 0}`, as a pool queue requires.
+///
+/// `libc::iovec` holds `*mut c_void`, so this type carries the `Send + Sync` impls.
+/// Invariant: every iovec points into `Ring::mem`, which outlives every SQE naming them.
+struct EntryIov {
+    own: [libc::iovec; 2],
+    pooled: [libc::iovec; 2],
+}
 // SAFETY: see the invariant above; the pointers are never dereferenced through this type.
 unsafe impl Send for EntryIov {}
 unsafe impl Sync for EntryIov {}
 
-/// Start of an entry's stride in `Ring::mem`.
+/// A location in `Ring::mem`.
 struct EntryPtr(NonNull<u8>);
 // SAFETY: the pointee is plain memory in `Ring::mem`, accessed only under the entry state
 // machine, which serializes writers.
@@ -227,9 +290,12 @@ unsafe impl Sync for EntryPtr {}
 pub(crate) struct RingEntry {
     idx: u32,
     qid: u16,
-    base: EntryPtr,
-    gap: usize,
-    payload_cap: usize,
+    /// The entry's `fuse_uring_req_header`.
+    header: EntryPtr,
+    /// The entry's own payload buffer, for a queue without a pool.
+    own: PayloadBuf,
+    /// The block of the entry's queue, where its pool lives.
+    block: EntryPtr,
     iov: EntryIov,
     state: Mutex<EntryState>,
 }
@@ -288,6 +354,8 @@ pub(crate) struct RingCommit {
     ring: Arc<Ring>,
     idx: u32,
     commit_id: u64,
+    /// The fetch's payload buffer, which the reply's payload goes into.
+    payload: PayloadBuf,
 }
 
 impl fmt::Debug for RingCommit {
@@ -296,6 +364,7 @@ impl fmt::Debug for RingCommit {
             .field("ring", &self.ring.index)
             .field("idx", &self.idx)
             .field("commit_id", &self.commit_id)
+            .field("payload_cap", &self.payload.cap())
             .finish()
     }
 }
@@ -406,7 +475,7 @@ impl RingCommit {
             // SAFETY: `Committing` makes this thread the only writer; a request slice can
             // only be live if the request had no payload, and it never covers the header
             // or the payload area.
-            unsafe { self.entry().write_reply(self.commit_id, iov) };
+            unsafe { self.entry().write_reply(self.commit_id, self.payload, iov) };
             self.ring.hand_off(self.entry(), self.commit_id);
         }
         Ok(())
@@ -421,11 +490,12 @@ impl RingCommit {
         F: FnOnce(&mut [u8]) -> Result<usize, Errno>,
     {
         let e = self.entry();
-        if max_len > e.payload_cap {
+        if max_len > self.payload.cap() {
             error!(
                 "io_uring: reply buffer of {max_len} bytes for unique {} exceeds the {} byte \
                  payload buffer; replying EINVAL",
-                self.commit_id, e.payload_cap
+                self.commit_id,
+                self.payload.cap()
             );
             let header = errno_header(self.commit_id, Errno::EINVAL);
             return self
@@ -443,9 +513,9 @@ impl RingCommit {
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let guard = FillGuard(self);
                 // SAFETY: `Committing` makes this thread the only writer, and a request slice
-                // can only be live if the request had no payload, so it ends before the
-                // payload area; `max_len <= payload_cap` keeps the slice inside it.
-                let res = unsafe { e.with_payload(max_len, f) };
+                // can only be live if the request had no payload, so it does not cover the
+                // payload buffer; `max_len <= cap` keeps the slice inside it.
+                let res = unsafe { e.with_payload(self.payload, max_len, f) };
                 std::mem::forget(guard);
                 match self.checked(res, max_len) {
                     Ok(n) => {
@@ -532,52 +602,53 @@ fn errno_header(unique: u64, errno: Errno) -> abi::fuse_out_header {
 }
 
 impl RingEntry {
-    /// Writes a reply: header into `[0, 16)`, payload into `[gap, ..)`, then the trailer. A
-    /// payload larger than the buffer, or `iov[0]` that is not a `fuse_out_header`, becomes an
-    /// `EINVAL` reply, as `/dev/fuse` would make an oversized one.
+    /// Writes a reply: header into `[0, 16)` of the entry's header, payload into `payload`,
+    /// then the trailer. A payload larger than the buffer, or `iov[0]` that is not a
+    /// `fuse_out_header`, becomes an `EINVAL` reply, as `/dev/fuse` would make an oversized
+    /// one.
     ///
     /// # Safety
     ///
     /// The caller is the entry's only writer (state `Committing`, or the ring thread right
-    /// after a CQE) and no reference into the header or payload area is live.
-    unsafe fn write_reply(&self, commit_id: u64, iov: &[IoSlice<'_>]) {
+    /// after a CQE), `payload` is the buffer of the entry's current fetch, and no reference
+    /// into the header or the payload buffer is live.
+    unsafe fn write_reply(&self, commit_id: u64, payload: PayloadBuf, iov: &[IoSlice<'_>]) {
         let payload_len: usize = iov.iter().skip(1).map(|s| s.len()).sum();
         let header = iov.first().filter(|h| h.len() == OUT_HEADER_SZ);
         let payload_sz = u32::try_from(payload_len)
             .ok()
-            .filter(|_| payload_len <= self.payload_cap);
+            .filter(|_| payload_len <= payload.cap());
         // `commit` already answered a malformed header, so only the payload can fail here
         let (Some(header), Some(payload_sz)) = (header, payload_sz) else {
             error!(
                 "io_uring: reply of {payload_len} bytes exceeds the {} byte payload buffer; \
                  replying EINVAL",
-                self.payload_cap
+                payload.cap()
             );
             // SAFETY: the caller's guarantee.
             unsafe { self.write_errno(commit_id, Errno::EINVAL) };
             return;
         };
-        let base = self.base.0.as_ptr();
-        // SAFETY: the payload fits in `payload_cap`, so every chunk lands inside the stride.
+        // SAFETY: the payload fits in the buffer, so every chunk lands inside it.
         unsafe {
-            let mut off = self.gap;
+            let mut at = payload.ptr().as_ptr();
             for chunk in iov.iter().skip(1) {
-                ptr::copy_nonoverlapping(chunk.as_ptr(), base.add(off), chunk.len());
-                off += chunk.len();
+                ptr::copy_nonoverlapping(chunk.as_ptr(), at, chunk.len());
+                at = at.add(chunk.len());
             }
             self.write_header(header, payload_sz);
         }
     }
 
     /// Writes the out header into `[0, 16)` and the trailer naming `payload_sz` bytes that
-    /// are already in the payload area.
+    /// are already in the payload buffer.
     ///
     /// # Safety
     ///
-    /// As for `write_reply`, and `payload_sz <= payload_cap`.
+    /// As for `write_reply`, and `payload_sz` is at most the fetch's buffer.
     unsafe fn write_header(&self, header: &[u8], payload_sz: u32) {
         assert_eq!(header.len(), OUT_HEADER_SZ);
-        let base = self.base.0.as_ptr();
+        let base = self.header.0.as_ptr();
         // SAFETY: the header and the trailer fields lie inside the entry's header area.
         unsafe {
             ptr::copy_nonoverlapping(header.as_ptr(), base, OUT_HEADER_SZ);
@@ -586,41 +657,52 @@ impl RingEntry {
         }
     }
 
-    /// Runs `f` on the first `len` bytes of the payload area, zeroed.
+    /// Runs `f` on the first `len` bytes of `payload`, zeroed.
     ///
     /// # Safety
     ///
-    /// As for `write_reply`, `len <= payload_cap`, and no other reference into the payload
-    /// area exists while `f` runs.
-    unsafe fn with_payload<R>(&self, len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
-        // SAFETY: `[gap, gap + len)` is inside the stride and, by the caller's guarantee,
+    /// As for `write_reply`, `len <= payload.cap()`, and no other reference into the buffer
+    /// exists while `f` runs.
+    unsafe fn with_payload<R>(
+        &self,
+        payload: PayloadBuf,
+        len: usize,
+        f: impl FnOnce(&mut [u8]) -> R,
+    ) -> R {
+        // SAFETY: the first `len` bytes are inside the buffer and, by the caller's guarantee,
         // aliased by nothing else while the slice is live.
         let buf = unsafe {
-            let payload = self.base.0.as_ptr().add(self.gap);
-            ptr::write_bytes(payload, 0, len);
-            slice::from_raw_parts_mut(payload, len)
+            let at = payload.ptr().as_ptr();
+            ptr::write_bytes(at, 0, len);
+            slice::from_raw_parts_mut(at, len)
         };
         f(buf)
     }
 
     /// # Safety
     ///
-    /// As for `write_reply`.
+    /// The caller is the entry's only writer and no reference into its header is live.
     unsafe fn write_errno(&self, commit_id: u64, errno: Errno) {
         let header = errno_header(commit_id, errno);
-        // SAFETY: the caller's guarantee; a header-only iov always passes the size checks.
-        unsafe { self.write_reply(commit_id, &[IoSlice::new(header.as_bytes())]) };
+        // SAFETY: the caller's guarantee; a header-only reply writes no payload buffer.
+        unsafe {
+            self.write_reply(
+                commit_id,
+                PayloadBuf::NONE,
+                &[IoSlice::new(header.as_bytes())],
+            );
+        };
     }
 }
 
-/// `fuse_uring_cmd_req` at the front of the 80-byte area, the rest zero for 7.46.
-fn cmd_bytes(qid: u16, commit_id: u64) -> [u8; 80] {
+/// `fuse_uring_cmd_req` at the front of the 80-byte area, the rest zero.
+fn cmd_bytes(qid: u16, commit_id: u64, arg: abi::fuse_uring_cmd_arg) -> [u8; 80] {
     let req = abi::fuse_uring_cmd_req {
         flags: 0,
         commit_id,
         qid,
         padding: [0; 6],
-        arg: abi::fuse_uring_cmd_arg::NONE,
+        arg,
     };
     let mut cmd = [0u8; 80];
     cmd[..size_of::<abi::fuse_uring_cmd_req>()].copy_from_slice(req.as_bytes());
@@ -646,6 +728,23 @@ fn set_sqe_len(sqe: squeue::Entry128, len: u32) -> squeue::Entry128 {
     unsafe { std::mem::transmute(raw) }
 }
 
+/// A setup command's CQE result as an error naming the command.
+fn check_setup(res: i32, what: &str, qid: u16) -> io::Result<()> {
+    match res {
+        0 => Ok(()),
+        r if r < 0 => {
+            let err = io::Error::from_raw_os_error(-r);
+            Err(io::Error::new(
+                err.kind(),
+                format!("io_uring: {what} for qid {qid} failed ({err})"),
+            ))
+        }
+        r => Err(io::Error::other(format!(
+            "io_uring: {what} for qid {qid} returned {r}"
+        ))),
+    }
+}
+
 /// `io_uring_enter` errors that mean the ring itself is unusable, as opposed to one SQE.
 fn is_ring_failure(err: &io::Error) -> bool {
     matches!(
@@ -655,21 +754,21 @@ fn is_ring_failure(err: &io::Error) -> bool {
 }
 
 impl Ring {
-    /// Reserves the buffers and the wake eventfd for `depth` entries on each of `qids`.
+    /// Reserves the buffers and the wake eventfd for `depth` entries on each of `qids`, with a
+    /// payload buffer of `buf` bytes (rounded up to a page) per entry.
     pub(crate) fn new(
         index: usize,
         mounted: bool,
         device: Arc<DevFuse>,
         qids: &[u16],
         depth: u32,
-        payload_cap: usize,
+        buf: usize,
     ) -> io::Result<Arc<Ring>> {
-        let n = qids
-            .len()
+        qids.len()
             .checked_mul(depth as usize)
             .filter(|n| *n > 0 && u32::try_from(*n).is_ok())
             .ok_or_else(|| io::Error::other("io_uring: invalid entry count"))?;
-        let mem = RingMemory::new(n, payload_cap)?;
+        let mem = RingMemory::new(qids.len(), depth as usize, buf)?;
         let wake = EventFd::from_value_and_flags(0, EfdFlags::EFD_CLOEXEC | EfdFlags::EFD_NONBLOCK)
             .map_err(|err| io::Error::other(format!("creating the wake eventfd failed ({err})")))?;
         let entries = qids
@@ -677,25 +776,34 @@ impl Ring {
             .flat_map(|&qid| std::iter::repeat_n(qid, depth as usize))
             .enumerate()
             .map(|(idx, qid)| {
-                let base = mem.entry(idx);
-                let iov = [
-                    libc::iovec {
-                        iov_base: base.as_ptr().cast(),
-                        iov_len: HEADER_SZ,
-                    },
-                    libc::iovec {
-                        // SAFETY: gap < stride, inside the entry's stride.
-                        iov_base: unsafe { base.add(mem.gap()) }.as_ptr().cast(),
-                        iov_len: mem.payload_cap(),
-                    },
-                ];
+                let header = libc::iovec {
+                    iov_base: mem.header(idx).as_ptr().cast(),
+                    iov_len: HEADER_SZ,
+                };
+                let own = PayloadBuf::new(mem.payload(idx), mem.buf_size());
+                let iov = EntryIov {
+                    own: [
+                        header,
+                        libc::iovec {
+                            iov_base: own.ptr().as_ptr().cast(),
+                            iov_len: own.cap(),
+                        },
+                    ],
+                    pooled: [
+                        header,
+                        libc::iovec {
+                            iov_base: ptr::null_mut(),
+                            iov_len: 0,
+                        },
+                    ],
+                };
                 RingEntry {
                     idx: idx as u32,
                     qid,
-                    base: EntryPtr(base),
-                    gap: mem.gap(),
-                    payload_cap: mem.payload_cap(),
-                    iov: EntryIov(iov),
+                    header: EntryPtr(mem.header(idx)),
+                    own,
+                    block: EntryPtr(mem.queue_block(idx)),
+                    iov,
                     state: Mutex::new(EntryState::Dead),
                 }
             })
@@ -717,10 +825,34 @@ impl Ring {
                 exited: false,
             }),
             entries,
+            payloads: OnceLock::new(),
             mem: ManuallyDrop::new(mem),
             #[cfg(test)]
             hooks: test::RingHooks::default(),
         }))
+    }
+
+    /// How the queues of this ring receive payloads; per entry until setup decides.
+    pub(crate) fn payloads(&self) -> Payloads {
+        self.payloads.get().copied().unwrap_or(Payloads::PerEntry)
+    }
+
+    /// Bytes of one payload buffer: a pool queue's buffers must be exactly the kernel's
+    /// payload size.
+    pub(crate) fn buf_size(&self) -> usize {
+        self.mem.buf_size()
+    }
+
+    /// Where entry `e`'s next fetch finds its payload buffer.
+    fn payload_source(&self, e: &RingEntry) -> PayloadSource {
+        match self.payloads() {
+            Payloads::PerEntry => PayloadSource::Own(e.own),
+            Payloads::Pool { nr_bufs } => PayloadSource::Pool(Pool {
+                base: e.block.0,
+                buf: self.mem.buf_size(),
+                nr_bufs,
+            }),
+        }
     }
 
     /// How many `fill` replies were written straight into an entry.
@@ -754,12 +886,16 @@ impl Ring {
     }
 
     fn register_sqe(&self, e: &RingEntry) -> squeue::Entry128 {
+        let iov = match self.payloads() {
+            Payloads::PerEntry => &e.iov.own,
+            Payloads::Pool { .. } => &e.iov.pooled,
+        };
         let sqe = opcode::UringCmd80::new(
             types::Fd(self.device.as_raw_fd()),
             abi::fuse_uring_cmd::FUSE_IO_URING_CMD_REGISTER as u32,
         )
-        .cmd(cmd_bytes(e.qid, 0))
-        .addr(Some(e.iov.0.as_ptr() as u64))
+        .cmd(cmd_bytes(e.qid, 0, abi::fuse_uring_cmd_arg::NONE))
+        .addr(Some(iov.as_ptr() as u64))
         .build()
         .user_data(user_data(e.qid, e.idx));
         set_sqe_len(sqe, 2)
@@ -770,9 +906,38 @@ impl Ring {
             types::Fd(self.device.as_raw_fd()),
             abi::fuse_uring_cmd::FUSE_IO_URING_CMD_COMMIT_AND_FETCH as u32,
         )
-        .cmd(cmd_bytes(e.qid, commit_id))
+        .cmd(cmd_bytes(e.qid, commit_id, abi::fuse_uring_cmd_arg::NONE))
         .build()
         .user_data(user_data(e.qid, e.idx))
+    }
+
+    fn add_queue_sqe(&self, qid: u16) -> squeue::Entry128 {
+        opcode::UringCmd80::new(
+            types::Fd(self.device.as_raw_fd()),
+            abi::fuse_uring_cmd::FUSE_IO_URING_CMD_ADD_QUEUE as u32,
+        )
+        .cmd(cmd_bytes(qid, 0, abi::fuse_uring_cmd_arg::NONE))
+        .build()
+        .user_data(SETUP)
+    }
+
+    /// `ADD_BUFPOOL` of the first `nr_bufs` buffers of `e`'s queue block, `e`'s queue's pool.
+    /// The pool's length is a `u32`, which `RingSet::new` sized `nr_bufs` for.
+    fn add_bufpool_sqe(&self, e: &RingEntry, nr_bufs: u32) -> io::Result<squeue::Entry128> {
+        let len = u32::try_from(nr_bufs as usize * self.mem.buf_size()).map_err(|_| {
+            io::Error::other(format!(
+                "a pool of {nr_bufs} buffers of {} bytes exceeds 4 GiB",
+                self.mem.buf_size()
+            ))
+        })?;
+        let arg = abi::fuse_uring_cmd_arg::bufpool(e.block.0.as_ptr() as u64, len);
+        Ok(opcode::UringCmd80::new(
+            types::Fd(self.device.as_raw_fd()),
+            abi::fuse_uring_cmd::FUSE_IO_URING_CMD_ADD_BUFPOOL as u32,
+        )
+        .cmd(cmd_bytes(e.qid, 0, arg))
+        .build()
+        .user_data(SETUP))
     }
 
     fn wake_sqe(&self) -> squeue::Entry128 {
@@ -783,22 +948,28 @@ impl Ring {
             .into()
     }
 
-    /// Body of `fuser-ring-{r}`. `go` is released once the INIT reply was written,
-    /// `registered` reports the REGISTER submit result back, `handler_rx` delivers the
-    /// handler once the session runs.
+    /// Body of `fuser-ring-{r}`. `go` is released once the INIT reply was written and says
+    /// how to set the queues up, `registered` reports the payloads and the REGISTER submit
+    /// result back, `handler_rx` delivers the handler once the session runs.
     pub(crate) fn thread_main(
         self: Arc<Ring>,
         mut io: RingIo,
-        go: mpsc::Receiver<()>,
-        registered: mpsc::Sender<io::Result<()>>,
+        go: mpsc::Receiver<Setup>,
+        registered: mpsc::Sender<io::Result<Payloads>>,
         handler_rx: mpsc::Receiver<Box<dyn FetchHandler>>,
     ) -> io::Result<()> {
         self.ring_thread.set(thread::current().id()).ok();
-        if go.recv().is_err() {
+        let Ok(setup) = go.recv() else {
             // Nothing was registered, so `in_kernel` is 0 and `Drop` unmaps
             return Ok(());
-        }
-        let reg = io.enable().and_then(|()| self.register_all(&mut io));
+        };
+        let reg = io
+            .enable()
+            .and_then(|()| self.set_up(&mut io, setup))
+            .and_then(|payloads| {
+                self.register_all(&mut io)?;
+                Ok(payloads)
+            });
         let ok = reg.is_ok();
         let _ = registered.send(reg);
         if !ok {
@@ -828,7 +999,7 @@ impl Ring {
                      dropped before it was run",
                     self.index
                 );
-                Box::new(|c: RingCommit, _: &[u8]| c.commit_errno(Errno::EIO))
+                Box::new(|c: RingCommit, _: SplitRequest<'_>| c.commit_errno(Errno::EIO))
             }
             Err(_) => {
                 // Returning closes the ring fd, which cancels the commands and releases their
@@ -855,6 +1026,53 @@ impl Ring {
         match outcome {
             Err(e) => Err(e),
             Ok(()) => live.fatal.take().map_or(Ok(()), Err),
+        }
+    }
+
+    /// Creates the ring's queues with their pools when `setup` asks for pools, and fixes the
+    /// ring's payloads. A queue that exists may not get a pool any more, and a kernel that
+    /// has pools refuses `ADD_QUEUE` only for a reason REGISTER would fail on too, so any
+    /// failure but the probe's `EINVAL` is the session's.
+    fn set_up(&self, io: &mut RingIo, setup: Setup) -> io::Result<Payloads> {
+        let (nr_bufs, probe) = match setup {
+            Setup::Use(Payloads::PerEntry) => return Ok(self.fix_payloads(Payloads::PerEntry)),
+            Setup::Use(Payloads::Pool { nr_bufs }) => (nr_bufs, false),
+            Setup::Probe { nr_bufs } => (nr_bufs, true),
+        };
+        // Entries are numbered queue by queue
+        for (n, queue) in self.entries.chunk_by(|a, b| a.qid == b.qid).enumerate() {
+            let e = &queue[0];
+            let res = self.setup_command(io, &self.add_queue_sqe(e.qid))?;
+            if probe && n == 0 && res == -libc::EINVAL {
+                debug!(
+                    "io_uring: ring {} has no ADD_QUEUE (EINVAL); using a payload buffer per \
+                     entry",
+                    self.index
+                );
+                return Ok(self.fix_payloads(Payloads::PerEntry));
+            }
+            check_setup(res, "ADD_QUEUE", e.qid)?;
+            let res = self.setup_command(io, &self.add_bufpool_sqe(e, nr_bufs)?)?;
+            check_setup(res, "ADD_BUFPOOL", e.qid)?;
+        }
+        Ok(self.fix_payloads(Payloads::Pool { nr_bufs }))
+    }
+
+    fn fix_payloads(&self, payloads: Payloads) -> Payloads {
+        *self.payloads.get_or_init(|| payloads)
+    }
+
+    /// `RingIo::run_setup`, retrying `-EAGAIN` and `-EINTR`.
+    fn setup_command(&self, io: &mut RingIo, sqe: &squeue::Entry128) -> io::Result<i32> {
+        let mut tries = 0;
+        loop {
+            let res = io.run_setup(sqe)?;
+            if (res == -libc::EAGAIN || res == -libc::EINTR) && tries < SETUP_RETRIES {
+                tries += 1;
+                thread::sleep(std::time::Duration::from_millis(1));
+                continue;
+            }
+            return Ok(res);
         }
     }
 
@@ -978,6 +1196,8 @@ impl Ring {
             live.in_kernel += 1;
             live.pending.push(e.idx);
         }
+        #[cfg(test)]
+        self.hooks.queued(e);
         if self.ring_thread.get() != Some(&thread::current().id()) {
             if let Err(err) = self.wake.write(1) {
                 // The commit stays queued; the next CQE-driven pass picks it up
@@ -1142,25 +1362,30 @@ impl Ring {
         self.retire(e, Some(err));
     }
 
-    /// A CQE with `res == 0`: stage, dispatch, and finish whatever dispatch left behind.
+    /// A CQE with `res == 0`: check the fetch, dispatch it, and finish whatever dispatch left
+    /// behind.
     fn handle_fetch(self: &Arc<Self>, e: &RingEntry, handler: &mut dyn FetchHandler) {
+        // The header is copied out, so that a reply written into the ring's header while the
+        // request is dispatched never aliases it
         // SAFETY: the CQE for this entry just arrived, so the kernel is done writing the
-        // stride and no reference into it exists.
-        let staged = match unsafe { stage_request(e.base.0, e.gap, e.payload_cap) } {
-            Ok(staged) => staged,
-            Err(StagingError::ZeroCommitId) => {
+        // header, which is aligned and no reference into which exists.
+        let header: abi::fuse_uring_req_header = unsafe { e.header.0.cast().read() };
+        let fetched = match fetch(&header, self.payload_source(e)) {
+            Ok(fetched) => fetched,
+            Err(FetchError::ZeroCommitId) => {
                 error!("io_uring: fetched entry with commit_id 0 on qid {}", e.qid);
                 self.retire(e, Some(io::Error::other("fetched entry with commit_id 0")));
                 return;
             }
-            Err(StagingError::Malformed {
+            Err(FetchError::Malformed {
                 commit_id,
-                in_len,
                 payload_sz,
+                offset,
+                flags,
             }) => {
                 error!(
-                    "io_uring: malformed fetch on qid {} (len {in_len}, payload_sz {payload_sz}); \
-                     replying EIO",
+                    "io_uring: malformed fetch on qid {} (payload_sz {payload_sz}, offset \
+                     {offset}, flags {flags:#x}); replying EIO",
                     e.qid
                 );
                 // SAFETY: as above, the ring thread is the entry's only writer right now.
@@ -1171,11 +1396,11 @@ impl Ring {
                 return;
             }
         };
-        let commit_id = staged.commit_id;
+        let commit_id = fetched.commit_id;
         {
             let mut state = e.state.lock();
             *state = EntryState::Dispatching {
-                direct_ok: staged.payload_sz == 0,
+                direct_ok: fetched.payload_sz == 0,
                 reply_taken: false,
                 commit_id,
             };
@@ -1184,13 +1409,15 @@ impl Ring {
             live.outstanding += 1;
         }
         {
-            // SAFETY: `stage_request` made `[req, req + len)` one contiguous request inside
-            // the stride; the slice ends with this block, before the entry is touched again.
-            let request = unsafe { slice::from_raw_parts(staged.req.as_ptr(), staged.len) };
+            // SAFETY: a reply while the request is live is written straight into the payload
+            // buffer only if `direct_ok`, when the request's part of it is empty; the request
+            // ends with this block, before the entry is touched again.
+            let request = unsafe { fetched.request(&header) };
             let commit = RingCommit {
                 ring: Arc::clone(self),
                 idx: e.idx,
                 commit_id,
+                payload: fetched.payload,
             };
             handler.handle(commit, request);
         }
@@ -1234,7 +1461,13 @@ impl Ring {
         if let Some((bytes, commit_id)) = reply {
             let (header, payload) = bytes.split_at(bytes.len().min(OUT_HEADER_SZ));
             // SAFETY: `Committing`, and the request slice is gone.
-            unsafe { e.write_reply(commit_id, &[IoSlice::new(header), IoSlice::new(payload)]) };
+            unsafe {
+                e.write_reply(
+                    commit_id,
+                    fetched.payload,
+                    &[IoSlice::new(header), IoSlice::new(payload)],
+                );
+            };
             self.hand_off(e, commit_id);
         }
     }
@@ -1268,14 +1501,11 @@ pub(crate) mod test {
     use std::time::Instant;
 
     use super::*;
-    use crate::ll::AnyRequest;
     use crate::ll::Operation;
     use crate::ll::fuse_abi::fuse_opcode;
-    use crate::uring::mem::COMMIT_ID_OFFSET;
-    use crate::uring::mem::OP_IN_OFFSET;
+    use crate::uring::fetch::test::fetch_header;
     use crate::uring::mem::test::UNMAP_CHECK;
     use crate::uring::mem::test::is_mapped;
-    use crate::uring::staging::test::in_header;
 
     /// Test-only observation and fault injection on the io_uring.
     #[derive(Default)]
@@ -1285,9 +1515,19 @@ pub(crate) mod test {
         submits: usize,
         /// Errno `enable` fails with instead of enabling the ring.
         fail_enable: Option<i32>,
+        /// When set, setup commands complete with these results in turn instead of entering
+        /// the kernel, standing in for a kernel with buffer pools; each records its SQE.
+        fake_setup: Option<std::collections::VecDeque<i32>>,
+        pub(super) setup_sqes: Vec<[u8; 128]>,
     }
 
     impl IoHooks {
+        /// The faked result of the next setup command, `None` to run it for real.
+        pub(super) fn setup_result(&mut self) -> Option<i32> {
+            let res = self.fake_setup.as_mut()?.pop_front();
+            Some(res.expect("a faked setup result for every command"))
+        }
+
         pub(super) fn before_submit(&mut self) -> io::Result<()> {
             self.submits += 1;
             match self.fail_submit.take() {
@@ -1308,6 +1548,9 @@ pub(crate) mod test {
     pub(super) struct RingHooks {
         /// Receives the index of every entry whose COMMIT_AND_FETCH `flush_pending` pushed.
         flushed: Mutex<Option<Sender<u32>>>,
+        /// Runs on the replying thread as soon as an entry's commit is queued in `pending`:
+        /// the first instant the ring thread may push it and the kernel may read the reply.
+        queued: Mutex<Option<QueuedHook>>,
         /// SQEs the ring thread pushes at the top of its next pass.
         inject: Mutex<Vec<squeue::Entry128>>,
         /// `WAKE` CQEs with a negative result seen so far.
@@ -1322,7 +1565,15 @@ pub(crate) mod test {
         pub(super) direct_fills: AtomicUsize,
     }
 
+    type QueuedHook = Box<dyn Fn(&RingEntry) + Send>;
+
     impl RingHooks {
+        pub(super) fn queued(&self, e: &RingEntry) {
+            if let Some(hook) = &*self.queued.lock() {
+                hook(e);
+            }
+        }
+
         pub(super) fn flushed(&self, idx: u32) {
             if let Some(tx) = &*self.flushed.lock() {
                 tx.send(idx).unwrap();
@@ -1337,7 +1588,7 @@ pub(crate) mod test {
         }
     }
 
-    fn sqe_bytes(sqe: squeue::Entry128) -> [u8; 128] {
+    pub(super) fn sqe_bytes(sqe: squeue::Entry128) -> [u8; 128] {
         // SAFETY: as in `set_sqe_len`.
         unsafe { std::mem::transmute(sqe) }
     }
@@ -1448,24 +1699,44 @@ pub(crate) mod test {
 
     fn header_bytes(e: &RingEntry) -> [u8; HEADER_SZ] {
         // SAFETY: test-owned entry with no command pending.
-        unsafe { ptr::read_unaligned(e.base.0.as_ptr().cast()) }
+        unsafe { ptr::read_unaligned(e.header.0.as_ptr().cast()) }
     }
 
-    /// Writes what the kernel writes on fetch into a real entry
+    /// Writes what the kernel writes on fetch into a real entry with its own buffer
     fn fake_fetch(e: &RingEntry, unique: u64, opcode: fuse_opcode, op_in: &[u8], payload: &[u8]) {
-        let len = (40 + op_in.len() + payload.len()) as u32;
-        let header = in_header(len, opcode as u32, unique);
-        let base = e.base.0.as_ptr();
-        // SAFETY: test-owned entry with no command pending and no reference live.
+        fake_fetch_at(e, unique, opcode as u32, op_in, payload, e.own.ptr(), 0);
+    }
+
+    /// Writes what the kernel writes on fetch for a pool queue: the payload into the buffer
+    /// `offset` bytes into the entry's queue block
+    fn fake_fetch_pooled(
+        e: &RingEntry,
+        unique: u64,
+        opcode: fuse_opcode,
+        op_in: &[u8],
+        payload: &[u8],
+        offset: u32,
+    ) {
+        // SAFETY: test offsets stay inside the block.
+        let at = unsafe { e.block.0.add(offset as usize) };
+        fake_fetch_at(e, unique, opcode as u32, op_in, payload, at, offset);
+    }
+
+    fn fake_fetch_at(
+        e: &RingEntry,
+        unique: u64,
+        opcode: u32,
+        op_in: &[u8],
+        payload: &[u8],
+        at: NonNull<u8>,
+        offset: u32,
+    ) {
+        let header = fetch_header(unique, opcode, op_in, payload.len(), offset);
+        // SAFETY: test-owned entry with no command pending and no reference live; the
+        // payload fits the buffer at `at`.
         unsafe {
-            ptr::copy_nonoverlapping(header.as_ptr(), base, header.len());
-            ptr::copy_nonoverlapping(op_in.as_ptr(), base.add(OP_IN_OFFSET), op_in.len());
-            ptr::write_unaligned(base.add(COMMIT_ID_OFFSET).cast::<u64>(), unique);
-            ptr::write_unaligned(
-                base.add(PAYLOAD_SZ_OFFSET).cast::<u32>(),
-                payload.len() as u32,
-            );
-            ptr::copy_nonoverlapping(payload.as_ptr(), base.add(e.gap), payload.len());
+            e.header.0.cast().write(header);
+            ptr::copy_nonoverlapping(payload.as_ptr(), at.as_ptr(), payload.len());
         }
     }
 
@@ -1481,6 +1752,7 @@ pub(crate) mod test {
             ring: Arc::clone(ring),
             idx: idx as u32,
             commit_id,
+            payload: ring.entries[idx].own,
         }
     }
 
@@ -1500,6 +1772,7 @@ pub(crate) mod test {
             ring,
             idx: 0,
             commit_id: 7,
+            payload: PayloadBuf::NONE,
         }
     }
 
@@ -1533,8 +1806,8 @@ pub(crate) mod test {
     struct Started {
         thread: thread::JoinHandle<io::Result<()>>,
         handler_tx: mpsc::Sender<Box<dyn FetchHandler>>,
-        registered: mpsc::Receiver<io::Result<()>>,
-        go: mpsc::Sender<()>,
+        registered: mpsc::Receiver<io::Result<Payloads>>,
+        go: mpsc::Sender<Setup>,
     }
 
     fn start(ring: &Arc<Ring>, io: RingIo) -> Started {
@@ -1555,7 +1828,7 @@ pub(crate) mod test {
 
     impl Started {
         fn registered(&self) {
-            self.go.send(()).unwrap();
+            self.go.send(Setup::Use(Payloads::PerEntry)).unwrap();
             self.registered
                 .recv_timeout(Duration::from_secs(5))
                 .unwrap()
@@ -1609,7 +1882,7 @@ pub(crate) mod test {
         assert_eq!(reg[1], 0, "no IOSQE flags");
         assert_eq!(u32_at(&reg, 4), fd);
         assert_eq!(u32_at(&reg, 8), 1, "REGISTER");
-        assert_eq!(u64_at(&reg, 16), e.iov.0.as_ptr() as u64);
+        assert_eq!(u64_at(&reg, 16), e.iov.own.as_ptr() as u64);
         assert_eq!(u32_at(&reg, 24), 2, "len is the iovec count");
         assert_eq!(u64_at(&reg, 32), user_data(2, 2));
         // cmd: fuse_uring_cmd_req { flags 0, commit_id 0, qid 2 }, rest zero
@@ -1617,15 +1890,11 @@ pub(crate) mod test {
         assert_eq!(u64_at(&reg, 56), 0);
         assert_eq!(u16_at(&reg, 64), 2);
         assert!(reg[66..128].iter().all(|b| *b == 0));
-        assert_eq!(e.iov.0[0].iov_base, e.base.0.as_ptr().cast());
-        assert_eq!(e.iov.0[0].iov_len, 288);
-        assert_eq!(
-            e.iov.0[1].iov_base as usize,
-            e.base.0.as_ptr() as usize + e.gap
-        );
-        assert_eq!(e.iov.0[1].iov_len, ring.mem.payload_cap());
-        assert!(ring.mem.payload_cap() >= 8192);
-        assert_eq!(e.gap, page_size::get());
+        assert_eq!(e.iov.own[0].iov_base, e.header.0.as_ptr().cast());
+        assert_eq!(e.iov.own[0].iov_len, 288);
+        assert_eq!(e.iov.own[1].iov_base, e.own.ptr().as_ptr().cast());
+        assert_eq!(e.iov.own[1].iov_len, ring.buf_size());
+        assert!(ring.buf_size() >= 8192);
         assert_eq!(ring.reserved_bytes(), ring.mem.len());
 
         let commit = sqe_bytes(ring.commit_sqe(e, 0xDEAD_BEEF_0000_0042));
@@ -1727,12 +1996,12 @@ pub(crate) mod test {
         let Some(ring) = big_ring(2, true) else {
             return;
         };
-        let base = ring.mem.entry(0).as_ptr() as usize;
+        let base = ring.mem.header(0).as_ptr() as usize;
         let started = start(&ring, io);
         started.registered();
         started
             .handler_tx
-            .send(Box::new(|_: RingCommit, _: &[u8]| {
+            .send(Box::new(|_: RingCommit, _: SplitRequest<'_>| {
                 panic!("nothing is fetched from {NOT_FUSE}")
             }))
             .unwrap();
@@ -1762,7 +2031,7 @@ pub(crate) mod test {
         let Some(ring) = big_ring(2, true) else {
             return;
         };
-        let base = ring.mem.entry(0).as_ptr() as usize;
+        let base = ring.mem.header(0).as_ptr() as usize;
         let started = start(&ring, io);
         drop(started.go);
         started.thread.join().unwrap().unwrap();
@@ -1784,10 +2053,10 @@ pub(crate) mod test {
         let Some(ring) = big_ring(2, true) else {
             return;
         };
-        let base = ring.mem.entry(0).as_ptr() as usize;
+        let base = ring.mem.header(0).as_ptr() as usize;
         io.hooks.fail_enable = Some(libc::EBADFD);
         let started = start(&ring, io);
-        started.go.send(()).unwrap();
+        started.go.send(Setup::Use(Payloads::PerEntry)).unwrap();
         let err = started
             .registered
             .recv_timeout(Duration::from_secs(5))
@@ -1808,7 +2077,7 @@ pub(crate) mod test {
     fn dropped_from_fd_session_abandons_the_ring() {
         let Some(io) = try_ring_io(8, 16) else { return };
         let ring = fake_ring(2, false);
-        let base = ring.mem.entry(0).as_ptr() as usize;
+        let base = ring.mem.header(0).as_ptr() as usize;
         let started = start(&ring, io);
         started.registered();
         drop(started.handler_tx);
@@ -1823,7 +2092,7 @@ pub(crate) mod test {
     fn failed_start_abandons_a_registered_ring() {
         let Some(io) = try_ring_io(8, 16) else { return };
         let ring = fake_ring(2, true);
-        let base = ring.mem.entry(0).as_ptr() as usize;
+        let base = ring.mem.header(0).as_ptr() as usize;
         let started = start(&ring, io);
         started.registered();
         ring.abandon();
@@ -1891,7 +2160,8 @@ pub(crate) mod test {
                 thread::spawn(move || {
                     ring.ring_thread.set(thread::current().id()).ok();
                     io.enable().unwrap();
-                    let mut handler = |_: RingCommit, _: &[u8]| panic!("nothing is fetched");
+                    let mut handler =
+                        |_: RingCommit, _: SplitRequest<'_>| panic!("nothing is fetched");
                     let outcome = ring.serve(&mut io, &mut handler);
                     (outcome, io)
                 })
@@ -2036,7 +2306,7 @@ pub(crate) mod test {
             thread::spawn(move || {
                 ring.ring_thread.set(thread::current().id()).ok();
                 io.enable().unwrap();
-                let mut handler = |_: RingCommit, _: &[u8]| {};
+                let mut handler = |_: RingCommit, _: SplitRequest<'_>| {};
                 ring.serve(&mut io, &mut handler)
             })
         };
@@ -2076,7 +2346,7 @@ pub(crate) mod test {
             thread::spawn(move || {
                 ring.ring_thread.set(thread::current().id()).ok();
                 io.enable().unwrap();
-                let mut handler = |_: RingCommit, _: &[u8]| {};
+                let mut handler = |_: RingCommit, _: SplitRequest<'_>| {};
                 ring.serve(&mut io, &mut handler)
             })
         };
@@ -2163,7 +2433,7 @@ pub(crate) mod test {
         for (ud, res) in cqes {
             io.push_or_submit(&nop_with_result(ud, res)).unwrap();
         }
-        let mut handler = |_: RingCommit, _: &[u8]| panic!("no entry was fetched");
+        let mut handler = |_: RingCommit, _: SplitRequest<'_>| panic!("no entry was fetched");
         ring.ring_thread.set(thread::current().id()).ok();
         ring.serve(&mut io, &mut handler).unwrap();
         let live = ring.live.lock();
@@ -2222,7 +2492,8 @@ pub(crate) mod test {
             .unwrap();
         io.push_or_submit(&nop_with_result(user_data(1, 1), -libc::ENOTCONN))
             .unwrap();
-        let mut handler = |_: RingCommit, _: &[u8]| panic!("no counted entry was fetched");
+        let mut handler =
+            |_: RingCommit, _: SplitRequest<'_>| panic!("no counted entry was fetched");
         ring.ring_thread.set(thread::current().id()).ok();
         ring.serve(&mut io, &mut handler).unwrap();
         let live = ring.live.lock();
@@ -2252,7 +2523,7 @@ pub(crate) mod test {
             .unwrap();
         io.push_or_submit(&nop_with_result(user_data(1, 1), -libc::ENOTCONN))
             .unwrap();
-        let mut handler = |_: RingCommit, _: &[u8]| panic!("no entry was fetched");
+        let mut handler = |_: RingCommit, _: SplitRequest<'_>| panic!("no entry was fetched");
         ring.ring_thread.set(thread::current().id()).ok();
         ring.serve(&mut io, &mut handler).unwrap();
         let live = ring.live.lock();
@@ -2308,8 +2579,8 @@ pub(crate) mod test {
             fake_fetch(e, 9, fuse_opcode::FUSE_LOOKUP, &[], b"hello\0");
             set_in_kernel(&ring, 0, 0);
 
-            let mut handler = |commit: RingCommit, request: &[u8]| {
-                let req = AnyRequest::try_from(request).unwrap();
+            let mut handler = |commit: RingCommit, request: SplitRequest<'_>| {
+                let req = request.parse().unwrap();
                 assert_eq!(req.unique().0, 9);
                 match req.operation().unwrap() {
                     Operation::Lookup(l) => assert_eq!(l.name().to_str().unwrap(), "hello"),
@@ -2333,7 +2604,7 @@ pub(crate) mod test {
                     .unwrap();
                 assert_eq!(state_name(&commit.ring.entries[0]), "Deferred");
                 // Nothing was written yet: the request bytes are intact
-                assert_eq!(&request[40..], b"hello\0");
+                assert_eq!(request.payload, b"hello\0");
             };
             ring.handle_fetch(e, &mut handler);
 
@@ -2348,7 +2619,7 @@ pub(crate) mod test {
             assert_eq!(u64_at(&bytes, 8), 9);
             assert_eq!(u32_at(&bytes, PAYLOAD_SZ_OFFSET), 8);
             // SAFETY: test-owned entry, no command pending.
-            let payload = unsafe { slice::from_raw_parts(e.base.0.as_ptr().add(e.gap), 8) };
+            let payload = unsafe { slice::from_raw_parts(e.own.ptr().as_ptr(), 8) };
             assert_eq!(payload, b"abcdefgh");
             ring.live.lock().in_kernel = 0;
             done_tx.send(()).unwrap();
@@ -2368,7 +2639,7 @@ pub(crate) mod test {
         fake_fetch(e, 21, fuse_opcode::FUSE_GETATTR, &getattr_in, &[]);
         set_in_kernel(&ring, 0, 0);
         set_in_kernel(&ring, 1, 0);
-        let mut handler = |commit: RingCommit, _: &[u8]| {
+        let mut handler = |commit: RingCommit, _: SplitRequest<'_>| {
             let header = ok_header(21);
             commit.commit(&[IoSlice::new(header.as_bytes())]).unwrap();
             assert_eq!(state_name(&commit.ring.entries[0]), "Pending");
@@ -2392,12 +2663,13 @@ pub(crate) mod test {
         let e = &ring.entries[1];
         fake_fetch(e, 22, fuse_opcode::FUSE_GETATTR, &getattr_in, &[]);
         let (tx, rx) = mpsc::channel();
-        let mut handler = |commit: RingCommit, _: &[u8]| {
+        let mut handler = |commit: RingCommit, _: SplitRequest<'_>| {
             // A stale handle for an earlier fetch of this entry must not flip reply_taken
             RingCommit {
                 ring: Arc::clone(&commit.ring),
                 idx: commit.idx,
                 commit_id: 2,
+                payload: commit.ring.entries[commit.idx as usize].own,
             }
             .reply_created();
             assert!(matches!(
@@ -2441,7 +2713,7 @@ pub(crate) mod test {
         fake_fetch(e, 23, fuse_opcode::FUSE_GETATTR, &getattr_in, &[]);
         *e.state.lock() = EntryState::InKernel { last: 21 };
         ring.live.lock().pending.clear();
-        let mut handler = |_: RingCommit, _: &[u8]| {};
+        let mut handler = |_: RingCommit, _: SplitRequest<'_>| {};
         ring.handle_fetch(e, &mut handler);
         assert_eq!(state_name(e), "Pending");
         let bytes = header_bytes(e);
@@ -2459,7 +2731,7 @@ pub(crate) mod test {
         let e = &ring.entries[0];
         fake_fetch(e, 71, fuse_opcode::FUSE_GETATTR, &[0; 16], &[]);
         set_in_kernel(&ring, 0, 0);
-        let mut handler = |commit: RingCommit, _: &[u8]| {
+        let mut handler = |commit: RingCommit, _: SplitRequest<'_>| {
             *commit.ring.entries[0].state.lock() = EntryState::Committing;
         };
         ring.handle_fetch(e, &mut handler);
@@ -2481,7 +2753,7 @@ pub(crate) mod test {
         let e = &ring.entries[0];
         fake_fetch(e, 72, fuse_opcode::FUSE_GETATTR, &[0; 16], &[]);
         set_in_kernel(&ring, 0, 0);
-        let mut handler = |commit: RingCommit, _: &[u8]| {
+        let mut handler = |commit: RingCommit, _: SplitRequest<'_>| {
             *commit.ring.entries[0].state.lock() = EntryState::Dead;
         };
         ring.handle_fetch(e, &mut handler);
@@ -2493,7 +2765,7 @@ pub(crate) mod test {
         ring.ring_thread.set(thread::current().id()).ok();
         let e = &ring.entries[0];
         let commit = fake_dispatched(&ring, 0, 31);
-        let too_big = vec![1u8; e.payload_cap + 1];
+        let too_big = vec![1u8; e.own.cap() + 1];
         let header = abi::fuse_out_header {
             len: 16 + too_big.len() as u32,
             error: 0,
@@ -2526,6 +2798,7 @@ pub(crate) mod test {
             ring: Arc::clone(&ring),
             idx: 0,
             commit_id: 33,
+            payload: ring.entries[0].own,
         };
         commit
             .commit(&[IoSlice::new(b"short"), IoSlice::new(&[0; 64])])
@@ -2544,30 +2817,445 @@ pub(crate) mod test {
         ring.live.lock().in_kernel = 0;
     }
 
+    /// Writes a fetch header whose trailer the test sets, without any payload bytes
+    fn fake_trailer(e: &RingEntry, header: abi::fuse_uring_req_header) {
+        // SAFETY: test-owned entry with no command pending and no reference live.
+        unsafe { e.header.0.cast().write(header) };
+    }
+
     #[test]
     fn malformed_fetch_is_answered_with_eio() {
         let ring = fake_ring(1, true);
         ring.ring_thread.set(thread::current().id()).ok();
         let e = &ring.entries[0];
-        // op_in_len 12 is not a multiple of 8
-        fake_fetch(e, 61, fuse_opcode::FUSE_GETATTR, &[0; 12], &[]);
-        set_in_kernel(&ring, 0, 0);
-        let mut handler = |_: RingCommit, _: &[u8]| panic!("malformed requests are not dispatched");
-        ring.handle_fetch(e, &mut handler);
-        assert_eq!(state_name(e), "Pending");
-        assert_eq!(ring.live.lock().in_kernel, 1, "stays counted");
-        assert_eq!(ring.live.lock().pending, [0]);
-        let bytes = header_bytes(e);
-        assert_eq!(u32_at(&bytes, 4) as i32, -libc::EIO);
-        assert_eq!(u64_at(&bytes, 8), 61);
+        let mut handler =
+            |_: RingCommit, _: SplitRequest<'_>| panic!("malformed requests are not dispatched");
+        let write = fuse_opcode::FUSE_WRITE as u32;
+        let mut zero_copied = fetch_header(62, write, &[0; 40], 8, 0);
+        zero_copied.ring_ent_in_out.flags = abi::FUSE_URING_ENT_ZERO_COPY;
+        // A payload larger than the buffer, and a flag only a zero-copy queue gets
+        for (unique, header) in [
+            (61, fetch_header(61, write, &[0; 40], e.own.cap() + 1, 0)),
+            (62, zero_copied),
+        ] {
+            fake_trailer(e, header);
+            set_in_kernel(&ring, 0, 0);
+            ring.handle_fetch(e, &mut handler);
+            assert_eq!(state_name(e), "Pending");
+            assert_eq!(ring.live.lock().in_kernel, 1, "stays counted");
+            assert_eq!(std::mem::take(&mut ring.live.lock().pending), [0]);
+            let bytes = header_bytes(e);
+            assert_eq!(u32_at(&bytes, 4) as i32, -libc::EIO);
+            assert_eq!(u64_at(&bytes, 8), unique);
+            assert_eq!(u32_at(&bytes, PAYLOAD_SZ_OFFSET), 0);
+            ring.live.lock().in_kernel = 0;
+        }
 
         // commit_id 0 retires the entry instead
         fake_fetch(e, 0, fuse_opcode::FUSE_GETATTR, &[0; 16], &[]);
-        *e.state.lock() = EntryState::InKernel { last: 0 };
+        set_in_kernel(&ring, 0, 0);
         ring.handle_fetch(e, &mut handler);
         assert_eq!(state_name(e), "Dead");
         assert_eq!(ring.live.lock().in_kernel, 0);
         assert!(ring.live.lock().fatal.is_some());
+    }
+
+    /// Lengths the trailer cannot check (an `in_args[0]` that is not a multiple of 8) reach
+    /// the handler, whose parse refuses them; the session then answers `EIO`
+    #[test]
+    fn unparsable_fetch_is_dispatched_and_refused_by_the_parser() {
+        let ring = fake_ring(1, true);
+        ring.ring_thread.set(thread::current().id()).ok();
+        let e = &ring.entries[0];
+        fake_fetch(e, 63, fuse_opcode::FUSE_GETATTR, &[0; 12], &[]);
+        set_in_kernel(&ring, 0, 0);
+        let mut handler = |commit: RingCommit, request: SplitRequest<'_>| {
+            assert!(request.parse().is_err());
+            let header = errno_header(commit.commit_id, Errno::EIO);
+            commit.commit(&[IoSlice::new(header.as_bytes())]).unwrap();
+        };
+        ring.handle_fetch(e, &mut handler);
+        assert_eq!(state_name(e), "Pending");
+        let bytes = header_bytes(e);
+        assert_eq!(u32_at(&bytes, 4) as i32, -libc::EIO);
+        assert_eq!(u64_at(&bytes, 8), 63);
+        *e.state.lock() = EntryState::Dead;
+        ring.live.lock().in_kernel = 0;
+    }
+
+    /// A ring of `queues` queues of `depth` entries whose payloads come from pools of
+    /// `nr_bufs` 8 KiB buffers, as if setup had added them, owned by the calling thread
+    fn pool_ring(queues: u16, depth: u32, nr_bufs: u32) -> Arc<Ring> {
+        let qids: Vec<u16> = (0..queues).collect();
+        let ring = Ring::new(7, true, not_fuse(), &qids, depth, 8192).unwrap();
+        ring.fix_payloads(Payloads::Pool { nr_bufs });
+        ring.ring_thread.set(thread::current().id()).ok();
+        ring
+    }
+
+    fn bytes_at(addr: usize, len: usize) -> Vec<u8> {
+        // SAFETY: test-owned buffer with no command pending.
+        unsafe { std::slice::from_raw_parts(addr as *const u8, len) }.to_vec()
+    }
+
+    fn addr(p: NonNull<u8>) -> usize {
+        p.as_ptr() as usize
+    }
+
+    #[test]
+    fn pooled_fetch_reads_and_replies_through_its_buffer() {
+        let ring = pool_ring(2, 4, 3);
+        let buf = ring.buf_size();
+        assert_eq!(buf, 8192);
+        // Queue 1's pool starts at its first entry's buffer
+        let block = ring.entries[4].own.ptr();
+        let base = addr(block);
+        // Addresses, not pointers, so the handlers stay `Send`
+        let in_pool = move |offset: usize| base + offset;
+
+        // A WRITE's data in buffer 2, and the reply written over it after dispatch
+        let e = &ring.entries[5];
+        assert_eq!((e.qid, e.block.0), (1, block));
+        let data: Vec<u8> = (0..100u8).collect();
+        fake_fetch_pooled(
+            e,
+            31,
+            fuse_opcode::FUSE_WRITE,
+            &[0; 40],
+            &data,
+            2 * buf as u32,
+        );
+        set_in_kernel(&ring, 5, 0);
+        let mut handler = |commit: RingCommit, request: SplitRequest<'_>| {
+            assert_eq!(request.payload, data);
+            assert_eq!(request.payload.as_ptr() as usize, in_pool(2 * buf));
+            assert_eq!(addr(commit.payload.ptr()), in_pool(2 * buf));
+            let header = abi::fuse_out_header {
+                len: 24,
+                error: 0,
+                unique: 31,
+            };
+            commit
+                .commit(&[IoSlice::new(header.as_bytes()), IoSlice::new(&[9; 8])])
+                .unwrap();
+        };
+        ring.handle_fetch(e, &mut handler);
+        assert_eq!(state_name(e), "Pending");
+        assert_eq!(u32_at(&header_bytes(e), PAYLOAD_SZ_OFFSET), 8);
+        assert_eq!(bytes_at(in_pool(2 * buf), 8), [9; 8]);
+
+        // A READ has no payload but its reply gets buffer 1
+        let e = &ring.entries[6];
+        fake_fetch_pooled(e, 32, fuse_opcode::FUSE_READ, &[0; 40], &[], buf as u32);
+        set_in_kernel(&ring, 6, 0);
+        let mut handler = |commit: RingCommit, request: SplitRequest<'_>| {
+            assert!(request.payload.is_empty());
+            assert_eq!(addr(commit.payload.ptr()), in_pool(buf));
+            assert_eq!(commit.payload.cap(), buf);
+            let fill = commit
+                .fill(100, |out: &mut [u8]| {
+                    out.fill(7);
+                    Ok(100)
+                })
+                .unwrap();
+            assert!(fill.is_none(), "written in place");
+        };
+        ring.handle_fetch(e, &mut handler);
+        assert_eq!(state_name(e), "Pending");
+        assert_eq!(ring.direct_fills(), 1);
+        assert_eq!(u32_at(&header_bytes(e), PAYLOAD_SZ_OFFSET), 100);
+        assert_eq!(bytes_at(in_pool(buf), 100), [7; 100]);
+
+        // A RELEASE gets no buffer, so a reply payload is refused instead of landing in
+        // buffer 0, which another request may own
+        let e = &ring.entries[7];
+        fake_fetch_pooled(e, 33, fuse_opcode::FUSE_RELEASE, &[0; 24], &[], 0);
+        set_in_kernel(&ring, 7, 0);
+        let before = bytes_at(base, 16);
+        let mut handler = |commit: RingCommit, _: SplitRequest<'_>| {
+            assert_eq!(commit.payload.cap(), 0);
+            let header = abi::fuse_out_header {
+                len: 20,
+                error: 0,
+                unique: 33,
+            };
+            commit
+                .commit(&[IoSlice::new(header.as_bytes()), IoSlice::new(&[1; 4])])
+                .unwrap();
+        };
+        ring.handle_fetch(e, &mut handler);
+        let bytes = header_bytes(e);
+        assert_eq!(u32_at(&bytes, 4) as i32, -libc::EINVAL);
+        assert_eq!(u32_at(&bytes, PAYLOAD_SZ_OFFSET), 0);
+        assert_eq!(bytes_at(base, 16), before);
+        for idx in [5, 6, 7] {
+            *ring.entries[idx].state.lock() = EntryState::Dead;
+        }
+        ring.live.lock().in_kernel = 0;
+    }
+
+    /// The kernel may read a reply as soon as its commit is queued, since the ring thread can
+    /// push it at any moment from then on (and E4's zero-copy reads the payload in place). So
+    /// the header, trailer and payload must be final by then, on every path that writes them:
+    /// a direct commit from the handler or from another thread, a direct `fill`, and a reply
+    /// deferred while the request's payload was borrowed
+    #[test]
+    fn a_reply_is_written_before_its_commit_is_queued() {
+        const REPLY_LEN: usize = 100;
+        let ring = pool_ring(1, 4, 4);
+        let buf = ring.buf_size();
+        let base = addr(ring.entries[0].own.ptr());
+        // What the kernel would read at the instant each commit was queued
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        *ring.hooks.queued.lock() = Some(Box::new({
+            let seen = Arc::clone(&seen);
+            move |e: &RingEntry| {
+                let at = base + e.idx as usize * buf;
+                seen.lock()
+                    .push((e.idx, header_bytes(e), bytes_at(at, REPLY_LEN)));
+            }
+        }));
+        let reply = move |unique: u64, byte: u8| {
+            let header = abi::fuse_out_header {
+                len: (OUT_HEADER_SZ + REPLY_LEN) as u32,
+                error: 0,
+                unique,
+            };
+            (header, [byte; REPLY_LEN])
+        };
+
+        // Entry i fetches into buffer i, so the hook knows where each reply lands
+        let fetch = |idx: usize, unique: u64, opcode: fuse_opcode, payload: &[u8]| {
+            let e = &ring.entries[idx];
+            fake_fetch_pooled(e, unique, opcode, &[0; 40], payload, (idx * buf) as u32);
+            set_in_kernel(&ring, idx, 0);
+            e
+        };
+
+        // A READ answered from its handler: direct
+        let e = fetch(0, 40, fuse_opcode::FUSE_READ, &[]);
+        ring.handle_fetch(e, &mut |commit: RingCommit, _: SplitRequest<'_>| {
+            let (h, data) = reply(40, 1);
+            commit
+                .commit(&[IoSlice::new(h.as_bytes()), IoSlice::new(&data)])
+                .unwrap();
+        });
+        // A READ answered later from another thread: direct
+        let e = fetch(1, 41, fuse_opcode::FUSE_READ, &[]);
+        let mut held = None;
+        ring.handle_fetch(e, &mut |commit: RingCommit, _: SplitRequest<'_>| {
+            commit.reply_created();
+            held = Some(commit);
+        });
+        let commit = held.unwrap();
+        thread::spawn(move || {
+            let (h, data) = reply(41, 2);
+            commit.commit(&[IoSlice::new(h.as_bytes()), IoSlice::new(&data)])
+        })
+        .join()
+        .unwrap()
+        .unwrap();
+        // A READ filled in place: direct
+        let e = fetch(2, 42, fuse_opcode::FUSE_READ, &[]);
+        ring.handle_fetch(e, &mut |commit: RingCommit, _: SplitRequest<'_>| {
+            let fill = commit.fill(REPLY_LEN, |out: &mut [u8]| {
+                out.fill(3);
+                Ok(REPLY_LEN)
+            });
+            assert!(fill.unwrap().is_none(), "written in place");
+        });
+        // A WRITE answered while its payload is borrowed: deferred to the ring thread
+        let e = fetch(3, 43, fuse_opcode::FUSE_WRITE, &[9; 64]);
+        ring.handle_fetch(e, &mut |commit: RingCommit, _: SplitRequest<'_>| {
+            let (h, data) = reply(43, 4);
+            commit
+                .commit(&[IoSlice::new(h.as_bytes()), IoSlice::new(&data)])
+                .unwrap();
+        });
+
+        let seen = std::mem::take(&mut *seen.lock());
+        assert_eq!(seen.iter().map(|s| s.0).collect::<Vec<_>>(), [0, 1, 2, 3]);
+        for (idx, at_queue, payload) in seen {
+            let e = &ring.entries[idx as usize];
+            assert_eq!(state_name(e), "Pending");
+            let (h, data) = reply(40 + u64::from(idx), idx as u8 + 1);
+            let bytes = header_bytes(e);
+            assert_eq!(
+                &at_queue[..OUT_HEADER_SZ],
+                h.as_bytes(),
+                "entry {idx}: header"
+            );
+            assert_eq!(
+                u32_at(&at_queue, PAYLOAD_SZ_OFFSET) as usize,
+                REPLY_LEN,
+                "entry {idx}: trailer"
+            );
+            assert_eq!(payload, data, "entry {idx}: payload");
+            assert_eq!(
+                at_queue, bytes,
+                "entry {idx}: header area changed after queuing"
+            );
+            *e.state.lock() = EntryState::Dead;
+        }
+        ring.live.lock().in_kernel = 0;
+    }
+
+    #[test]
+    fn pooled_fetch_outside_its_pool_is_answered_with_eio() {
+        let ring = pool_ring(1, 4, 2);
+        let buf = ring.buf_size() as u32;
+        let e = &ring.entries[1];
+        let mut handler =
+            |_: RingCommit, _: SplitRequest<'_>| panic!("malformed requests are not dispatched");
+        let write = fuse_opcode::FUSE_WRITE as u32;
+        let getattr = fuse_opcode::FUSE_GETATTR as u32;
+        for (unique, opcode, op_in, payload_sz, offset) in [
+            (41, write, 40, 8, 100),
+            (42, write, 40, 8, 2 * buf),
+            (43, write, 40, 8, u32::MAX),
+            (44, getattr, 16, 0, buf + 1),
+        ] {
+            fake_trailer(
+                e,
+                fetch_header(unique, opcode, &vec![0; op_in], payload_sz, offset),
+            );
+            set_in_kernel(&ring, 1, 0);
+            ring.handle_fetch(e, &mut handler);
+            assert_eq!(state_name(e), "Pending", "offset {offset}");
+            let bytes = header_bytes(e);
+            assert_eq!(u32_at(&bytes, 4) as i32, -libc::EIO, "offset {offset}");
+            assert_eq!(u64_at(&bytes, 8), unique);
+            std::mem::take(&mut ring.live.lock().pending);
+            ring.live.lock().in_kernel = 0;
+        }
+        *e.state.lock() = EntryState::Dead;
+    }
+
+    /// Runs `set_up` with setup commands that complete with `results` in turn; every result
+    /// must be used. Returns the outcome and the commands' SQEs.
+    fn fake_set_up(
+        io: &mut RingIo,
+        ring: &Ring,
+        setup: Setup,
+        results: &[i32],
+    ) -> (io::Result<Payloads>, Vec<[u8; 128]>) {
+        io.hooks.fake_setup = Some(results.iter().copied().collect());
+        io.hooks.setup_sqes.clear();
+        let res = ring.set_up(io, setup);
+        let left = io.hooks.fake_setup.take().unwrap();
+        assert!(left.is_empty(), "{} results unused", left.len());
+        (res, std::mem::take(&mut io.hooks.setup_sqes))
+    }
+
+    fn two_queue_ring() -> Arc<Ring> {
+        Ring::new(7, true, not_fuse(), &[0, 1], 2, 8192).unwrap()
+    }
+
+    #[test]
+    fn set_up_adds_a_queue_and_a_pool_per_queue() {
+        let Some(mut io) = try_ring_io(8, 16) else {
+            return;
+        };
+        let ring = two_queue_ring();
+        let fd = ring.device.as_raw_fd() as u32;
+        let (res, sqes) = fake_set_up(&mut io, &ring, Setup::Probe { nr_bufs: 3 }, &[0; 4]);
+        assert_eq!(res.unwrap(), Payloads::Pool { nr_bufs: 3 });
+        assert_eq!(ring.payloads(), Payloads::Pool { nr_bufs: 3 });
+        assert_eq!(sqes.len(), 4);
+        for (sqe, (cmd, qid)) in sqes.iter().zip([(3, 0), (4, 0), (3, 1), (4, 1)]) {
+            assert_eq!(sqe[0], 46, "IORING_OP_URING_CMD128");
+            assert_eq!(u32_at(sqe, 4), fd);
+            assert_eq!(u32_at(sqe, 8), cmd, "ADD_QUEUE is 3, ADD_BUFPOOL 4");
+            assert_eq!(u64_at(sqe, 16), 0, "no addr");
+            assert_eq!(u32_at(sqe, 24), 0, "no len");
+            assert_eq!(u64_at(sqe, 32), SETUP);
+            assert_eq!(u64_at(sqe, 48), 0, "no flags: no zero copy");
+            assert_eq!(u64_at(sqe, 56), 0, "no commit_id");
+            assert_eq!(u16_at(sqe, 64), qid);
+        }
+        // fuse_uring_bufpool { uaddr, len, reserved } after the request's 24 bytes
+        for (sqe, first) in [(&sqes[1], 0), (&sqes[3], 2)] {
+            let block = ring.entries[first].block.0;
+            assert_eq!(block, ring.entries[first].own.ptr());
+            assert_eq!(u64_at(sqe, 72), block.as_ptr() as u64);
+            assert_eq!(u32_at(sqe, 80), 3 * 8192);
+            assert!(sqe[84..128].iter().all(|b| *b == 0));
+        }
+        assert!(sqes[0][66..128].iter().all(|b| *b == 0));
+        // REGISTER then hands the kernel the header only
+        for e in &ring.entries {
+            let reg = sqe_bytes(ring.register_sqe(e));
+            assert_eq!(u64_at(&reg, 16), e.iov.pooled.as_ptr() as u64);
+            assert_eq!(u32_at(&reg, 24), 2);
+            assert_eq!(e.iov.pooled[0].iov_base, e.header.0.as_ptr().cast());
+            assert_eq!(e.iov.pooled[0].iov_len, HEADER_SZ);
+            assert!(e.iov.pooled[1].iov_base.is_null());
+            assert_eq!(e.iov.pooled[1].iov_len, 0);
+        }
+    }
+
+    #[test]
+    fn set_up_probe_and_refusals() {
+        let Some(mut io) = try_ring_io(8, 16) else {
+            return;
+        };
+        let probe = Setup::Probe { nr_bufs: 2 };
+        let pool = Payloads::Pool { nr_bufs: 2 };
+        let (eagain, eintr, einval) = (-libc::EAGAIN, -libc::EINTR, -libc::EINVAL);
+
+        // A kernel without ADD_QUEUE refuses the first with EINVAL
+        let ring = two_queue_ring();
+        let (res, sqes) = fake_set_up(&mut io, &ring, probe, &[einval]);
+        assert_eq!(res.unwrap(), Payloads::PerEntry);
+        assert_eq!(sqes.len(), 1);
+        assert_eq!(ring.payloads(), Payloads::PerEntry);
+        let e = &ring.entries[0];
+        assert_eq!(
+            u64_at(&sqe_bytes(ring.register_sqe(e)), 16),
+            e.iov.own.as_ptr() as u64
+        );
+
+        // Not before INIT finished, or interrupted: retried
+        let ring = two_queue_ring();
+        let results = [eagain, eintr, 0, eagain, 0, 0, 0];
+        let (res, sqes) = fake_set_up(&mut io, &ring, probe, &results);
+        assert_eq!(res.unwrap(), pool);
+        assert_eq!(sqes.len(), results.len());
+
+        // PerEntry rings send nothing
+        let ring = two_queue_ring();
+        let (res, sqes) = fake_set_up(&mut io, &ring, Setup::Use(Payloads::PerEntry), &[]);
+        assert_eq!(res.unwrap(), Payloads::PerEntry);
+        assert!(sqes.is_empty());
+
+        // Everything else ends the session, with the ring's payloads still open
+        use io::ErrorKind::{AlreadyExists, InvalidInput, Other, PermissionDenied, WouldBlock};
+        for (setup, results, kind) in [
+            (probe, vec![-libc::EPERM], PermissionDenied),
+            // Only the probe may find a kernel without queues
+            (Setup::Use(pool), vec![einval], InvalidInput),
+            (probe, vec![0, einval], InvalidInput),
+            (probe, vec![0, 0, einval], InvalidInput),
+            (probe, vec![0, -libc::EEXIST], AlreadyExists),
+            (probe, vec![1], Other),
+            (probe, vec![eagain; SETUP_RETRIES as usize + 1], WouldBlock),
+        ] {
+            let ring = two_queue_ring();
+            let (res, _) = fake_set_up(&mut io, &ring, setup, &results);
+            let err = res.unwrap_err();
+            assert_eq!(err.kind(), kind, "{results:?}: {err}");
+            assert!(err.to_string().starts_with("io_uring: ADD_"), "{err}");
+            assert!(ring.payloads.get().is_none());
+        }
+    }
+
+    #[test]
+    fn a_pool_must_fit_in_u32() {
+        let ring = two_queue_ring();
+        let e = &ring.entries[0];
+        let most = u32::MAX / 8192;
+        assert!(ring.add_bufpool_sqe(e, most).is_ok());
+        assert!(ring.add_bufpool_sqe(e, most + 1).is_err());
     }
 
     #[test]
@@ -2578,12 +3266,13 @@ pub(crate) mod test {
             ring: Arc::clone(&ring),
             idx: 0,
             commit_id: 99,
+            payload: ring.entries[0].own,
         };
         let started = start(&ring, io);
         started.registered();
         started
             .handler_tx
-            .send(Box::new(|_: RingCommit, _: &[u8]| {}))
+            .send(Box::new(|_: RingCommit, _: SplitRequest<'_>| {}))
             .unwrap();
         assert!(started.thread.join().unwrap().is_err());
         assert!(ring.live.lock().exited);
@@ -2620,7 +3309,7 @@ pub(crate) mod test {
                 thread::spawn(move || {
                     ring.ring_thread.set(thread::current().id()).ok();
                     io.enable().unwrap();
-                    let mut handler = |_: RingCommit, _: &[u8]| {};
+                    let mut handler = |_: RingCommit, _: SplitRequest<'_>| {};
                     ring.serve(&mut io, &mut handler)
                 })
             };
@@ -2718,7 +3407,7 @@ pub(crate) mod test {
         let Some(ring) = big_ring(2, true) else {
             return;
         };
-        let base = ring.mem.entry(0).as_ptr() as usize;
+        let base = ring.mem.header(0).as_ptr() as usize;
         ring.live.lock().in_kernel = 1;
         drop(ring);
         assert!(is_mapped(base), "leaked while pending");
@@ -2726,7 +3415,7 @@ pub(crate) mod test {
         let Some(ring) = big_ring(2, true) else {
             return;
         };
-        let base = ring.mem.entry(0).as_ptr() as usize;
+        let base = ring.mem.header(0).as_ptr() as usize;
         assert!(is_mapped(base));
         drop(ring);
         assert!(!is_mapped(base));
@@ -2743,6 +3432,7 @@ pub(crate) mod test {
             ring: Arc::clone(&ring),
             idx: 0,
             commit_id: 91,
+            payload: ring.entries[0].own,
         };
         commit.write_errno_and_hand_off(Errno::EIO);
         let bytes = header_bytes(e);
@@ -2794,7 +3484,7 @@ pub(crate) mod test {
 
     fn payload_bytes(e: &RingEntry, len: usize) -> &[u8] {
         // SAFETY: test-owned entry with no command pending.
-        unsafe { slice::from_raw_parts(e.base.0.as_ptr().add(e.gap), len) }
+        unsafe { slice::from_raw_parts(e.own.ptr().as_ptr(), len) }
     }
 
     fn reply_fields(e: &RingEntry) -> (u32, i32, u64, u32) {
@@ -2808,13 +3498,13 @@ pub(crate) mod test {
     }
 
     fn payload_addr(e: &RingEntry) -> usize {
-        e.base.0.as_ptr().wrapping_add(e.gap) as usize
+        e.own.ptr().as_ptr() as usize
     }
 
     /// Poisons the first payload bytes, as an earlier request or reply would leave them
     fn poison_payload(e: &RingEntry) {
         // SAFETY: test-owned entry, no command pending.
-        unsafe { ptr::write_bytes(e.base.0.as_ptr().add(e.gap), 0xEE, 16) };
+        unsafe { ptr::write_bytes(e.own.ptr().as_ptr(), 0xEE, 16) };
     }
 
     #[test]
@@ -2893,7 +3583,7 @@ pub(crate) mod test {
 
         let commit = fake_dispatched(&ring, 0, 46);
         let handed_back = commit
-            .fill(e.payload_cap + 1, |_| {
+            .fill(e.own.cap() + 1, |_| {
                 unreachable!("the buffer was never made")
             })
             .unwrap();
@@ -2907,10 +3597,10 @@ pub(crate) mod test {
 
         // The whole capacity is fine
         let commit = fake_dispatched(&ring, 0, 47);
-        commit.fill(e.payload_cap, |buf| Ok(buf.len())).unwrap();
+        commit.fill(e.own.cap(), |buf| Ok(buf.len())).unwrap();
         assert_eq!(
             reply_fields(e),
-            (16 + e.payload_cap as u32, 0, 47, e.payload_cap as u32),
+            (16 + e.own.cap() as u32, 0, 47, e.own.cap() as u32),
             "exact-capacity row"
         );
 
@@ -2933,7 +3623,7 @@ pub(crate) mod test {
         fake_fetch(e, 48, fuse_opcode::FUSE_GETATTR, &[0; 16], &[]);
         set_in_kernel(&ring, 0, 0);
         let addr = payload_addr(e);
-        let mut handler = |commit: RingCommit, request: &[u8]| {
+        let mut handler = |commit: RingCommit, request: SplitRequest<'_>| {
             assert!(matches!(
                 *commit.ring.entries[0].state.lock(),
                 EntryState::Dispatching {
@@ -2950,9 +3640,9 @@ pub(crate) mod test {
                 .unwrap();
             assert!(handed_back.is_none());
             assert_eq!(state_name(&commit.ring.entries[0]), "Pending");
-            // The request slice ends before the payload area, so it is untouched
-            assert_eq!(request.len(), 40 + 16);
-            assert_eq!(&request[40..], &[0; 16]);
+            // The request has no payload, so it borrows nothing the reply wrote
+            assert!(request.payload.is_empty());
+            assert_eq!(&request.op_in[..16], &[0; 16]);
         };
         ring.handle_fetch(e, &mut handler);
         assert_eq!(state_name(e), "Pending");
@@ -2976,13 +3666,13 @@ pub(crate) mod test {
             let e = &ring.entries[0];
             fake_fetch(e, 51, fuse_opcode::FUSE_LOOKUP, &[], b"hello\0");
             set_in_kernel(&ring, 0, 0);
-            let mut handler = |commit: RingCommit, request: &[u8]| {
+            let mut handler = |commit: RingCommit, request: SplitRequest<'_>| {
                 let f = commit
                     .fill(8, |_| unreachable!("not run while the payload is borrowed"))
                     .unwrap()
                     .expect("handed back");
                 assert_eq!(state_name(&commit.ring.entries[0]), "Dispatching");
-                assert_eq!(&request[40..], b"hello\0");
+                assert_eq!(request.payload, b"hello\0");
                 let _ = f;
                 assert_eq!(ring.direct_fills(), 0);
                 let header = abi::fuse_out_header {
@@ -2994,12 +3684,13 @@ pub(crate) mod test {
                     .commit(&[IoSlice::new(header.as_bytes()), IoSlice::new(b"abcd")])
                     .unwrap();
                 assert_eq!(state_name(&commit.ring.entries[0]), "Deferred");
-                assert_eq!(&request[40..], b"hello\0");
+                assert_eq!(request.payload, b"hello\0");
                 // A stale handle for an earlier fetch is refused before its closure runs
                 let stale = RingCommit {
                     ring: Arc::clone(&commit.ring),
                     idx: 0,
                     commit_id: 50,
+                    payload: commit.ring.entries[0].own,
                 };
                 let err = stale
                     .fill(8, |_| unreachable!("refused before the closure"))
@@ -3038,7 +3729,7 @@ pub(crate) mod test {
             fake_fetch(e, 52, fuse_opcode::FUSE_LOOKUP, &[], b"hello\0");
             set_in_kernel(&ring, 0, 0);
             let addr = payload_addr(e);
-            let mut handler = |commit: RingCommit, request: &[u8]| {
+            let mut handler = |commit: RingCommit, request: SplitRequest<'_>| {
                 let reply: ReplyData =
                     Reply::new(crate::ll::RequestId(52), ReplySender::Ring(commit.clone()));
                 reply.fill(8, |buf| {
@@ -3048,7 +3739,7 @@ pub(crate) mod test {
                     Ok(4)
                 });
                 assert_eq!(state_name(&commit.ring.entries[0]), "Deferred");
-                assert_eq!(&request[40..], b"hello\0");
+                assert_eq!(request.payload, b"hello\0");
             };
             ring.handle_fetch(e, &mut handler);
             assert_eq!(state_name(e), "Pending");
@@ -3058,7 +3749,7 @@ pub(crate) mod test {
             fake_fetch(e, 53, fuse_opcode::FUSE_LOOKUP, &[], b"other\0");
             *e.state.lock() = EntryState::InKernel { last: 52 };
             ring.live.lock().pending.clear();
-            let mut handler = |commit: RingCommit, request: &[u8]| {
+            let mut handler = |commit: RingCommit, request: SplitRequest<'_>| {
                 let reply: ReplyData =
                     Reply::new(crate::ll::RequestId(53), ReplySender::Ring(commit.clone()));
                 let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3068,7 +3759,7 @@ pub(crate) mod test {
                 }));
                 assert!(unwound.is_err());
                 assert_eq!(state_name(&commit.ring.entries[0]), "Deferred");
-                assert_eq!(&request[40..], b"other\0");
+                assert_eq!(request.payload, b"other\0");
                 // The guard's EIO is the one reply; a second one is refused
                 let err = commit.fill(8, |_| Ok(0)).err().expect("refused");
                 assert_eq!(err.to_string(), "duplicate reply");
@@ -3161,10 +3852,11 @@ pub(crate) mod test {
             ring,
             idx: 0,
             commit_id: 5,
+            payload: PayloadBuf::NONE,
         };
         assert_eq!(
             format!("{commit:?}"),
-            "RingCommit { ring: 7, idx: 0, commit_id: 5 }"
+            "RingCommit { ring: 7, idx: 0, commit_id: 5, payload_cap: 0 }"
         );
         let deferred = EntryState::Deferred {
             bytes: ReplyBytes(vec![0xAB; 4096]),

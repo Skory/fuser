@@ -1,5 +1,7 @@
 //! FUSE-over-io_uring mount tests
 
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -54,64 +56,188 @@ fn is_ring_ready(line: &str) -> bool {
 /// Mounts `hello --io-uring` and checks which transport served the read: with `enable_uring=Y`
 /// the rings must serve it unless `io_uring_setup` was refused (container seccomp profiles);
 /// otherwise the session must have fallen back because the kernel did not advertise the flag.
+/// Where the rings serve, the session must have buffer pools exactly when the kernel has them
+/// (Linux 7.3), and a payload buffer per entry with `--no-io-uring-bufpool`; `simple` with a
+/// single pool buffer per queue must take 8 concurrent 1 MiB writes and read them back; and
+/// on a kernel with pools the resident ring memory of `hello` is reported for both modes.
 pub(crate) async fn run_io_uring_tests() -> anyhow::Result<()> {
     let enable_uring = uring_enabled().await;
-    eprintln!("enable_uring={enable_uring}");
-
-    let log_file = NamedTempFile::new().context("Failed to create log file")?;
-    let result = run_io_uring_tests_inner(enable_uring, &log_file).await;
-    let log = std::fs::read_to_string(log_file.path()).unwrap_or_default();
-    result.with_context(|| format!("hello log:\n{log}"))
-}
-
-async fn run_io_uring_tests_inner(
-    enable_uring: bool,
-    log_file: &NamedTempFile,
-) -> anyhow::Result<()> {
-    let mount_dir = CanonicalTempDir::new()?;
-    let mount_path_str = mount_dir.path().to_str().unwrap();
-    eprintln!("Mount dir: {}", mount_dir.path().display());
+    let pools = kernel_has_bufpool()?;
+    eprintln!("enable_uring={enable_uring} kernel_has_bufpool={pools}");
+    let mode = if pools { BUFPOOL } else { PER_ENTRY };
 
     let hello_exe = cargo_build_example("hello", &[Feature::IoUring]).await?;
+    if !hello_read(&hello_exe, enable_uring, &[], mode).await? {
+        green!("All io_uring tests passed (served over /dev/fuse)!");
+        return Ok(());
+    }
+    hello_read(
+        &hello_exe,
+        enable_uring,
+        &["--no-io-uring-bufpool"],
+        PER_ENTRY,
+    )
+    .await?;
 
-    eprintln!("Starting hello filesystem with --io-uring...");
-    let fuse_process = Command::new(&hello_exe)
-        .args([
-            mount_path_str,
-            "--io-uring",
-            "--io-uring-queue-depth",
-            QUEUE_DEPTH,
-        ])
-        .env("RUST_LOG", "debug")
-        .env(Fusermount::ENV_VAR, Fusermount::False.as_path())
-        .stderr(Stdio::from(log_file.reopen()?))
-        .kill_on_drop(true)
-        .spawn()
-        .context("Failed to start hello example")?;
-    let guard = MountGuard::new(fuse_process, mount_path_str);
+    let simple_exe = cargo_build_example("simple", &[Feature::IoUring]).await?;
+    concurrent_writers(&simple_exe, mode).await?;
 
-    wait_for_fuse_mount(mount_dir.path()).await?;
+    if pools {
+        // Buffers are touched only when used, so a pool of depth buffers ends up as resident
+        // as a buffer per entry; a smaller pool bounds it
+        let arms: [(&str, &[&str], &str); 3] = [
+            ("PerEntry", &["--no-io-uring-bufpool"], PER_ENTRY),
+            ("Bufpool", &[], BUFPOOL),
+            (
+                "Bufpool, 2 buffers",
+                &["--io-uring-bufpool-buffers", "2"],
+                BUFPOOL,
+            ),
+        ];
+        let mut rows = Vec::new();
+        for (name, extra, mode) in arms {
+            rows.push((name, ring_memory(&hello_exe, extra, mode).await?));
+        }
+        eprintln!("ring memory after the metadata workload (depth 8), resident kB:");
+        eprintln!("  {:<20} {:>12}  {:>7}", "mode", "ring mapping", "process");
+        for (name, rss) in rows {
+            eprintln!("  {name:<20} {:>12}  {:>7}", rss.ring_kb, rss.process_kb);
+        }
+    }
 
+    green!("All io_uring tests passed!");
+    Ok(())
+}
+
+const BUFPOOL: &str = "Bufpool";
+const PER_ENTRY: &str = "PerEntry";
+
+/// Whether the running kernel has io_uring buffer pools: FUSE 7.46, Linux 7.3.
+pub(crate) fn kernel_has_bufpool() -> anyhow::Result<bool> {
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .context("Failed to read the kernel release")?;
+    let mut numbers = release
+        .trim()
+        .split(|c: char| !c.is_ascii_digit())
+        .map(str::parse::<u32>);
+    match (numbers.next(), numbers.next()) {
+        (Some(Ok(major)), Some(Ok(minor))) => Ok((major, minor) >= (7, 3)),
+        _ => bail!("Unparsable kernel release {release:?}"),
+    }
+}
+
+/// The session's `IoUringMode` from its `io_uring: mode <mode>, <payloads>` line.
+pub(crate) fn logged_mode(log: &str) -> Option<&str> {
+    log.lines()
+        .find_map(|line| line.split_once("io_uring: mode "))
+        .and_then(|(_, rest)| rest.split(',').next())
+}
+
+/// A filesystem process with its log, killed and unmounted on drop unless `unmount` ran.
+struct Mounted {
+    dir: CanonicalTempDir,
+    guard: MountGuard,
+    pid: u32,
+    log: NamedTempFile,
+}
+
+impl Mounted {
+    async fn start(command: &mut Command, dir: CanonicalTempDir) -> anyhow::Result<Self> {
+        let log = NamedTempFile::new().context("Failed to create log file")?;
+        let child = command
+            .env(Fusermount::ENV_VAR, Fusermount::False.as_path())
+            .stderr(Stdio::from(log.reopen()?))
+            .kill_on_drop(true)
+            .spawn()
+            .context("Failed to start the filesystem")?;
+        let pid = child.id().context("The filesystem exited at once")?;
+        let path = dir.path().to_str().context("Mount path is not UTF-8")?;
+        let guard = MountGuard::new(child, path);
+        let mounted = Self {
+            dir,
+            guard,
+            pid,
+            log,
+        };
+        wait_for_fuse_mount(mounted.dir.path())
+            .await
+            .with_context(|| mounted.log())?;
+        Ok(mounted)
+    }
+
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.log.path()).unwrap_or_default()
+    }
+
+    /// Unmounts and returns the log.
+    async fn unmount(self) -> anyhow::Result<String> {
+        let path = self
+            .dir
+            .path()
+            .to_str()
+            .context("Mount path is not UTF-8")?;
+        kill_and_unmount(self.guard.disarm(), Unmount::Manual, path).await?;
+        std::fs::read_to_string(self.log.path()).context("Failed to read the log")
+    }
+
+    /// Fails unless the session logged `mode`.
+    fn check_mode(&self, mode: &str) -> anyhow::Result<()> {
+        let log = self.log();
+        match logged_mode(&log) {
+            Some(logged) if logged == mode => Ok(()),
+            logged => bail!("session mode {logged:?}, expected {mode}:\n{log}"),
+        }
+    }
+}
+
+/// Reads `hello.txt` from `hello --io-uring <extra>`; `Ok(true)` when the rings served it in
+/// `mode`, `Ok(false)` after an expected fallback to `/dev/fuse`.
+async fn hello_read(
+    exe: &Path,
+    enable_uring: bool,
+    extra: &[&str],
+    mode: &str,
+) -> anyhow::Result<bool> {
+    let dir = CanonicalTempDir::new()?;
+    eprintln!(
+        "Starting hello --io-uring {} on {}",
+        extra.join(" "),
+        dir.path().display()
+    );
+    let mut command = Command::new(exe);
+    command
+        .arg(dir.path())
+        .args(["--io-uring", "--io-uring-queue-depth", QUEUE_DEPTH])
+        .args(extra)
+        .env("RUST_LOG", "debug");
+    let mounted = Mounted::start(&mut command, dir).await?;
+    let read = read_hello(mounted.path()).await;
+    let log = mounted.unmount().await?;
+    read.with_context(|| format!("hello log:\n{log}"))?;
+    check_transport(&log, enable_uring, mode).with_context(|| format!("hello log:\n{log}"))
+}
+
+async fn read_hello(mount: &Path) -> anyhow::Result<()> {
     // A ring that registered but never serves would block the read forever
-    let hello_path = mount_dir.path().join("hello.txt");
     let content = tokio::time::timeout(
         Duration::from_secs(10),
-        tokio::fs::read_to_string(&hello_path),
+        tokio::fs::read_to_string(mount.join("hello.txt")),
     )
     .await
     .context("Reading hello.txt did not complete in 10s")?
     .context("Failed to read hello.txt")?;
     if content != "Hello World!\n" {
-        bail!(
-            "hello.txt content mismatch: expected 'Hello World!', got '{}'",
-            content
-        );
+        bail!("hello.txt content mismatch: expected 'Hello World!', got '{content}'");
     }
     green!("OK read hello.txt");
+    Ok(())
+}
 
-    kill_and_unmount(guard.disarm(), Unmount::Manual, mount_path_str).await?;
-
-    let log = std::fs::read_to_string(log_file.path()).context("Failed to read hello log")?;
+fn check_transport(log: &str, enable_uring: bool, mode: &str) -> anyhow::Result<bool> {
     let ring_ready = log.lines().any(is_ring_ready);
     let fallback = log.lines().find(|line| line.contains(FALLBACK));
     let ring_dispatch = log.lines().any(|line| line.contains(RING_THREAD));
@@ -130,17 +256,184 @@ async fn run_io_uring_tests_inner(
             if !log.contains(&depth_line) {
                 bail!("ring set up without '{depth_line}' in the log");
             }
-            green!("OK read served over io_uring, queue depth {QUEUE_DEPTH}");
+            match logged_mode(log) {
+                Some(logged) if logged == mode => {}
+                logged => bail!("session mode {logged:?}, expected {mode}"),
+            }
+            green!("OK read served over io_uring, queue depth {QUEUE_DEPTH}, mode {mode}");
+            Ok(true)
         }
         (false, Some(reason)) if !ring_dispatch && expected(reason) => {
             green!("OK read served over /dev/fuse after: {reason}");
+            Ok(false)
         }
         _ => bail!(
             "unexpected transport: enable_uring={enable_uring} ring_ready={ring_ready} \
              fallback={fallback:?} ring_dispatch={ring_dispatch} ring_read={ring_read}"
         ),
     }
+}
 
-    green!("All io_uring tests passed!");
+/// Writers, and readers after a remount, running at once on `simple` with one pool buffer
+/// per queue: requests that find the buffer lent wait in the kernel for it.
+const WRITERS: usize = 8;
+const WRITE_SIZE: usize = 1 << 20;
+
+fn pattern(file: usize) -> Vec<u8> {
+    (0..WRITE_SIZE)
+        .map(|n| (n as u8).wrapping_mul(31) ^ (n >> 12) as u8 ^ file as u8)
+        .collect()
+}
+
+/// Mounts `simple` over `data` with a single buffer per pool and runs `job` on every file
+/// at once, within a minute.
+async fn on_every_file<F>(exe: &Path, data: &Path, mode: &str, job: F) -> anyhow::Result<()>
+where
+    F: Fn(PathBuf, usize) -> anyhow::Result<()> + Send + Sync + Copy + 'static,
+{
+    let dir = CanonicalTempDir::new()?;
+    let mut command = Command::new(exe);
+    command
+        .arg("--data-dir")
+        .arg(data)
+        .arg("--mount-point")
+        .arg(dir.path())
+        .args(["--io-uring", "--io-uring-bufpool-buffers", "1", "-vvv"]);
+    let mounted = Mounted::start(&mut command, dir).await?;
+    let jobs: Vec<_> = (0..WRITERS)
+        .map(|file| {
+            let path = mounted.path().join(format!("file{file}"));
+            tokio::task::spawn_blocking(move || job(path, file))
+        })
+        .collect();
+    let all = async {
+        for job in jobs {
+            job.await??;
+        }
+        anyhow::Ok(())
+    };
+    let outcome = tokio::time::timeout(Duration::from_secs(60), all)
+        .await
+        .context("did not complete in 60 s")
+        .and_then(|done| done)
+        .and_then(|()| mounted.check_mode(mode));
+    let log = mounted.unmount().await?;
+    outcome.with_context(|| format!("simple log:\n{log}"))?;
+    if mode == BUFPOOL && !log.contains("Pool { nr_bufs: 1 }") {
+        bail!("the pools do not have a single buffer:\n{log}");
+    }
     Ok(())
+}
+
+async fn concurrent_writers(exe: &Path, mode: &str) -> anyhow::Result<()> {
+    let data = tempfile::tempdir().context("Failed to create the data dir")?;
+    on_every_file(exe, data.path(), mode, |path, file| {
+        std::fs::write(&path, pattern(file)).with_context(|| format!("writing {}", path.display()))
+    })
+    .await?;
+    green!("OK {WRITERS} concurrent 1 MiB writes with one pool buffer per queue");
+    // A new mount has nothing cached, so every read goes to the filesystem
+    on_every_file(exe, data.path(), mode, |path, file| {
+        let read = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+        if read != pattern(file) {
+            bail!("{} reads back different bytes", path.display());
+        }
+        Ok(())
+    })
+    .await?;
+    green!("OK {WRITERS} concurrent 1 MiB reads back with one pool buffer per queue");
+    Ok(())
+}
+
+/// Resident memory after a metadata-only workload, in kB.
+#[derive(Clone, Copy)]
+struct Resident {
+    /// Of the ring's buffer mapping
+    ring_kb: u64,
+    /// Of the whole process, `VmRSS`
+    process_kb: u64,
+}
+
+/// Concurrent clients per CPU of the metadata workload, and their rounds of `stat`,
+/// `readdir` and a failed lookup each.
+const CLIENTS: usize = 16;
+const ROUNDS: usize = 300;
+
+/// Runs a metadata-only workload on `hello --io-uring <extra>`, which must be in `mode`, and
+/// measures what of its single ring's mapping became resident.
+async fn ring_memory(exe: &Path, extra: &[&str], mode: &str) -> anyhow::Result<Resident> {
+    let dir = CanonicalTempDir::new()?;
+    let mut command = Command::new(exe);
+    command
+        .arg(dir.path())
+        .args(["--io-uring", "--io-uring-queue-depth", "8"])
+        .args(extra)
+        .env("RUST_LOG", "debug");
+    let mounted = Mounted::start(&mut command, dir).await?;
+    let measured = async {
+        mounted.check_mode(mode)?;
+        let clients: Vec<_> = (0..CLIENTS)
+            .map(|client| {
+                let root = mounted.path().to_owned();
+                tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                    for round in 0..ROUNDS {
+                        std::fs::metadata(root.join("hello.txt"))?;
+                        std::fs::read_dir(&root)?.try_for_each(|e| e.map(drop))?;
+                        let missing = root.join(format!("missing-{client}-{round}"));
+                        if std::fs::metadata(missing).is_ok() {
+                            bail!("a missing file exists");
+                        }
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        for client in clients {
+            client.await??;
+        }
+        let reserved = logged_reserved(&mounted.log())?;
+        resident(mounted.pid, reserved)
+    }
+    .await;
+    let log = mounted.unmount().await?;
+    measured.with_context(|| format!("hello log:\n{log}"))
+}
+
+/// The ring's address space from `... <n> bytes reserved ...`.
+fn logged_reserved(log: &str) -> anyhow::Result<u64> {
+    log.lines()
+        .find_map(|line| {
+            let (before, _) = line.split_once(" bytes reserved")?;
+            before.rsplit(' ').next()?.parse().ok()
+        })
+        .context("no 'bytes reserved' line")
+}
+
+/// The `Rss` of the mapping of `reserved` bytes in `/proc/<pid>/smaps`, and `VmRSS`.
+fn resident(pid: u32, reserved: u64) -> anyhow::Result<Resident> {
+    let kb = |line: &str, key: &str| -> Option<u64> {
+        line.strip_prefix(key)?
+            .trim()
+            .strip_suffix("kB")?
+            .trim()
+            .parse()
+            .ok()
+    };
+    let smaps = std::fs::read_to_string(format!("/proc/{pid}/smaps"))?;
+    let mut lines = smaps.lines();
+    let mut ring_kb = None;
+    while let Some(line) = lines.next() {
+        if kb(line, "Size:") == Some(reserved / 1024) {
+            ring_kb = lines.find_map(|line| kb(line, "Rss:"));
+            break;
+        }
+    }
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
+    Ok(Resident {
+        ring_kb: ring_kb.context("no mapping of the reserved size in smaps")?,
+        process_kb: status
+            .lines()
+            .find_map(|line| kb(line, "VmRSS:"))
+            .context("no VmRSS")?,
+    })
 }

@@ -58,19 +58,57 @@ pub struct Config {
     /// time; the kernel queues the rest until an entry is committed, so size it for the
     /// concurrency of a filesystem that replies asynchronously, not only for memory.
     ///
-    /// Each entry reserves `PAGE_SIZE + max(8192, max_write, max_pages * PAGE_SIZE)` bytes of
-    /// address space, where `max_write` and `max_pages` are what `Filesystem::init` negotiated
+    /// Each entry reserves a 512-byte header plus `max(8192, max_write, max_pages * PAGE_SIZE)`
+    /// bytes of address space, where `max_write` and `max_pages` are what `Filesystem::init` negotiated
     /// (`KernelConfig::set_max_write`); with fuser's default 16 MiB `max_write` that is about
     /// 16 MiB per entry, times this depth, times the number of possible CPUs. The memory is
     /// reserved with `MAP_NORESERVE` and only becomes resident as requests use it, but pages a
     /// request or reply touched are never returned, so a filesystem's resident memory can grow
-    /// to `online CPUs x depth x max_write` under a client that keeps every entry busy. On a
+    /// to `online CPUs x depth x max_write` under a client that keeps every entry busy (with
+    /// `io_uring_bufpool`, `x io_uring_bufpool_buffers` instead of the depth). On a
     /// mount other users can reach (`allow_other`), lower `max_write` or the depth accordingly.
     ///
     /// The queues of one ring times the depth must fit io_uring's largest ring, 32768 entries
     /// (73 per queue on a 448-CPU machine with one ring); a larger product falls back to
     /// `/dev/fuse` with a warning.
     pub io_uring_queue_depth: u32,
+    /// Use kernel-managed payload buffer pools when `io_uring` is set and the kernel has them
+    /// (Linux 7.3 and later). Default true.
+    ///
+    /// Each queue then shares `io_uring_bufpool_buffers` payload buffers between its entries
+    /// instead of giving every entry its own: the kernel lends a buffer to a request that
+    /// carries or returns data and takes it back when the reply is committed, and a request
+    /// for which none is free waits in the kernel. The kernel lends the lowest free buffer, so
+    /// at low concurrency the first buffers serve almost every request and the rest are never
+    /// touched, which keeps the resident memory of a mostly idle mount small.
+    ///
+    /// A pool's buffers must be exactly the kernel's payload size, which it does not report,
+    /// so with pools `max_write` is rounded down to whole pages and `max_pages` is capped at
+    /// `max_write`, making the size `max(8192, max_write)`. Read requests are then at most
+    /// `max_write` bytes, even with a larger `max_readahead`. Kernels without pools, and this
+    /// option off, keep a buffer per entry and the configured sizes;
+    /// [`Session::io_uring_mode`](crate::Session::io_uring_mode) says which the session got.
+    pub io_uring_bufpool: bool,
+    /// Payload buffers per queue pool, at least 1. Default (`None`) and values above
+    /// `io_uring_queue_depth` mean one per entry, since only a request held by the filesystem
+    /// holds a buffer; fewer make requests that need one wait for one. A pool holds less than
+    /// 4 GiB, so with a 16 MiB `max_write` at most 255 buffers.
+    pub io_uring_bufpool_buffers: Option<u32>,
+}
+
+/// How a session exchanges requests with the kernel, from [`Session::io_uring_mode`].
+///
+/// [`Session::io_uring_mode`]: crate::Session::io_uring_mode
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum IoUringMode {
+    /// `/dev/fuse` reads and writes: `Config::io_uring` is off or the kernel cannot serve
+    /// rings.
+    Off,
+    /// io_uring rings with a payload buffer per entry (Linux 6.14 and later).
+    PerEntry,
+    /// io_uring rings whose queues share pools of payload buffers (Linux 7.3 and later).
+    Bufpool,
 }
 
 impl Default for Config {
@@ -83,6 +121,8 @@ impl Default for Config {
             io_uring: false,
             io_uring_rings: None,
             io_uring_queue_depth: 8,
+            io_uring_bufpool: true,
+            io_uring_bufpool_buffers: None,
         }
     }
 }
@@ -453,6 +493,8 @@ mod test {
         assert!(!config.io_uring);
         assert_eq!(config.io_uring_rings, None);
         assert_eq!(config.io_uring_queue_depth, 8);
+        assert!(config.io_uring_bufpool);
+        assert_eq!(config.io_uring_bufpool_buffers, None);
         assert!(config.mount_options.is_empty());
         assert_eq!(config.acl, SessionACL::Owner);
         assert_eq!(config.n_threads, None);

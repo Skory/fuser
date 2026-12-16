@@ -7,12 +7,21 @@ target=/work/target/vm
 export FUSER_TESTS_IN_DOCKER=true FUSER_TESTS_PREBUILT=$target
 cd /work || exit 1
 failed=
+# Each step gets STEP_TIMEOUT seconds (900), then SIGTERM and 30 s later SIGKILL, so a hung
+# test fails its step instead of holding the guest, and vm.lock, forever
 step() {
   name=$1; shift
   echo "=== $name"
   start=$(date +%s)
-  if "$@"; then result=PASS; else result=FAIL; failed="$failed
-  $name"; fi
+  timeout -k 30 "${STEP_TIMEOUT:-900}" "$@"
+  rc=$?
+  case $rc in
+    0) result=PASS ;;
+    124|137) result="FAIL (timed out after ${STEP_TIMEOUT:-900} s)"; failed="$failed
+  $name (timed out)" ;;
+    *) result=FAIL; failed="$failed
+  $name" ;;
+  esac
   echo "--- $result $name ($(( $(date +%s) - start )) s)"
 }
 /work/vm/guest/probe.sh
@@ -22,7 +31,13 @@ while read -r exe; do
 done < "$target/tests.list"
 step "fuser-tests linux-io-uring" "$target/release/fuser-tests" linux-io-uring
 step "fuser-tests simple" "$target/release/fuser-tests" simple
-[ "${PJDFS:-1}" = 0 ] || step "pjdfstest over io_uring" /work/vm/guest/pjdfs.sh
+# Buffer pools exist from Linux 7.3 (FUSE 7.46); the session uses them by default
+pools=$(uname -r | awk -F. '{ print ($1 > 7 || ($1 == 7 && $2 >= 3)) ? "Bufpool" : "PerEntry" }')
+if [ "${PJDFS:-1}" != 0 ]; then
+  step "pjdfstest over io_uring ($pools)" env PJDFS_MODE="$pools" /work/vm/guest/pjdfs.sh
+  step "pjdfstest over io_uring (PerEntry)" env PJDFS_MODE=PerEntry \
+    PJDFS_ARGS=--no-io-uring-bufpool /work/vm/guest/pjdfs.sh
+fi
 dmesg | grep -E 'WARNING:|BUG:|Oops|Kernel panic|Call Trace' && failed="$failed
   dmesg has a WARNING, BUG, Oops or panic"
 if [ -n "$failed" ]; then echo "vm_test FAILED:$failed"; exit 1; fi

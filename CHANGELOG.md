@@ -22,6 +22,13 @@
 * Add `InitFlags::FUSE_HAS_IO_URING_BUFPOOL` and, with the `io-uring` feature,
   `FopenFlags::FOPEN_IO_URING_ZERO_COPY` (FUSE ABI 7.46, Linux 7.3). fuser does not act on
   either yet: the kernel copies as before for a file opened with the flag
+* Add `Config::io_uring_bufpool` (default true) and `Config::io_uring_bufpool_buffers`: on a
+  kernel with `FUSE_HAS_IO_URING_BUFPOOL` (Linux 7.3), each io_uring queue shares a pool of
+  payload buffers that the kernel lends to requests, instead of a buffer per entry, so a
+  mostly idle mount touches less memory. With pools `max_write` is rounded down to whole pages
+  and `max_pages` capped at `max_write`, since a pool's buffers must match the kernel's
+  payload size exactly. Older kernels, and the option off, keep a buffer per entry. Add
+  `Session::io_uring_mode()` and `IoUringMode`, which say which the session got
 
 ## 0.19.0 - 2026-11-20
 

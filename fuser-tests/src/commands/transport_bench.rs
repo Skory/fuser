@@ -9,6 +9,7 @@ use std::fmt::Write as _;
 use std::fs::File;
 use std::io::Write as _;
 use std::os::unix::fs::FileExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -28,6 +29,8 @@ use crate::cargo::cargo_build_example_release;
 use crate::command_utils::command_output;
 use crate::commands::io_uring::ENABLE_URING;
 use crate::commands::io_uring::FALLBACK;
+use crate::commands::io_uring::kernel_has_bufpool;
+use crate::commands::io_uring::logged_mode;
 use crate::commands::io_uring::uring_enabled;
 use crate::features::Feature;
 use crate::fusermount::Fusermount;
@@ -83,8 +86,10 @@ pub(crate) struct TransportBenchArgs {
 pub(crate) enum Transport {
     /// bench_fs, reads and writes on /dev/fuse
     Dev,
-    /// bench_fs over FUSE-over-io_uring
+    /// bench_fs over FUSE-over-io_uring, with buffer pools where the kernel has them
     Uring,
+    /// bench_fs over FUSE-over-io_uring with a payload buffer per entry (--no-io-uring-bufpool)
+    UringEntry,
     /// libfuse passthrough_hp over io_uring, a payload buffer per ring entry
     LibfuseUring,
     /// libfuse passthrough_hp over io_uring with kernel buffer pools (Linux 7.3+)
@@ -96,6 +101,7 @@ impl Transport {
         match self {
             Transport::Dev => "/dev/fuse",
             Transport::Uring => "io_uring",
+            Transport::UringEntry => "io_uring entry",
             Transport::LibfuseUring => "libfuse io_uring",
             Transport::LibfuseBufpool => "libfuse bufpool",
         }
@@ -117,6 +123,9 @@ enum Suite {
     /// fio sync-engine matrix (4k/128k/1M, read/write, O_DIRECT/buffered, 1/4 jobs), 4k random
     /// read at QD1, stat and 4k pread loops, on a file served through the page cache
     Plan,
+    /// stat loops only, for the servers' resident memory after a metadata-only run on fresh
+    /// mounts
+    Meta,
 }
 
 /// Bytes each streaming workload covers; the in-memory `bench_fs` file is larger, so no
@@ -126,6 +135,8 @@ const KIB: u64 = 1 << 10;
 const MIB: u64 = 1 << 20;
 const GIB: f64 = (1u64 << 30) as f64;
 const DATA_FILE: &str = "data";
+/// Alignment of `O_DIRECT` buffers.
+const PAGE: usize = 4096;
 /// Upper bound of one fio run, so a slow transport cannot stall the whole matrix; fio reports
 /// the rate over the bytes it moved.
 const FIO_RUNTIME_SECS: u32 = 15;
@@ -143,11 +154,14 @@ enum Workload {
     /// `stat(2)` loops on `threads` client threads, `iters` calls each; with a zero entry TTL
     /// each call is a lookup and a getattr.
     Stat { threads: usize, iters: u64 },
-    /// `pread(2)` loops of `size` bytes at scattered offsets, `iters` calls per thread.
+    /// `pread(2)` loops of `size` bytes at scattered offsets, `iters` calls per thread, on a
+    /// file opened with `O_DIRECT` if `direct`. Every thread walks the same offsets, so a
+    /// buffered loop on several threads measures the page cache rather than the transport.
     Pread {
         size: usize,
         threads: usize,
         iters: u64,
+        direct: bool,
     },
     /// One fio run with the sync engine over `SPAN` bytes, split evenly between the jobs.
     Fio(Fio),
@@ -199,6 +213,7 @@ fn classic_workloads() -> Vec<Workload> {
                 size,
                 threads,
                 iters,
+                direct: false,
             });
         }
     }
@@ -234,14 +249,28 @@ fn plan_workloads() -> Vec<Workload> {
             iters: 100_000,
         });
     }
-    for threads in [1, 8] {
+    // The single-threaded loop stays buffered, comparable with E0's baseline; eight threads
+    // on the same offsets need O_DIRECT to reach the server at all
+    for (threads, direct) in [(1, false), (8, true)] {
         list.push(Workload::Pread {
             size: 4096,
             threads,
             iters: 100_000,
+            direct,
         });
     }
     list
+}
+
+/// Metadata-only: the stat loops of the plan suite.
+fn meta_workloads() -> Vec<Workload> {
+    [1, 8]
+        .into_iter()
+        .map(|threads| Workload::Stat {
+            threads,
+            iters: 100_000,
+        })
+        .collect()
 }
 
 fn size_label(bytes: u64) -> String {
@@ -309,8 +338,14 @@ impl Workload {
                 format!("{direction} {}", size_label(*block))
             }
             Workload::Stat { threads, .. } => format!("stat (lookup+getattr) x{threads}"),
-            Workload::Pread { size, threads, .. } => {
-                format!("pread {} x{threads}", size_label(*size as u64))
+            Workload::Pread {
+                size,
+                threads,
+                direct,
+                ..
+            } => {
+                let mode = if *direct { " direct" } else { "" };
+                format!("pread {}{mode} x{threads}", size_label(*size as u64))
             }
             Workload::Fio(Fio {
                 pattern: Pattern::RandRead,
@@ -353,17 +388,26 @@ impl Workload {
                 size,
                 threads,
                 iters,
+                direct,
             } => {
                 let rate = small_ops(threads, iters, |iters| {
-                    let file = File::open(data).context("Failed to open data file")?;
-                    let mut buf = vec![0u8; size];
+                    let flags = if direct { nix::libc::O_DIRECT } else { 0 };
+                    let file = std::fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(flags)
+                        .open(data)
+                        .context("Failed to open data file")?;
+                    // O_DIRECT wants a page-aligned buffer
+                    let mut backing = vec![0u8; size + PAGE];
+                    let skew = backing.as_ptr().align_offset(PAGE);
+                    let buf = &mut backing[skew..skew + size];
                     let blocks = SPAN / size as u64;
                     for i in 0..iters {
                         // Odd multiplier modulo a power of two: a permutation of the blocks,
                         // so offsets are scattered and repeat only after `blocks` calls. Every
                         // thread walks the same sequence, which is harmless without caching
                         let offset = i.wrapping_mul(2_654_435_761) % blocks * size as u64;
-                        let n = file.read_at(&mut buf, offset).context("pread failed")?;
+                        let n = file.read_at(buf, offset).context("pread failed")?;
                         if n != size {
                             bail!("short pread: {n} of {size} bytes at offset {offset}");
                         }
@@ -585,6 +629,34 @@ fn process_cpu_secs(pid: u32) -> anyhow::Result<f64> {
     Ok((ticks(11)? + ticks(12)?) as f64 / USER_HZ)
 }
 
+/// Resident memory of a server process, in kB.
+#[derive(Clone, Copy)]
+struct Rss {
+    /// `VmRSS`: everything resident, including the binary's and libraries' file pages, which
+    /// depend on the code paths a server happened to run
+    total_kb: u64,
+    /// `RssAnon`: the server's private memory, buffers and heap
+    anon_kb: u64,
+}
+
+/// `VmRSS` and `RssAnon` of /proc/<pid>/status.
+fn process_rss(pid: u32) -> anyhow::Result<Rss> {
+    let path = format!("/proc/{pid}/status");
+    let status = std::fs::read_to_string(&path).with_context(|| format!("reading {path}"))?;
+    let kb = |key: &str| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(key))
+            .and_then(|rest| rest.trim().strip_suffix("kB"))
+            .and_then(|kb| kb.trim().parse().ok())
+            .with_context(|| format!("no {key} in {path}"))
+    };
+    Ok(Rss {
+        total_kb: kb("VmRSS:")?,
+        anon_kb: kb("RssAnon:")?,
+    })
+}
+
 fn schedstat_secs(pid: u32) -> Option<f64> {
     let mut nanos = 0u64;
     for task in std::fs::read_dir(format!("/proc/{pid}/task")).ok()? {
@@ -618,6 +690,9 @@ struct Run {
     rate: f64,
     /// Server CPU per unit of work, see [`Work::cpu_cost`].
     cpu_cost: f64,
+    /// The server's resident memory right after the run; pages a server touched stay
+    /// resident, so it grows with every earlier workload on the same mount.
+    server_rss: Rss,
     start_ms: u64,
     end_ms: u64,
     guest_load1: f64,
@@ -656,6 +731,7 @@ fn run_interleaved(
                 })?;
                 let end_ms = unix_ms();
                 let server_secs = process_cpu_secs(target.pid)? - server_before;
+                let server_rss = process_rss(target.pid)?;
                 let (guest_busy, guest_steal) = cpu_before.percent_until(CpuTimes::now()?);
                 eprintln!(
                     "rep {}/{reps} {:<NAME_WIDTH$} {:<17} {rate:>10.0} {}",
@@ -670,6 +746,7 @@ fn run_interleaved(
                     transport: t,
                     rate,
                     cpu_cost: work.cpu_cost(server_secs),
+                    server_rss,
                     start_ms,
                     end_ms,
                     guest_load1,
@@ -792,6 +869,9 @@ impl Servers<'_> {
                 command.arg("--clone-fd");
             }
             Transport::Dev => {}
+            Transport::UringEntry => {
+                command.args(["--io-uring", "--no-io-uring-bufpool"]);
+            }
             _ => {
                 command.arg("--io-uring");
             }
@@ -808,7 +888,8 @@ impl Servers<'_> {
         if let Some(max_write) = self.max_write {
             command.arg(format!("--max-write={max_write}"));
         }
-        command.env("RUST_LOG", "warn");
+        // The session logs its io_uring mode once, at debug
+        command.env("RUST_LOG", "warn,fuser::session=debug");
         Ok(command)
     }
 }
@@ -836,10 +917,19 @@ impl Mount {
         let log = self.log();
         match self.transport {
             Transport::Dev => Ok(()),
-            Transport::Uring if log.contains(FALLBACK) => {
+            Transport::Uring | Transport::UringEntry if log.contains(FALLBACK) => {
                 bail!("bench_fs fell back to /dev/fuse:\n{log}")
             }
-            Transport::Uring => Ok(()),
+            Transport::Uring | Transport::UringEntry => {
+                let expected = match self.transport {
+                    Transport::Uring if kernel_has_bufpool()? => "Bufpool",
+                    _ => "PerEntry",
+                };
+                match logged_mode(&log) {
+                    Some(mode) if mode == expected => Ok(()),
+                    mode => bail!("bench_fs runs in mode {mode:?}, not {expected}:\n{log}"),
+                }
+            }
             _ if !log.contains("io_uring=on") => {
                 bail!("passthrough_hp is not on io_uring:\n{log}")
             }
@@ -963,6 +1053,7 @@ pub(crate) async fn run_transport_bench(args: TransportBenchArgs) -> anyhow::Res
     let workloads = match suite {
         Suite::Classic => classic_workloads(),
         Suite::Plan => plan_workloads(),
+        Suite::Meta => meta_workloads(),
     };
     let targets: Vec<Target> = mounts
         .iter()
@@ -1000,28 +1091,46 @@ pub(crate) async fn run_transport_bench(args: TransportBenchArgs) -> anyhow::Res
     Ok(())
 }
 
-/// The rate table, the server CPU table and the load of each repetition.
+#[derive(Clone, Copy)]
+enum Table {
+    Rate,
+    Cpu,
+    Rss,
+    Anon,
+}
+
+/// The rate, server CPU and server RSS tables and the load of each repetition.
 fn report(
     runs: &[Run],
     workloads: &[Workload],
     names: &[&str],
     reps: u32,
 ) -> anyhow::Result<String> {
-    let cell = |w: usize, t: usize, cpu: bool| -> String {
+    let cell = |w: usize, t: usize, table: Table| -> String {
         let values: Vec<f64> = runs
             .iter()
             .filter(|run| run.workload == w && run.transport == t)
-            .map(|run| if cpu { run.cpu_cost } else { run.rate })
+            .map(|run| match table {
+                Table::Rate => run.rate,
+                Table::Cpu => run.cpu_cost,
+                Table::Rss => run.server_rss.total_kb as f64 / 1024.0,
+                Table::Anon => run.server_rss.anon_kb as f64 / 1024.0,
+            })
             .collect();
         let unit = workloads[w].unit();
-        if cpu {
-            Stats::of(values).cell(unit.cost_decimals(), unit.cost_label())
-        } else {
-            Stats::of(values).cell(0, unit.label())
+        match table {
+            Table::Rate => Stats::of(values).cell(0, unit.label()),
+            Table::Cpu => Stats::of(values).cell(unit.cost_decimals(), unit.cost_label()),
+            Table::Rss | Table::Anon => Stats::of(values).cell(1, "MiB"),
         }
     };
     let mut out = String::new();
-    for (title, cpu) in [("rate", false), ("server CPU", true)] {
+    for (title, table) in [
+        ("rate", Table::Rate),
+        ("server CPU", Table::Cpu),
+        ("server RSS after", Table::Rss),
+        ("server anon RSS after", Table::Anon),
+    ] {
         write!(out, "\n{:<NAME_WIDTH$}", format!("workload ({title})"))?;
         for name in names {
             write!(out, "{GUTTER}{name:>CELL_WIDTH$}")?;
@@ -1029,7 +1138,7 @@ fn report(
         for (w, workload) in workloads.iter().enumerate() {
             write!(out, "\n{:<NAME_WIDTH$}", workload.name())?;
             for t in 0..names.len() {
-                write!(out, "{GUTTER}{:>CELL_WIDTH$}", cell(w, t, cpu))?;
+                write!(out, "{GUTTER}{:>CELL_WIDTH$}", cell(w, t, table))?;
             }
         }
         writeln!(out, "\nmedian (min-max) of {reps} runs")?;
@@ -1098,7 +1207,8 @@ fn write_raw(
 ) -> anyhow::Result<()> {
     let mut out = String::from(
         "rep\tworkload\ttransport\trate\tunit\tserver_cpu\tcpu_unit\tstart_unix_ms\tend_unix_ms\t\
-         guest_load1\tguest_busy_pct\tguest_steal_pct\thost_load1\thost_busy_pct\thost_other_pct\n",
+         guest_load1\tguest_busy_pct\tguest_steal_pct\thost_load1\thost_busy_pct\thost_other_pct\t\
+         server_rss_kb\tserver_anon_kb\n",
     );
     for run in runs {
         let workload = &workloads[run.workload];
@@ -1108,7 +1218,7 @@ fn write_raw(
         };
         writeln!(
             out,
-            "{}\t{}\t{}\t{:.1}\t{}\t{:.4}\t{}\t{}\t{}\t{:.2}\t{:.1}\t{:.2}\t{host}",
+            "{}\t{}\t{}\t{:.1}\t{}\t{:.4}\t{}\t{}\t{}\t{:.2}\t{:.1}\t{:.2}\t{host}\t{}\t{}",
             run.rep + 1,
             workload.name(),
             names[run.transport],
@@ -1121,6 +1231,8 @@ fn write_raw(
             run.guest_load1,
             run.guest_busy,
             run.guest_steal,
+            run.server_rss.total_kb,
+            run.server_rss.anon_kb,
         )?;
     }
     File::create(path)

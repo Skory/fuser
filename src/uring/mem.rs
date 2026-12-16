@@ -1,14 +1,15 @@
-//! Buffer layout of a ring: one anonymous mapping holding every entry's stride.
+//! Buffer layout of a ring: one anonymous mapping, the entries' headers then their payloads.
 //!
 //! ```text
-//! entry e at base + e * stride, stride = HEADER_AREA + payload_cap, HEADER_AREA = PAGE_SIZE
-//!   [0, 288)                 fuse_uring_req_header, iov[0]        kernel owned while a SQE is pending
-//!   [GAP - 168, GAP)         staging: fuse_in_header + op_in copy, ends at GAP
-//!   [GAP, GAP + payload_cap) payload, iov[1]                      kernel owned while a SQE is pending
+//! headers  [0, H)          entry e's fuse_uring_req_header at e * HEADER_STRIDE, iov[0]
+//! payloads [H, H + E * B)  queue k's block of depth buffers at H + k * depth * B
 //! ```
 //!
-//! The staging copy makes the request contiguous for the unchanged `/dev/fuse` parser: the
-//! header lands 8-byte aligned because `base`, `stride` and `GAP` are page multiples.
+//! `H` is the header area rounded up to a page and `B` is the payload size, a page multiple,
+//! so every buffer is page aligned. Entries are numbered queue by queue, so entry `e`'s own
+//! buffer, `iov[1]` of a per-entry REGISTER, is buffer `e` of the payload area. A buffer-pool
+//! queue instead hands the first buffers of its block to the kernel as its pool, and the
+//! kernel picks one per request.
 
 use std::io;
 use std::mem::offset_of;
@@ -23,22 +24,15 @@ use crate::ll::fuse_abi as abi;
 
 /// Bytes of `fuse_uring_req_header`, `iov[0]` of a REGISTER.
 pub(crate) const HEADER_SZ: usize = size_of::<abi::fuse_uring_req_header>();
-/// Largest staged request prefix: `fuse_in_header` plus a full `op_in`.
-pub(crate) const STAGING_SZ: usize =
-    size_of::<abi::fuse_in_header>() + abi::FUSE_URING_OP_IN_OUT_SZ;
-pub(crate) const OP_IN_OFFSET: usize = offset_of!(abi::fuse_uring_req_header, op_in);
+/// Distance between two entries' headers: the header rounded up to whole cache lines, so
+/// entries replied to from different threads never share one.
+pub(crate) const HEADER_STRIDE: usize = 512;
+const _: () = assert!(HEADER_STRIDE >= HEADER_SZ && HEADER_STRIDE % 64 == 0);
 const ENT_IN_OUT_OFFSET: usize = offset_of!(abi::fuse_uring_req_header, ring_ent_in_out);
 pub(crate) const FLAGS_OFFSET: usize =
     ENT_IN_OUT_OFFSET + offset_of!(abi::fuse_uring_ent_in_out, flags);
-pub(crate) const COMMIT_ID_OFFSET: usize =
-    ENT_IN_OUT_OFFSET + offset_of!(abi::fuse_uring_ent_in_out, commit_id);
 pub(crate) const PAYLOAD_SZ_OFFSET: usize =
     ENT_IN_OUT_OFFSET + offset_of!(abi::fuse_uring_ent_in_out, payload_sz);
-
-/// Size of the header area of every entry, and so the offset of its payload.
-pub(crate) fn header_area() -> usize {
-    page_size::get()
-}
 
 /// The buffers of one ring. Unmapped on drop, so the owner must only drop it once no SQE
 /// naming the buffers is pending in the kernel.
@@ -46,9 +40,12 @@ pub(crate) fn header_area() -> usize {
 pub(crate) struct RingMemory {
     base: NonNull<u8>,
     len: usize,
-    stride: usize,
-    payload_cap: usize,
     entries: usize,
+    depth: usize,
+    /// Offset of the payload area.
+    payloads: usize,
+    /// Bytes of one payload buffer.
+    buf: usize,
 }
 
 // SAFETY: the mapping is plain memory owned by this value; the pointer is only ever used
@@ -57,24 +54,23 @@ unsafe impl Send for RingMemory {}
 unsafe impl Sync for RingMemory {}
 
 impl RingMemory {
-    /// Reserves address space for `entries` strides. `payload_cap` is rounded up to a page
-    /// multiple so every header is page aligned, and must fit `payload_sz: u32`.
-    pub(crate) fn new(entries: usize, payload_cap: usize) -> io::Result<Self> {
-        let page = header_area();
-        if page < HEADER_SZ + STAGING_SZ {
-            return Err(io::Error::other(format!(
-                "page size {page} cannot hold the {HEADER_SZ} byte header and {STAGING_SZ} \
-                 byte staging area"
-            )));
-        }
+    /// Reserves address space for `queues` queues of `depth` entries with a payload buffer of
+    /// `buf` bytes each. `buf` is rounded up to a page multiple and must fit `payload_sz: u32`.
+    pub(crate) fn new(queues: usize, depth: usize, buf: usize) -> io::Result<Self> {
+        let page = page_size::get();
         let overflow = || io::Error::other("ring buffer size overflows the address space");
-        let payload_cap = payload_cap
+        let buf = buf
             .checked_next_multiple_of(page)
-            .filter(|cap| u32::try_from(*cap).is_ok())
+            .filter(|buf| u32::try_from(*buf).is_ok())
             .ok_or_else(overflow)?;
-        let stride = page.checked_add(payload_cap).ok_or_else(overflow)?;
+        let entries = queues.checked_mul(depth).ok_or_else(overflow)?;
+        let payloads = entries
+            .checked_mul(HEADER_STRIDE)
+            .and_then(|h| h.checked_next_multiple_of(page))
+            .ok_or_else(overflow)?;
         let len = entries
-            .checked_mul(stride)
+            .checked_mul(buf)
+            .and_then(|p| p.checked_add(payloads))
             .and_then(NonZeroUsize::new)
             .ok_or_else(overflow)?;
         let flags = MapFlags::MAP_PRIVATE | MapFlags::MAP_ANONYMOUS | MapFlags::MAP_NORESERVE;
@@ -96,9 +92,10 @@ impl RingMemory {
         let mem = Self {
             base: base.cast(),
             len: len.get(),
-            stride,
-            payload_cap,
             entries,
+            depth,
+            payloads,
+            buf,
         };
         // The kernel writes into these buffers on behalf of this process only
         // SAFETY: the range is the mapping just created.
@@ -106,24 +103,32 @@ impl RingMemory {
         Ok(mem)
     }
 
-    /// Offset of the payload within a stride; the staging area ends here.
-    pub(crate) fn gap(&self) -> usize {
-        self.stride - self.payload_cap
-    }
-
-    pub(crate) fn payload_cap(&self) -> usize {
-        self.payload_cap
+    /// Bytes of one payload buffer, a page multiple.
+    pub(crate) fn buf_size(&self) -> usize {
+        self.buf
     }
 
     pub(crate) fn len(&self) -> usize {
         self.len
     }
 
-    /// Start of entry `e`'s stride.
-    pub(crate) fn entry(&self, e: usize) -> NonNull<u8> {
+    /// Entry `e`'s header.
+    pub(crate) fn header(&self, e: usize) -> NonNull<u8> {
         assert!(e < self.entries, "entry {e} of {}", self.entries);
-        // SAFETY: e * stride < len, so the result stays inside the mapping.
-        unsafe { self.base.add(e * self.stride) }
+        // SAFETY: e * HEADER_STRIDE < payloads <= len, inside the mapping.
+        unsafe { self.base.add(e * HEADER_STRIDE) }
+    }
+
+    /// Entry `e`'s own payload buffer, `buf_size` bytes.
+    pub(crate) fn payload(&self, e: usize) -> NonNull<u8> {
+        assert!(e < self.entries, "entry {e} of {}", self.entries);
+        // SAFETY: payloads + (e + 1) * buf <= len, so the buffer is inside the mapping.
+        unsafe { self.base.add(self.payloads + e * self.buf) }
+    }
+
+    /// The block of `depth` buffers that holds entry `e`'s queue's pool.
+    pub(crate) fn queue_block(&self, e: usize) -> NonNull<u8> {
+        self.payload(e - e % self.depth)
     }
 }
 
@@ -148,7 +153,7 @@ pub(crate) mod test {
     /// places top-down in a freed hole, never reach its base. `None` (with a message) when
     /// the host refuses the reservation, as `vm.overcommit_memory=2` does
     pub(crate) fn try_big(entries: usize) -> Option<RingMemory> {
-        match RingMemory::new(entries, 1 << 30) {
+        match RingMemory::new(1, entries, 1 << 30) {
             Ok(mem) => Some(mem),
             Err(e) if e.kind() == io::ErrorKind::OutOfMemory => {
                 eprintln!("skipping: cannot reserve {entries} GiB of address space: {e}");
@@ -193,34 +198,29 @@ pub(crate) mod test {
     #[test]
     fn layout_offsets() {
         assert_eq!(HEADER_SZ, 288);
-        assert_eq!(STAGING_SZ, 168);
-        assert_eq!(OP_IN_OFFSET, 128);
         assert_eq!(FLAGS_OFFSET, 256);
-        assert_eq!(COMMIT_ID_OFFSET, 264);
         assert_eq!(PAYLOAD_SZ_OFFSET, 272);
-        assert!(header_area() >= HEADER_SZ + STAGING_SZ);
     }
 
+    /// Headers are packed, payload buffers page aligned and queue-major, and the mapping goes
+    /// away on drop
     #[test]
-    fn strides_are_page_aligned_and_unmapped_on_drop() {
+    fn buffers_are_page_aligned_and_unmapped_on_drop() {
         let _serial = UNMAP_CHECK.lock();
         let page = page_size::get();
         let Some(mem) = try_big(3) else { return };
-        let base = mem.entry(0).as_ptr() as usize;
-        let stride = mem.entry(1).as_ptr() as usize - base;
+        let base = mem.header(0).as_ptr() as usize;
         assert_eq!(base % page, 0);
-        assert_eq!(stride, page + (1 << 30));
-        assert_eq!(mem.gap(), page);
-        assert_eq!(mem.payload_cap(), 1 << 30);
-        assert_eq!(mem.len(), 3 * stride);
+        assert_eq!(mem.buf_size(), 1 << 30);
+        let payloads = mem.payload(0).as_ptr() as usize;
+        assert_eq!(payloads, base + page, "three headers fit in one page");
+        assert_eq!(mem.len(), page + 3 * (1 << 30));
         for e in 0..3 {
-            let entry = mem.entry(e).as_ptr() as usize;
-            assert_eq!(entry, base + e * stride);
-            assert_eq!(entry % page, 0);
-            assert_eq!(
-                (entry + mem.gap() - size_of::<abi::fuse_in_header>()) % 8,
-                0
-            );
+            assert_eq!(mem.header(e).as_ptr() as usize, base + e * HEADER_STRIDE);
+            let payload = mem.payload(e).as_ptr() as usize;
+            assert_eq!(payload, payloads + e * (1 << 30));
+            assert_eq!(payload % page, 0);
+            assert_eq!(mem.queue_block(e).as_ptr() as usize, payloads, "one queue");
         }
         assert!(is_mapped(base));
         let vm_flags = vm_flags(base);
@@ -231,19 +231,43 @@ pub(crate) mod test {
         assert!(!is_mapped(base));
     }
 
+    /// Each queue's block starts at its first entry's buffer and holds `depth` buffers
     #[test]
-    fn payload_cap_rounds_up_to_a_page() {
+    fn queue_blocks_follow_the_depth() {
         let page = page_size::get();
-        let mem = RingMemory::new(1, 8192 + 1).unwrap();
-        assert_eq!(mem.payload_cap(), 8193usize.next_multiple_of(page));
-        assert_eq!(RingMemory::new(1, page).unwrap().payload_cap(), page);
+        let (queues, depth) = (3, 4);
+        let mem = RingMemory::new(queues, depth, 8192).unwrap();
+        let buf = mem.buf_size();
+        assert_eq!(buf, 8192usize.next_multiple_of(page));
+        let headers = (queues * depth * HEADER_STRIDE).next_multiple_of(page);
+        assert_eq!(mem.len(), headers + queues * depth * buf);
+        for e in 0..queues * depth {
+            let block = mem.queue_block(e).as_ptr() as usize;
+            assert_eq!(block, mem.payload(e / depth * depth).as_ptr() as usize);
+            let own = mem.payload(e).as_ptr() as usize;
+            assert_eq!(own - block, e % depth * buf, "entry {e}");
+            assert!(own + buf <= mem.header(0).as_ptr() as usize + mem.len());
+        }
+    }
+
+    #[test]
+    fn buf_rounds_up_to_a_page() {
+        let page = page_size::get();
+        let mem = RingMemory::new(1, 1, 8192 + 1).unwrap();
+        assert_eq!(mem.buf_size(), 8193usize.next_multiple_of(page));
+        assert_eq!(RingMemory::new(1, 1, page).unwrap().buf_size(), page);
     }
 
     #[test]
     fn rejects_sizes_that_do_not_fit() {
-        assert!(RingMemory::new(usize::MAX, 4096).is_err());
-        assert!(RingMemory::new(0, 4096).is_err());
-        assert!(RingMemory::new(1, usize::MAX - 4096).is_err());
-        assert!(RingMemory::new(1, 1 << 32).is_err(), "payload_sz is a u32");
+        assert!(RingMemory::new(usize::MAX, 1, 4096).is_err());
+        assert!(RingMemory::new(1, usize::MAX, 4096).is_err());
+        assert!(RingMemory::new(0, 1, 4096).is_err());
+        assert!(RingMemory::new(1, 0, 4096).is_err());
+        assert!(RingMemory::new(1, 1, usize::MAX - 4096).is_err());
+        assert!(
+            RingMemory::new(1, 1, 1 << 32).is_err(),
+            "payload_sz is a u32"
+        );
     }
 }

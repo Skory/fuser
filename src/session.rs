@@ -45,6 +45,7 @@ use crate::ll::fuse_abi as abi;
 use crate::ll::reply::Response;
 use crate::mnt::Mount;
 use crate::mnt::mount_options::Config;
+use crate::mnt::mount_options::IoUringMode;
 use crate::mnt::mount_options::check_option_conflicts;
 use crate::notify::Notifier;
 use crate::read_buf::FuseReadBuf;
@@ -54,6 +55,8 @@ use crate::reply::ReplySender;
 use crate::request::RequestWithSender;
 #[cfg(all(feature = "io-uring", target_os = "linux"))]
 use crate::uring::RingSet;
+#[cfg(all(feature = "io-uring", target_os = "linux"))]
+use crate::uring::fetch::SplitRequest;
 #[cfg(all(feature = "io-uring", target_os = "linux"))]
 use crate::uring::ring::RingCommit;
 
@@ -460,7 +463,14 @@ impl<FS: Filesystem> Session<FS> {
             #[cfg(all(feature = "io-uring", target_os = "linux"))]
             if self.config.io_uring {
                 if init.capabilities().contains(InitFlags::FUSE_OVER_IO_URING) {
-                    match self.create_rings(&config) {
+                    let pools = self.config.io_uring_bufpool
+                        && init
+                            .capabilities()
+                            .contains(InitFlags::FUSE_HAS_IO_URING_BUFPOOL);
+                    if pools {
+                        config.fit_io_uring_pools();
+                    }
+                    match self.create_rings(&config, pools) {
                         Ok(ring) => {
                             config.enable_io_uring();
                             self.ring = Some(ring);
@@ -534,7 +544,8 @@ impl<FS: Filesystem> Session<FS> {
             // the ring threads register now and the session is handed over ready
             #[cfg(all(feature = "io-uring", target_os = "linux"))]
             if let Some(ring) = &mut self.ring {
-                ring.start()?;
+                let payloads = ring.start()?;
+                debug!("io_uring: mode {:?}, {payloads:?}", self.io_uring_mode());
             }
 
             return Ok(());
@@ -542,23 +553,23 @@ impl<FS: Filesystem> Session<FS> {
     }
 
     /// The rings of this session, from the negotiated buffer sizes: the kernel's REGISTER
-    /// requires a payload of `max(8192, max_write, max_pages * PAGE_SIZE)` bytes per entry.
+    /// requires a payload buffer of at least its payload size per entry, and a pool buffers
+    /// of exactly that size, which `fit_io_uring_pools` made computable when `pools`.
     #[cfg(all(feature = "io-uring", target_os = "linux"))]
-    fn create_rings(&self, config: &KernelConfig) -> io::Result<RingSet> {
-        let payload_cap = (config.max_write as usize)
-            .max(usize::from(config.max_pages()) * page_size::get())
-            .max(8192);
+    fn create_rings(&self, config: &KernelConfig, pools: bool) -> io::Result<RingSet> {
         let n_rings = self
             .config
             .io_uring_rings
             .or(self.config.n_threads)
             .unwrap_or(1);
+        let depth = self.config.io_uring_queue_depth;
         RingSet::new(
             self.ch.device(),
             self.mount.mount.lock().is_some(),
             n_rings,
-            self.config.io_uring_queue_depth,
-            payload_cap,
+            depth,
+            config.io_uring_payload_size(),
+            pools.then(|| self.config.io_uring_bufpool_buffers.unwrap_or(depth)),
         )
     }
 
@@ -576,6 +587,20 @@ impl<FS: Filesystem> Session<FS> {
             return ring.len();
         }
         0
+    }
+
+    /// How this session exchanges requests with the kernel: [`IoUringMode::Off`] over
+    /// `/dev/fuse`, else whether its io_uring queues got buffer pools
+    /// (`Config::io_uring_bufpool`). Known once `new` returns.
+    pub fn io_uring_mode(&self) -> IoUringMode {
+        #[cfg(all(feature = "io-uring", target_os = "linux"))]
+        if let Some(ring) = &self.ring {
+            return match ring.payloads() {
+                Some(crate::uring::ring::Payloads::Pool { .. }) => IoUringMode::Bufpool,
+                Some(crate::uring::ring::Payloads::PerEntry) | None => IoUringMode::PerEntry,
+            };
+        }
+        IoUringMode::Off
     }
 
     /// Returns a thread-safe object that can be used to unmount the Filesystem
@@ -627,6 +652,12 @@ fn validate_transport(config: &Config) -> io::Result<()> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "io_uring_rings must be at least 1",
+        ));
+    }
+    if config.io_uring_bufpool_buffers == Some(0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "io_uring_bufpool_buffers must be at least 1",
         ));
     }
     Ok(())
@@ -719,7 +750,7 @@ struct RingHandler<FS: Filesystem> {
 
 #[cfg(all(feature = "io-uring", target_os = "linux"))]
 impl<FS: Filesystem> crate::uring::ring::FetchHandler for RingHandler<FS> {
-    fn handle(&mut self, commit: RingCommit, request: &[u8]) {
+    fn handle(&mut self, commit: RingCommit, request: SplitRequest<'_>) {
         CURRENT_SESSION.set(self.session);
         if self.panicked {
             return commit.commit_errno(Errno::EIO);
@@ -913,8 +944,8 @@ impl<FS: Filesystem> SessionEventLoop<FS> {
     /// Dispatches one request fetched over a ring; the ring thread answers a request the
     /// filesystem was not given a reply object for.
     #[cfg(all(feature = "io-uring", target_os = "linux"))]
-    fn handle_fetch(&self, commit: RingCommit, request: &[u8]) {
-        let request = match ll::AnyRequest::try_from(request) {
+    fn handle_fetch(&self, commit: RingCommit, request: SplitRequest<'_>) {
+        let request = match request.parse() {
             Ok(request) => request,
             // Unlike a `/dev/fuse` stream, one unparsable request leaves the ring usable
             Err(err) => {
@@ -2765,7 +2796,7 @@ mod test {
 /// has `enable_uring=Y`, and are serialized because they inspect this process's threads and
 /// captured log lines.
 #[cfg(all(test, feature = "io-uring", target_os = "linux"))]
-mod uring_test {
+pub(crate) mod uring_test {
     use std::ffi::OsStr;
     use std::io::Read;
     use std::io::Write;
@@ -2826,8 +2857,10 @@ mod uring_test {
         fn flush(&self) {}
     }
 
-    /// Serializes a ring test and starts it with an empty log
-    fn serial() -> parking_lot::MutexGuard<'static, ()> {
+    /// Serializes a ring test and starts it with an empty log. Any test that creates rings
+    /// through `RingSet` takes it too, since these tests count `fuser-ring-` threads and read
+    /// the whole process's log.
+    pub(crate) fn serial() -> parking_lot::MutexGuard<'static, ()> {
         static LOGGER: CaptureLogger = CaptureLogger;
         let guard = SERIAL.lock();
         if log::set_logger(&LOGGER).is_ok() {
@@ -2958,11 +2991,31 @@ mod uring_test {
     }
 
     /// What a ring of `depth` entries per queue reserves with the default 16 MiB `max_write`,
-    /// to tell this session's mapping apart from the ring unit tests' fake rings in the log
+    /// to tell this session's mapping apart from the ring unit tests' fake rings in the log:
+    /// the headers, page aligned, then a payload buffer per entry, in either mode
     fn reserved_bytes(depth: usize) -> usize {
-        usize::from(crate::uring::possible_cpus().unwrap())
-            * depth
-            * (page_size::get() + MAX_WRITE_SIZE)
+        let entries = usize::from(crate::uring::possible_cpus().unwrap()) * depth;
+        (entries * crate::uring::mem::HEADER_STRIDE).next_multiple_of(page_size::get())
+            + entries * MAX_WRITE_SIZE
+    }
+
+    /// Whether the running kernel has io_uring buffer pools (FUSE 7.46, Linux 7.3), which a
+    /// ring session then uses by default
+    fn kernel_has_bufpool() -> bool {
+        let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap();
+        let mut numbers = release
+            .trim()
+            .split(|c: char| !c.is_ascii_digit())
+            .map(|n| n.parse::<u32>().unwrap());
+        (numbers.next().unwrap(), numbers.next().unwrap()) >= (7, 3)
+    }
+
+    fn default_ring_mode() -> IoUringMode {
+        if kernel_has_bufpool() {
+            IoUringMode::Bufpool
+        } else {
+            IoUringMode::PerEntry
+        }
     }
 
     const HELLO_INO: INodeNo = INodeNo(2);
@@ -3343,6 +3396,23 @@ mod uring_test {
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(err.to_string(), "io_uring_rings must be at least 1");
+        let err = validate_transport(&Config {
+            io_uring_bufpool_buffers: Some(0),
+            ..ring_config()
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            err.to_string(),
+            "io_uring_bufpool_buffers must be at least 1"
+        );
+        assert!(
+            validate_transport(&Config {
+                io_uring_bufpool_buffers: Some(1),
+                ..ring_config()
+            })
+            .is_ok()
+        );
         // The thread count is checked for both transports alike
         let err = validate_transport(&Config {
             n_threads: Some(0),
@@ -3361,6 +3431,10 @@ mod uring_test {
                 io_uring_rings: Some(0),
                 ..ring_config()
             },
+            Config {
+                io_uring_bufpool_buffers: Some(0),
+                ..ring_config()
+            },
         ] {
             let err = Session::new(RingFs::default(), tmp.path(), &config)
                 .err()
@@ -3371,6 +3445,46 @@ mod uring_test {
                 .err()
                 .expect("zero ring depth or count must be refused");
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+
+    /// `io_uring_bufpool: false` keeps a buffer per entry on any kernel, and a single pool
+    /// buffer per queue still serves reads where the kernel has pools
+    #[test]
+    fn bufpool_settings_are_honoured() {
+        let _serial = serial();
+        if let Some(why) = uring_unavailable() {
+            eprintln!("skipping bufpool_settings_are_honoured: {why}");
+            return;
+        }
+        for (config, mode) in [
+            (
+                Config {
+                    io_uring_bufpool: false,
+                    ..ring_config()
+                },
+                IoUringMode::PerEntry,
+            ),
+            (
+                Config {
+                    io_uring_bufpool_buffers: Some(1),
+                    ..ring_config()
+                },
+                default_ring_mode(),
+            ),
+        ] {
+            LINES.lock().clear();
+            let m = Mounted::new();
+            let session = m.session(RingFs::default(), &config);
+            assert_eq!(session.io_uring_mode(), mode);
+            if mode == IoUringMode::Bufpool {
+                let line = logged(log::Level::Debug, "io_uring: mode ");
+                assert_eq!(line, ["io_uring: mode Bufpool, Pool { nr_bufs: 1 }"]);
+            }
+            let bg = session.spawn().unwrap();
+            assert_eq!(std::fs::read(m.path("hello.txt")).unwrap(), HELLO);
+            bg.umount_and_join().unwrap();
+            m.finish();
         }
     }
 
@@ -3407,6 +3521,16 @@ mod uring_test {
                 usize::from(queues) * 8
             )]
         );
+        // Pools wherever the kernel has them (Linux 7.3), else a buffer per entry
+        let mode = default_ring_mode();
+        assert_eq!(session.io_uring_mode(), mode);
+        let mode_line = logged(log::Level::Debug, "io_uring: mode ");
+        assert_eq!(mode_line.len(), 1, "{mode_line:?}");
+        let payloads = match mode {
+            IoUringMode::Bufpool => "Pool { nr_bufs: 8 }",
+            _ => "PerEntry",
+        };
+        assert_eq!(mode_line[0], format!("io_uring: mode {mode:?}, {payloads}"));
         let bg = session.spawn().unwrap();
         assert_threads("fuser-dev", 1);
 
@@ -3861,6 +3985,7 @@ mod uring_test {
         };
         let session = Session::new(RingFs::default(), &m.mountpoint, &fallback_config).unwrap();
         assert_eq!(session.io_uring_rings(), 0);
+        assert_eq!(session.io_uring_mode(), IoUringMode::Off);
         let bg = session.spawn().unwrap();
         assert_eq!(std::fs::read(m.path("hello.txt")).unwrap(), HELLO);
         assert_eq!(count_threads("fuser-ring-"), 0);
@@ -4208,22 +4333,39 @@ mod uring_test {
         assert_eq!(before.len(), 1, "{before:?}");
         drop(session);
 
-        // Nothing serves the mount any more, so this either fails once the connection is
-        // aborted or blocks
-        let (tx, rx) = mpsc::channel();
-        let path = mountpoint.clone();
-        thread::spawn(move || tx.send(std::fs::metadata(path).map(drop)).unwrap());
-        let err = rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("the connection was not aborted")
-            .unwrap_err();
+        // Nothing serves the mount any more, so a stat either fails once the connection is
+        // aborted or blocks. While the ring's commands are being cancelled, a request the
+        // kernel hands to one of them ends with ECANCELED (`fuse_uring_send_in_task`), so that
+        // is retried until the abort answers
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut cancelled = 0;
+        let err = loop {
+            let (tx, rx) = mpsc::channel();
+            let path = mountpoint.clone();
+            thread::spawn(move || tx.send(std::fs::metadata(path).map(drop)).unwrap());
+            let left = deadline.saturating_duration_since(Instant::now());
+            let err = rx
+                .recv_timeout(left)
+                .unwrap_or_else(|_| {
+                    panic!("the connection was not aborted ({cancelled} ECANCELED before)")
+                })
+                .expect_err("a stat with nothing serving the mount succeeded");
+            if err.raw_os_error() != Some(libc::ECANCELED) {
+                break err;
+            }
+            cancelled += 1;
+            thread::sleep(Duration::from_millis(10));
+        };
         assert!(
             matches!(
                 err.raw_os_error(),
                 Some(libc::ENOTCONN | libc::ECONNABORTED)
             ),
-            "{err}"
+            "{err} after {cancelled} ECANCELED"
         );
+        if cancelled > 0 {
+            eprintln!("the abort answered {err} after {cancelled} ECANCELED stats");
+        }
         assert!(wait_ring_threads_gone(Duration::from_secs(5)));
         // The ring unit tests log the same lines for their fake rings, which are numbered 7
         let abandoned = wait_logged(log::Level::Error, "ring 0 abandoning", 1);
@@ -4602,7 +4744,7 @@ mod uring_test {
         use crate::ll::fuse_abi::fuse_in_header;
         use crate::ll::fuse_abi::fuse_init_in;
         use crate::ll::fuse_abi::fuse_opcode;
-        use crate::uring::staging::test::in_header;
+        use crate::uring::fetch::test::in_header;
 
         let (kernel, daemon) = nix::sys::socket::socketpair(
             nix::sys::socket::AddressFamily::Unix,
