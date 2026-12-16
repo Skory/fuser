@@ -20,6 +20,7 @@ vm/vm.sh /work/vm/guest/probe.sh   # one command in a guest, as root
 | `build.sh` | builds the guest's binaries in the image, as the calling user, into `target/vm` |
 | `host-load.sh` | samples host load once a second while a guest runs, for `transport-bench --host-load` |
 | `guest/test.sh` | `make vm_test`: smoke, lib tests, `fuser-tests linux-io-uring` and `simple`, pjdfstest over io_uring, `dmesg` check |
+| `results/tsv2md.py` | markdown tables from `transport-bench --raw` TSVs; `--max-host-other 5` keeps only quiet runs |
 | `guest/bench.sh` | `make vm_bench`: `transport-bench` on a 1 GiB file in guest tmpfs |
 
 The guest sees the repository read-only at `/work` and `vm/out` read-write at `/var/out`; its
@@ -32,7 +33,9 @@ The tree is read-only in the guest, so `fuser-tests` takes its examples from `ta
 this was written on; empty for no pinning), `VM_CACHE` (`vm/.cache`, about 380 MB per kernel),
 `VM_NAME` and `HOST_LOAD`. `make vm_bench BENCH_ARGS='...'` overrides the benchmark arguments;
 `PJDFS=0` is not passed through `make`, run `vm/vm.sh env PJDFS=0 /work/vm/guest/test.sh`
-to skip pjdfstest (about 3 minutes).
+to skip pjdfstest (about 3 minutes per io_uring mode; it runs with buffer pools where the
+kernel has them and with a payload buffer per entry). Each step of `test.sh` is stopped after
+`STEP_TIMEOUT` seconds (900) and counted as failed, so a hung test cannot hold the guest.
 
 Two virtme-ng 1.35 quirks are handled in `vm.sh` and the image: it looks for modules under
 `lib/` while the Ubuntu debs unpack them under `usr/lib/` (a symlink in the cache), and the

@@ -33,6 +33,15 @@ pub struct CommonArgs {
     /// Ring entries per kernel queue when `--io-uring` is set
     #[clap(long, default_value_t = 8)]
     pub io_uring_queue_depth: u32,
+
+    /// Give every ring entry its own payload buffer even when the kernel offers buffer
+    /// pools (Linux 7.3)
+    #[clap(long)]
+    pub no_io_uring_bufpool: bool,
+
+    /// Payload buffers per queue pool; one per entry if unset
+    #[clap(long)]
+    pub io_uring_bufpool_buffers: Option<u32>,
 }
 
 impl CommonArgs {
@@ -53,6 +62,8 @@ impl CommonArgs {
         config.clone_fd = self.clone_fd;
         config.io_uring = self.io_uring;
         config.io_uring_queue_depth = self.io_uring_queue_depth;
+        config.io_uring_bufpool = !self.no_io_uring_bufpool;
+        config.io_uring_bufpool_buffers = self.io_uring_bufpool_buffers;
         config
     }
 }

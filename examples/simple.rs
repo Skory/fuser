@@ -118,6 +118,15 @@ struct Args {
     #[clap(long, default_value_t = 8)]
     io_uring_queue_depth: u32,
 
+    /// Give every ring entry its own payload buffer even when the kernel offers buffer
+    /// pools (Linux 7.3)
+    #[clap(long)]
+    no_io_uring_bufpool: bool,
+
+    /// Payload buffers per queue pool; one per entry if unset
+    #[clap(long)]
+    io_uring_bufpool_buffers: Option<u32>,
+
     /// Sets the level of verbosity
     #[clap(short, action = clap::ArgAction::Count)]
     v: u8,
@@ -3301,6 +3310,8 @@ fn main() {
     cfg.n_threads = Some(args.n_threads);
     cfg.io_uring = args.io_uring;
     cfg.io_uring_queue_depth = args.io_uring_queue_depth;
+    cfg.io_uring_bufpool = !args.no_io_uring_bufpool;
+    cfg.io_uring_bufpool_buffers = args.io_uring_bufpool_buffers;
     let result = fuser::mount(
         SimpleFS::new(args.data_dir, args.direct_io, args.suid, args.idmap),
         &args.mount_point,

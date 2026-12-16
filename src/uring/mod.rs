@@ -8,9 +8,9 @@
 //! `SINGLE_ISSUER | DEFER_TASKRUN` so that task work runs inside that thread's own
 //! `io_uring_enter` rather than being signalled to it.
 
+pub(crate) mod fetch;
 pub(crate) mod mem;
 pub(crate) mod ring;
-pub(crate) mod staging;
 
 use std::fmt;
 use std::fs;
@@ -31,8 +31,10 @@ use crate::dev_fuse::DevFuse;
 use crate::session::spawn_named;
 use crate::uring::ring::FetchHandler;
 use crate::uring::ring::IORING_MAX_ENTRIES;
+use crate::uring::ring::Payloads;
 use crate::uring::ring::Ring;
 use crate::uring::ring::RingIo;
+use crate::uring::ring::Setup;
 use crate::uring::ring::ring_sizes;
 
 /// The kernel's `cpu_possible_mask`, which is the number of queues `REGISTER` must populate
@@ -49,15 +51,20 @@ const POSSIBLE_CPUS: &str = "/sys/devices/system/cpu/possible";
 pub(crate) struct RingSet {
     rings: Vec<Arc<Ring>>,
     threads: Vec<JoinHandle<io::Result<()>>>,
-    go: Vec<mpsc::Sender<()>>,
-    registered: Vec<mpsc::Receiver<io::Result<()>>>,
+    go: Vec<mpsc::Sender<Setup>>,
+    registered: Vec<mpsc::Receiver<io::Result<Payloads>>>,
     handler_tx: Vec<mpsc::Sender<Box<dyn FetchHandler>>>,
+    /// Buffers per queue pool when the queues are to get pools, else `None`.
+    pool_bufs: Option<u32>,
+    /// What the queues got, once `start` registered them.
+    payloads: Option<Payloads>,
 }
 
 impl fmt::Debug for RingSet {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RingSet")
             .field("rings", &self.rings.len())
+            .field("payloads", &self.payloads)
             .finish_non_exhaustive()
     }
 }
@@ -66,12 +73,17 @@ impl RingSet {
     /// Opens the io_urings of `min(n_threads, queues)` rings over every possible CPU's queue,
     /// reserves their buffers and spawns their parked threads. The error text names what
     /// failed, for the session's fallback warning.
+    ///
+    /// Each entry gets a payload buffer of `buf` bytes, which must be at least the kernel's
+    /// payload size, and with `pool_bufs` exactly that size: the queues then try buffer pools
+    /// of that many buffers (at most `depth`, and fewer if a pool would reach 4 GiB) instead.
     pub(crate) fn new(
         device: Arc<DevFuse>,
         mounted: bool,
         n_threads: usize,
         depth: u32,
-        payload_cap: usize,
+        buf: usize,
+        pool_bufs: Option<u32>,
     ) -> io::Result<Self> {
         let n_queues = possible_cpus().map_err(|err| {
             io::Error::other(format!("the possible CPU count is unknown ({err})"))
@@ -92,6 +104,8 @@ impl RingSet {
             go: Vec::new(),
             registered: Vec::new(),
             handler_tx: Vec::new(),
+            pool_bufs: pool_bufs.map(|n| pool_size(n, depth, buf)),
+            payloads: None,
         };
         // With a ring for every queue, each ring serves the requests of one CPU, which the
         // kernel queues there: run its thread on that CPU, so a request is served where it was
@@ -104,7 +118,7 @@ impl RingSet {
             let (sq, cq) = ring_sizes(qids.len() * depth as usize);
             let io = RingIo::open(sq, cq)
                 .map_err(|err| io::Error::other(format!("io_uring_setup failed ({err})")))?;
-            let ring = Ring::new(index, mounted, device.clone(), &qids, depth, payload_cap)?;
+            let ring = Ring::new(index, mounted, device.clone(), &qids, depth, buf)?;
             let (go_tx, go_rx) = mpsc::channel();
             let (registered_tx, registered_rx) = mpsc::channel();
             let (handler_tx, handler_rx) = mpsc::channel();
@@ -125,38 +139,62 @@ impl RingSet {
         set.threads = spawn_named(bodies)
             .map_err(|err| io::Error::other(format!("creating the ring threads failed ({err})")))?;
         debug!(
-            "io_uring: {n_queues} queues over {} rings, depth {depth}, payload {payload_cap} \
-             bytes per entry, {} bytes reserved",
+            "io_uring: {n_queues} queues over {} rings, depth {depth}, payload {} bytes per \
+             entry, {} bytes reserved, pools of {:?} buffers",
             set.rings.len(),
-            set.rings.iter().map(|r| r.reserved_bytes()).sum::<usize>()
+            set.rings.first().map_or(0, |r| r.buf_size()),
+            set.rings.iter().map(|r| r.reserved_bytes()).sum::<usize>(),
+            set.pool_bufs,
         );
         Ok(set)
     }
 
-    /// Releases the parked threads to register their queues and waits for every ring's
-    /// REGISTER submit. Only valid once the INIT reply echoing the flag was written; an
-    /// error here leaves the mount blocked on queues nobody serves, so the caller must end
-    /// the session, and the rings that did register are abandoned (`Ring::abandon`).
-    pub(crate) fn start(&mut self) -> io::Result<()> {
-        for go in self.go.drain(..) {
-            // A thread that is already gone shows up as a disconnected `registered` below
-            let _ = go.send(());
+    /// Releases the parked threads to set up and register their queues, and waits for every
+    /// ring's REGISTER submit. With pools, ring 0 goes first and probes for them, and the
+    /// others follow what it found. Only valid once the INIT reply echoing the flag was
+    /// written; an error here leaves the mount blocked on queues nobody serves, so the caller
+    /// must end the session, and the rings that did register are abandoned (`Ring::abandon`).
+    pub(crate) fn start(&mut self) -> io::Result<Payloads> {
+        let result = self.start_rings();
+        if result.is_err() {
+            for ring in &self.rings {
+                ring.abandon();
+            }
+            self.handler_tx.clear();
         }
-        for (index, registered) in self.registered.drain(..).enumerate() {
-            let result = registered.recv().map_err(|_| {
-                io::Error::other(format!(
-                    "io_uring: ring {index} thread exited before registering"
-                ))
-            });
-            if let Err(err) = result.and_then(|r| r) {
-                for ring in &self.rings {
-                    ring.abandon();
-                }
-                self.handler_tx.clear();
-                return Err(err);
+        result
+    }
+
+    fn start_rings(&mut self) -> io::Result<Payloads> {
+        let go = std::mem::take(&mut self.go);
+        let registered = std::mem::take(&mut self.registered);
+        let first = match self.pool_bufs {
+            Some(nr_bufs) => Setup::Probe { nr_bufs },
+            None => Setup::Use(Payloads::PerEntry),
+        };
+        let mut decided = None;
+        for (index, (go, registered)) in go.into_iter().zip(registered).enumerate() {
+            let setup = decided.map_or(first, Setup::Use);
+            // A thread that is already gone shows up as a disconnected `registered` below
+            let _ = go.send(setup);
+            if decided.is_none() {
+                decided = Some(wait_registered(index, &registered)?);
+            } else {
+                self.registered.push(registered);
             }
         }
-        Ok(())
+        let decided = decided.ok_or_else(|| io::Error::other("io_uring: no rings"))?;
+        for (index, registered) in self.registered.drain(..).enumerate() {
+            let payloads = wait_registered(index + 1, &registered)?;
+            if payloads != decided {
+                return Err(io::Error::other(format!(
+                    "io_uring: ring {} set up {payloads:?} where ring 0 set up {decided:?}",
+                    index + 1
+                )));
+            }
+        }
+        self.payloads = Some(decided);
+        Ok(decided)
     }
 
     /// Hands every ring thread the handler `make(index)` builds for it.
@@ -172,6 +210,11 @@ impl RingSet {
             })?;
         }
         Ok(())
+    }
+
+    /// What the queues got, once `start` registered them.
+    pub(crate) fn payloads(&self) -> Option<Payloads> {
+        self.payloads
     }
 
     /// How many rings serve the session.
@@ -205,6 +248,33 @@ impl Drop for RingSet {
             debug!("io_uring: detaching {} ring threads", self.threads.len());
         }
     }
+}
+
+/// The REGISTER result of ring `index`.
+fn wait_registered(
+    index: usize,
+    registered: &mpsc::Receiver<io::Result<Payloads>>,
+) -> io::Result<Payloads> {
+    registered.recv().map_err(|_| {
+        io::Error::other(format!(
+            "io_uring: ring {index} thread exited before registering"
+        ))
+    })?
+}
+
+/// Buffers per queue pool: `wanted`, but no more than `depth`, since only entries in
+/// userspace hold one, and no more than a `u32` pool length allows; at least 1.
+fn pool_size(wanted: u32, depth: u32, buf: usize) -> u32 {
+    let fit = u32::try_from(u32::MAX as usize / buf.max(1)).unwrap_or(u32::MAX);
+    let n = wanted.min(depth).min(fit).max(1);
+    if n < wanted.min(depth) {
+        warn!(
+            "io_uring: {} pool buffers of {buf} bytes exceed the 4 GiB a pool can hold; \
+             using {n}",
+            wanted.min(depth)
+        );
+    }
+    n
 }
 
 /// Pins the calling thread, ring `index`'s, to `cpu` when `cpu` is in the thread's allowed CPU
@@ -338,17 +408,62 @@ mod test {
     }
 
     #[test]
+    fn pools_hold_at_most_depth_buffers_and_4_gib() {
+        assert_eq!(pool_size(2, 4, 8192), 2);
+        assert_eq!(
+            pool_size(8, 4, 8192),
+            4,
+            "only entries in flight hold buffers"
+        );
+        assert_eq!(pool_size(0, 4, 8192), 1);
+        // 16 MiB buffers, the default max_write: 255 fit below 4 GiB
+        assert_eq!(pool_size(1024, 1024, 16 << 20), 255);
+        assert!(255 * (16u64 << 20) <= u64::from(u32::MAX));
+        assert_eq!(pool_size(1024, 1024, 1 << 20), 1024);
+        assert_eq!(pool_size(8192, 8192, 1 << 20), 4095);
+    }
+
+    /// Ring 0 probes alone; when its setup fails the others are never released, and every
+    /// thread ends without serving
+    #[test]
+    fn a_failed_probe_releases_no_other_ring() {
+        // Its ring threads and log lines would otherwise show in the session tests' counts
+        let _serial = crate::session::uring_test::serial();
+        let device = Arc::new(DevFuse(fs::File::open("/dev/zero").unwrap()));
+        let mut set = match RingSet::new(device, false, 2, 1, 8192, Some(1)) {
+            Ok(set) => set,
+            Err(err) if err.to_string().starts_with("io_uring_setup failed") => {
+                eprintln!("skipping: {err}");
+                return;
+            }
+            Err(err) => panic!("RingSet::new: {err}"),
+        };
+        // /dev/zero has no uring_cmd: ADD_QUEUE fails with something other than EINVAL
+        let err = set.start().unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("io_uring: ADD_QUEUE for qid 0 failed"),
+            "{err}"
+        );
+        assert_eq!(set.payloads(), None);
+        // Ring 1 never got its setup, so it left without enabling its ring
+        for thread in set.take_threads() {
+            thread.join().unwrap().unwrap();
+        }
+    }
+
+    #[test]
     fn oversized_depth_is_refused_up_front() {
         let device = Arc::new(DevFuse(fs::File::open("/dev/zero").unwrap()));
         let queues = usize::from(possible_cpus().unwrap());
         let depth = (IORING_MAX_ENTRIES / queues + 1) as u32;
-        let err = RingSet::new(device.clone(), true, 1, depth, 8192).unwrap_err();
+        let err = RingSet::new(device.clone(), true, 1, depth, 8192, None).unwrap_err();
         assert!(
             err.to_string()
                 .starts_with(&format!("{queues} queues x depth {depth} exceed")),
             "{err}"
         );
-        assert!(RingSet::new(device, true, 1, u32::MAX, 8192).is_err());
+        assert!(RingSet::new(device, true, 1, u32::MAX, 8192, None).is_err());
     }
 
     #[test]
