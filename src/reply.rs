@@ -135,8 +135,8 @@ impl ReplySender {
     }
 
     /// Replies with up to `len` bytes of `file` from `offset`: read by the ring straight into
-    /// the reader's pages on a zero-copied request, else `pread` into the reply buffer as
-    /// `fill` does. Exactly one reply is sent.
+    /// the reader's pages on a zero-copied request, spliced to `/dev/fuse` where it can be,
+    /// else `pread` into the reply buffer. Exactly one reply is sent.
     pub(crate) fn read_from<F>(
         &self,
         unique: ll::RequestId,
@@ -159,7 +159,29 @@ impl ReplySender {
                 return Ok(());
             }
         }
+        // Spliced over /dev/fuse from two pages on, as libfuse does: below that the two extra
+        // syscalls cost more than the copy they save
+        #[cfg(target_os = "linux")]
+        if let Some(sender) = self.channel() {
+            if len as usize >= 2 * page_size::get()
+                && sender.send_spliced(unique.0, file.as_fd(), offset, len as usize)?
+            {
+                return Ok(());
+            }
+        }
         self.pread_reply(unique, file.as_fd(), offset, len as usize)
+    }
+
+    /// The `/dev/fuse` sender, if this is one.
+    #[cfg(target_os = "linux")]
+    fn channel(&self) -> Option<&ChannelSender> {
+        match self {
+            ReplySender::Channel(sender) => Some(sender),
+            #[cfg(all(feature = "io-uring", target_os = "linux"))]
+            ReplySender::Ring(_) => None,
+            #[cfg(test)]
+            ReplySender::Assert(_) | ReplySender::Sync(_) | ReplySender::Capture(_) => None,
+        }
     }
 
     /// `read_from` through a heap buffer: the file is read into fresh capacity, not a zeroed
