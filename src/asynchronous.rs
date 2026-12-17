@@ -1052,13 +1052,21 @@ fn reply_xattr(reply: ReplyXattr, size: u32, data: &[u8]) {
 #[cfg(feature = "tokio")]
 mod executor {
     use std::io;
+    use std::panic::AssertUnwindSafe;
+    use std::panic::catch_unwind;
     use std::panic::resume_unwind;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    use std::task::Context;
+    use std::task::Poll;
+    use std::task::Waker;
     use std::thread;
 
     use tokio::runtime::Handle;
     use tokio::runtime::Runtime;
     use tokio::sync::RwLock;
+    use tokio::sync::oneshot;
 
     use crate::Errno;
 
@@ -1072,6 +1080,44 @@ mod executor {
         /// Held for reading by each task that runs a method, and for writing by `finish`,
         /// which waits for them all that way
         running: Arc<RwLock<()>>,
+        /// Whether the runtime still runs
+        watch: Watch,
+    }
+
+    /// Tells whether a runtime still runs, which tokio has no call for: a task of the runtime
+    /// holds an [`Alive`] until the watch is dropped, and a runtime that shuts down drops its
+    /// tasks
+    #[derive(Debug)]
+    struct Watch {
+        alive: Arc<AtomicBool>,
+        /// Ends the task once dropped
+        _stop: oneshot::Sender<()>,
+    }
+
+    impl Watch {
+        fn new(runtime: &Handle) -> Self {
+            let alive = Arc::new(AtomicBool::new(true));
+            let (stop, stopped) = oneshot::channel();
+            let held = Alive(alive.clone());
+            runtime.spawn(async move {
+                let _held = held;
+                let _ = stopped.await;
+            });
+            Self { alive, _stop: stop }
+        }
+
+        fn alive(&self) -> bool {
+            self.alive.load(Ordering::Acquire)
+        }
+    }
+
+    /// Clears its flag when dropped
+    struct Alive(Arc<AtomicBool>);
+
+    impl Drop for Alive {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
     }
 
     impl Executor {
@@ -1088,6 +1134,7 @@ mod executor {
                 .build()
                 .unwrap();
             Self {
+                watch: Watch::new(runtime.handle()),
                 runtime: runtime.handle().clone(),
                 owned_runtime: Some(runtime),
                 running: Arc::default(),
@@ -1097,22 +1144,40 @@ mod executor {
         /// On `runtime`, which is the caller's
         pub(super) fn on(runtime: Handle) -> Self {
             Self {
+                watch: Watch::new(&runtime),
                 runtime,
                 owned_runtime: None,
                 running: Arc::default(),
             }
         }
 
-        /// Runs `method` in a task that `finish` waits for
+        /// Runs `method` in a task that `finish` waits for. The task is polled once on this
+        /// thread, in the runtime's context, and is handed to the runtime only if it waits:
+        /// a method with nothing to wait for answers without a wake of a runtime thread and
+        /// of the ring thread after it. A runtime that has shut down runs nothing, as
+        /// `Handle::spawn` would not
         pub(super) fn spawn(&self, method: impl Future<Output = ()> + Send + 'static) {
             // Taken before the handler returns: `finish` follows the handlers, but not the
             // tasks they start. Never refused, as only `finish` holds it for writing, and no
             // handler runs once that is called
             let running = self.running.clone().try_read_owned();
-            self.runtime.spawn(async move {
+            let mut task = Box::pin(async move {
                 let _running = running;
                 method.await;
             });
+            if self.watch.alive() {
+                let _in_runtime = self.runtime.enter();
+                // The runtime polls the task again as soon as it is spawned, with a waker of
+                // its own, so no wake meant for this poll is lost
+                let mut cx = Context::from_waker(Waker::noop());
+                match catch_unwind(AssertUnwindSafe(|| task.as_mut().poll(&mut cx))) {
+                    Ok(Poll::Pending) => {}
+                    Ok(Poll::Ready(())) => return,
+                    // As a task that panics in the runtime: dropped, so its reply is EIO
+                    Err(_) => return,
+                }
+            }
+            self.runtime.spawn(task);
         }
 
         /// Runs `future` in the runtime and waits for it. Where this thread is in a runtime
@@ -1277,6 +1342,14 @@ use executor::Executor;
 /// Each method runs as a task of a tokio runtime. A method that waits holds up no other
 /// request, however many threads the session has. When the session ends, the methods that
 /// still run are dropped: see [`AsyncFilesystem::destroy`].
+///
+/// A method starts on the session thread that read its request, in the runtime's context,
+/// and moves to the runtime's threads at the first `.await` that is not ready. A method that
+/// has nothing to wait for is thus answered without waking a thread of the runtime, and the
+/// session's thread after it. What a method does before it first waits runs on the session's
+/// thread, as the methods of a [`Filesystem`] do: work there that takes long holds up the
+/// requests behind it on that thread, and belongs after an `.await`, such as of
+/// `spawn_blocking`.
 ///
 /// [`new()`](Self::new) starts a runtime for the filesystem alone. Use it in a program that
 /// has no other async code.
@@ -7224,6 +7297,78 @@ mod tests {
         dispatch(&se, getattr_request(INodeNo::ROOT));
         assert_eq!(reply(&mut kernel), (libc::EIO, vec![]));
         assert!(threads.try_recv().is_err());
+    }
+
+    /// Sends the thread that runs its `getattr`, and for any inode but the root, waits once
+    /// and sends the thread that it goes on on
+    #[cfg(feature = "tokio")]
+    struct ThreadMover(mpsc::Sender<thread::ThreadId>);
+
+    #[cfg(feature = "tokio")]
+    impl AsyncFilesystem for ThreadMover {
+        async fn getattr(
+            &self,
+            _: &RequestContext,
+            ino: INodeNo,
+            _: Option<FileHandle>,
+        ) -> Result<AttrResponse> {
+            self.0.send(thread::current().id()).unwrap();
+            if ino != INodeNo::ROOT {
+                tokio::task::yield_now().await;
+                self.0.send(thread::current().id()).unwrap();
+            }
+            Err(Errno::ENOENT)
+        }
+    }
+
+    /// With tokio, a method starts on the thread that passes its request on, and goes on on a
+    /// thread of the runtime once it waits: one with nothing to wait for has answered by the
+    /// time that thread goes on
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn a_method_runs_on_the_thread_that_asks_for_it_until_it_waits() {
+        let this_thread = Ok(thread::current().id());
+        let (sender, threads) = mpsc::channel();
+        let (se, mut kernel) = event_loop(ThreadMover(sender));
+
+        dispatch(&se, getattr_request(INodeNo::ROOT));
+        assert_eq!(threads.try_recv(), this_thread);
+        assert_eq!(reply(&mut kernel), (libc::ENOENT, vec![]));
+
+        dispatch(&se, getattr_request(INodeNo(2)));
+        assert_eq!(threads.try_recv(), this_thread);
+        assert_eq!(reply(&mut kernel), (libc::ENOENT, vec![]));
+        let went_on = threads.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_ne!(Ok(went_on), this_thread);
+    }
+
+    /// Panics in its `getattr` of the root
+    #[cfg(feature = "tokio")]
+    struct Panicker;
+
+    #[cfg(feature = "tokio")]
+    impl AsyncFilesystem for Panicker {
+        async fn getattr(
+            &self,
+            _: &RequestContext,
+            ino: INodeNo,
+            _: Option<FileHandle>,
+        ) -> Result<AttrResponse> {
+            assert_ne!(ino, INodeNo::ROOT, "a getattr of the root panics");
+            Err(Errno::ENOENT)
+        }
+    }
+
+    /// With tokio, a method that panics is answered with `EIO`, as is a task of the runtime
+    /// that panics, and the session goes on
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn a_method_that_panics_is_answered_eio() {
+        let (se, mut kernel) = event_loop(Panicker);
+        dispatch(&se, getattr_request(INodeNo::ROOT));
+        assert_eq!(reply(&mut kernel), (libc::EIO, vec![]));
+        dispatch(&se, getattr_request(INodeNo(2)));
+        assert_eq!(reply(&mut kernel), (libc::ENOENT, vec![]));
     }
 
     /// Sends on the thread that runs each of its `init`, its `getattr` and its `destroy`
