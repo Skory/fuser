@@ -82,6 +82,24 @@ max 98%. Generated with `analyze.py table`.
 | randread 4k direct QD1 (ops/s) | 1.391e+05 | 1.38e+05 | 1.442e+05 | 1.466e+05 | 1.351e+05 | 1.499e+05 | 1.556e+05 | 0.95 (1/5) | 0.95 (1/5) | 1.03 (3/5) | 0.95 (0/5) | 1.07 (4/5) | 0.92 (1/5) |
 | stat (lookup+getattr) x1 (ops/s) | 1.016e+05 | 6.567e+04 | 1.017e+05 | 1.029e+05 | 9.607e+04 | 9.809e+04 | 6.6e+04 | 1.34 (5/5, disjoint) | 1.43 (5/5, disjoint) | 0.98 (1/5) | 1.44 (5/5, disjoint) | 1.08 (4/5) | 1.52 (5/5, disjoint) |
 
+## On the merged tree (origin/master de182a5, upstream 0.20.0)
+
+After the merge (`04d704f`), `vm_test` passes on 7.3.9, all 16 steps, `splice_check` and the
+zero-copy checks included (`vm-test-merged-739.log`). `runs/merged-739` measures the merged
+bench_fs against origin/master's (B), 5 repetitions, 7.3.9:
+
+| row | `/dev/fuse` / (B) | server CPU | `uring-reg` / (B) | server CPU |
+|---|---|---|---|---|
+| read 128k direct x1 | 1.00 (3/5) | 0.86 (3/5) | 0.96 (1/5) | 1.03 |
+| read 1M direct x1 | 1.32 (4/5) | 0.75 (4/5) | 1.01 (3/5) | 0.95 |
+| read 1M direct x4 | 1.25 (5/5) | 0.62 (5/5) | 1.11 (4/5) | 0.97 |
+
+The splice gain holds as before. The `uring-reg` rate gain is within this run's noise, so
+`profiles/739-lat-merged` times the mechanism instead. User time per 1M READ is 8.5/8.8/7.8 us
+merged, against 33.8/33.4/20.8 us for master's build and 13.7/7.2/6.7 us for libfuse. The
+pread and commit times are in the same range for all three and swing 60-149 us with the
+host's load.
+
 ## Method
 
 - **No hardware counters.** beast is a cloud VM without a PMU (`perf stat -e cycles`: no
