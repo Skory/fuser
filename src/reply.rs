@@ -11,9 +11,8 @@ use std::ffi::OsStr;
 use std::io::IoSlice;
 use std::os::fd::AsFd;
 use std::os::fd::BorrowedFd;
+use std::sync::Arc;
 use std::time::Duration;
-#[cfg(target_os = "macos")]
-use std::time::SystemTime;
 
 use log::debug;
 use log::error;
@@ -25,6 +24,7 @@ use crate::FileType;
 use crate::PollEvents;
 use crate::StatxAttr;
 use crate::channel::ChannelSender;
+use crate::interrupt::LoopRequests;
 use crate::ll::Generation;
 use crate::ll::INodeNo;
 use crate::ll::flags::fopen_flags::FopenFlags;
@@ -43,15 +43,27 @@ use crate::uring::ring::RingCommit;
 #[derive(Debug, Clone)]
 pub(crate) enum ReplySender {
     Channel(ChannelSender),
+    /// For a request whose interrupts the session tracks, which it stops once it is answered.
+    /// Sent through the device that read it, as an untracked one is
+    Tracked(Arc<LoopRequests>),
+    /// A request fetched over a ring, answered by committing its entry. `tracked` is as for
+    /// `Tracked`: interrupts always come over `/dev/fuse`, so a ring's event loop is tracked
+    /// like a reader's
     #[cfg(all(feature = "io-uring", target_os = "linux"))]
-    Ring(RingCommit),
+    Ring {
+        commit: RingCommit,
+        tracked: Option<Arc<LoopRequests>>,
+    },
     #[cfg(test)]
     Assert(AssertSender),
     #[cfg(test)]
     Sync(std::sync::mpsc::SyncSender<()>),
-    /// Hands every reply's bytes to the test, which can also see that none was sent.
     #[cfg(test)]
-    Capture(std::sync::mpsc::Sender<Vec<u8>>),
+    Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>),
+    /// Hands every reply's bytes to the test, one message each, so it can also see that none
+    /// was sent.
+    #[cfg(test)]
+    Replies(std::sync::mpsc::Sender<Vec<u8>>),
 }
 
 impl ReplySender {
@@ -59,8 +71,9 @@ impl ReplySender {
     pub(crate) fn send(&self, data: &[IoSlice<'_>]) -> std::io::Result<()> {
         match self {
             ReplySender::Channel(sender) => sender.send(data),
+            ReplySender::Tracked(requests) => requests.sender().send(data),
             #[cfg(all(feature = "io-uring", target_os = "linux"))]
-            ReplySender::Ring(commit) => commit.commit(data),
+            ReplySender::Ring { commit, .. } => commit.commit(data),
             #[cfg(test)]
             ReplySender::Assert(sender) => sender.send(data),
             #[cfg(test)]
@@ -69,10 +82,72 @@ impl ReplySender {
                 Ok(())
             }
             #[cfg(test)]
-            ReplySender::Capture(sender) => {
+            ReplySender::Capture(sent) => {
+                // As writev(2) does
+                if data.len() > ll::MAX_IOVECS {
+                    return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+                }
+                let mut sent = sent.lock().unwrap();
+                for x in data {
+                    sent.extend_from_slice(x);
+                }
+                Ok(())
+            }
+            #[cfg(test)]
+            ReplySender::Replies(sender) => {
                 let bytes = data.iter().flat_map(|s| s.iter().copied()).collect();
                 sender.send(bytes).unwrap();
                 Ok(())
+            }
+        }
+    }
+
+    /// The sender of a reply to the request fetched as `commit`, untracked
+    #[cfg(all(feature = "io-uring", target_os = "linux"))]
+    pub(crate) fn ring(commit: RingCommit) -> Self {
+        ReplySender::Ring {
+            commit,
+            tracked: None,
+        }
+    }
+
+    /// This sender, for the one reply that takes its request out of `tracked` once it is
+    /// answered
+    pub(crate) fn tracked_by(self, tracked: Arc<LoopRequests>) -> Self {
+        match self {
+            ReplySender::Channel(_) => ReplySender::Tracked(tracked),
+            #[cfg(all(feature = "io-uring", target_os = "linux"))]
+            ReplySender::Ring { commit, .. } => ReplySender::Ring {
+                commit,
+                tracked: Some(tracked),
+            },
+            other => other,
+        }
+    }
+
+    /// The requests that this one is tracked among, for its answer to take it out of
+    fn tracked(&self) -> Option<&LoopRequests> {
+        match self {
+            ReplySender::Tracked(requests) => Some(requests),
+            #[cfg(all(feature = "io-uring", target_os = "linux"))]
+            ReplySender::Ring { tracked, .. } => tracked.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// The device that the request was read from, with which backing files are registered
+    pub(crate) fn channel(&self) -> ChannelSender {
+        match self {
+            ReplySender::Channel(sender) => sender.clone(),
+            ReplySender::Tracked(requests) => requests.sender().clone(),
+            #[cfg(all(feature = "io-uring", target_os = "linux"))]
+            ReplySender::Ring { commit, .. } => ChannelSender::new(commit.device().clone()),
+            #[cfg(test)]
+            ReplySender::Assert(_)
+            | ReplySender::Sync(_)
+            | ReplySender::Capture(_)
+            | ReplySender::Replies(_) => {
+                unreachable!()
             }
         }
     }
@@ -85,7 +160,7 @@ impl ReplySender {
     {
         #[cfg(all(feature = "io-uring", target_os = "linux"))]
         let f = match self {
-            ReplySender::Ring(commit) => match commit.fill(max_len, f)? {
+            ReplySender::Ring { commit, .. } => match commit.fill(max_len, f)? {
                 None => return Ok(()),
                 Some(f) => f,
             },
@@ -119,7 +194,7 @@ impl ReplySender {
     /// payload reaches them only through a fixed-buffer read.
     pub(crate) fn is_zero_copy(&self) -> bool {
         #[cfg(all(feature = "io-uring", target_os = "linux"))]
-        if let ReplySender::Ring(commit) = self {
+        if let ReplySender::Ring { commit, .. } = self {
             return commit.is_zero_copy();
         }
         false
@@ -129,7 +204,7 @@ impl ReplySender {
     /// `FOPEN_IO_URING_ZERO_COPY` means anything.
     #[cfg(all(feature = "io-uring", target_os = "linux"))]
     fn zero_copy_queue(&self) -> bool {
-        matches!(self, ReplySender::Ring(commit) if commit.zero_copy_queue())
+        matches!(self, ReplySender::Ring { commit, .. } if commit.zero_copy_queue())
     }
 
     /// Replies with up to `len` bytes of `file` from `offset`: read by the ring straight into
@@ -146,7 +221,7 @@ impl ReplySender {
         F: AsFd + Send + 'static,
     {
         #[cfg(all(feature = "io-uring", target_os = "linux"))]
-        if let ReplySender::Ring(commit) = self {
+        if let ReplySender::Ring { commit, .. } = self {
             if commit.is_zero_copy() {
                 return commit.read_from(Box::new(file), offset, len);
             }
@@ -160,34 +235,8 @@ impl ReplySender {
     /// unreplied requests itself knows one is coming.
     pub(crate) fn reply_created(&self) {
         #[cfg(all(feature = "io-uring", target_os = "linux"))]
-        if let ReplySender::Ring(commit) = self {
+        if let ReplySender::Ring { commit, .. } = self {
             commit.reply_created();
-        }
-    }
-
-    /// Open a backing file
-    pub(crate) fn open_backing(&self, fd: BorrowedFd<'_>) -> std::io::Result<BackingId> {
-        match self {
-            ReplySender::Channel(sender) => sender.open_backing(fd),
-            #[cfg(all(feature = "io-uring", target_os = "linux"))]
-            ReplySender::Ring(commit) => BackingId::create(commit.device(), fd),
-            #[cfg(test)]
-            ReplySender::Assert(_) | ReplySender::Sync(_) | ReplySender::Capture(_) => {
-                unreachable!()
-            }
-        }
-    }
-
-    /// Wraps a raw backing file ID
-    pub(crate) unsafe fn wrap_backing(&self, id: u32) -> BackingId {
-        match self {
-            ReplySender::Channel(sender) => unsafe { sender.wrap_backing(id) },
-            #[cfg(all(feature = "io-uring", target_os = "linux"))]
-            ReplySender::Ring(commit) => unsafe { BackingId::wrap_raw(commit.device(), id) },
-            #[cfg(test)]
-            ReplySender::Assert(_) | ReplySender::Sync(_) | ReplySender::Capture(_) => {
-                unreachable!()
-            }
         }
     }
 }
@@ -293,10 +342,25 @@ impl ReplyRaw {
     /// Reply to a request with the given error code and data. Must be called
     /// only once (the `ok` and `error` methods ensure this by consuming `self`)
     pub(crate) fn send_ll_mut(&mut self, response: &impl Response) {
-        assert!(self.sender.is_some());
-        let sender = self.sender.take().unwrap();
-        let res = response.with_iovec(self.unique, |iov| sender.send(iov));
-        log_send(res);
+        log_send(self.try_send_ll_mut(response));
+    }
+    fn try_send_ll_mut(&mut self, response: &impl Response) -> std::io::Result<()> {
+        let sender = self.take_sender();
+        response.with_iovec(self.unique, |iov| sender.send(iov))
+    }
+
+    /// The sender, for the one answer to this request: whatever answers it, its interrupts are
+    /// no longer tracked from then on
+    fn take_sender(&mut self) -> ReplySender {
+        let sender = self.sender.take().expect("a request is answered only once");
+        if let Some(requests) = sender.tracked() {
+            // Before the kernel has the answer, and may give a new request the same unique
+            requests.answered(self.unique.0);
+        }
+        sender
+    }
+    pub(crate) fn try_send_ll(mut self, response: &impl Response) -> std::io::Result<()> {
+        self.try_send_ll_mut(response)
     }
     pub(crate) fn send_ll(mut self, response: &impl Response) {
         self.send_ll_mut(response);
@@ -308,8 +372,7 @@ impl ReplyRaw {
     where
         F: FnOnce(&mut [u8]) -> Result<usize, Errno>,
     {
-        assert!(self.sender.is_some());
-        let sender = self.sender.take().unwrap();
+        let sender = self.take_sender();
         log_send(sender.fill(self.unique, max_len, f));
     }
 
@@ -319,9 +382,10 @@ impl ReplyRaw {
     where
         F: AsFd + Send + 'static,
     {
-        let Some(sender) = self.sender.take() else {
+        if self.sender.is_none() {
             return;
-        };
+        }
+        let sender = self.take_sender();
         log_send(sender.read_from(self.unique, file, offset, len));
     }
 
@@ -522,6 +586,24 @@ impl ReplyData {
         self.reply.send_read_from(file, offset, len);
     }
 
+    /// Reply to a request with data gathered from several buffers, in order.
+    ///
+    /// The buffers are written to the kernel as they are, without first being copied into
+    /// one. A single write takes at most `IOV_MAX` buffers (1024 on Linux, macOS and the BSDs),
+    /// one of which carries the reply header, so with more than that they are copied into one
+    /// buffer instead.
+    pub fn data_vectored(self, data: &[IoSlice<'_>]) {
+        if data.len() < ll::MAX_IOVECS {
+            self.reply.send_ll(&ll::ResponseIoSlices(data));
+        } else {
+            let mut joined = Vec::with_capacity(data.iter().map(|x| x.len()).sum());
+            for x in data {
+                joined.extend_from_slice(x);
+            }
+            self.reply.send_ll(&ll::ResponseSlice(&joined));
+        }
+    }
+
     /// Reply to a request with the given error code
     pub fn error(self, err: Errno) {
         self.reply.error(err);
@@ -648,38 +730,6 @@ impl ReplyStatx {
 }
 
 ///
-/// XTimes Reply
-///
-#[cfg(target_os = "macos")]
-#[derive(Debug)]
-pub struct ReplyXTimes {
-    reply: ReplyRaw,
-}
-
-#[cfg(target_os = "macos")]
-impl Reply for ReplyXTimes {
-    fn new(unique: ll::RequestId, sender: ReplySender) -> ReplyXTimes {
-        ReplyXTimes {
-            reply: Reply::new(unique, sender),
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl ReplyXTimes {
-    /// Reply to a request with the given xtimes
-    pub fn xtimes(self, bkuptime: SystemTime, crtime: SystemTime) {
-        self.reply
-            .send_ll(&ll::ResponseStruct::new_xtimes(bkuptime, crtime))
-    }
-
-    /// Reply to a request with the given error code
-    pub fn error(self, err: Errno) {
-        self.reply.error(err);
-    }
-}
-
-///
 /// Open Reply
 ///
 #[derive(Debug)]
@@ -726,9 +776,20 @@ impl ReplyOpen {
     /// Use [`opened_passthrough()`](Self::opened_passthrough) instead.
     pub fn opened(self, fh: ll::FileHandle, flags: FopenFlags) {
         assert!(!flags.contains(FopenFlags::FOPEN_PASSTHROUGH));
+        self.opened_raw(fh, flags, 0);
+    }
+
+    /// Reply with `flags`, less `FOPEN_IO_URING_ZERO_COPY` where the file may not keep it (see
+    /// [`opened`](Self::opened)), and with the id of a `BackingId`, which is 0 for none
+    pub(crate) fn opened_raw(self, fh: ll::FileHandle, flags: FopenFlags, backing_id: u32) {
         let flags = self.reply.open_flags(flags, self.zero_copy);
         self.reply
-            .send_ll(&ll::ResponseStruct::new_open(fh, flags, 0));
+            .send_ll(&ll::ResponseStruct::new_open(fh, flags, backing_id));
+    }
+
+    /// The device that the request was read from, with which backing files are registered
+    pub(crate) fn channel(&self) -> ChannelSender {
+        self.reply.sender.as_ref().unwrap().channel()
     }
 
     /// Registers a fd for passthrough, returning a `BackingId`.  Once you have the backing ID,
@@ -736,7 +797,7 @@ impl ReplyOpen {
     /// two separate steps because you must reuse backing IDs for the same inode for all open file handles.
     pub fn open_backing(&self, fd: impl std::os::fd::AsFd) -> std::io::Result<BackingId> {
         // TODO: assert passthrough capability is enabled.
-        self.reply.sender.as_ref().unwrap().open_backing(fd.as_fd())
+        self.channel().open_backing(fd.as_fd())
     }
 
     /// Wraps a raw FUSE `backing_id` value, returning a `BackingId`. Once you have the backing ID,
@@ -753,7 +814,7 @@ impl ReplyOpen {
     /// returned `BackingId` instance is still live.
     pub unsafe fn wrap_backing(&self, id: u32) -> BackingId {
         // TODO: assert passthrough capability is enabled.
-        unsafe { self.reply.sender.as_ref().unwrap().wrap_backing(id) }
+        unsafe { self.channel().wrap_backing(id) }
     }
 
     /// Reply to a request with an opened backing id. Call [`ReplyOpen::open_backing()`]
@@ -761,14 +822,15 @@ impl ReplyOpen {
     ///
     /// Note that you must reuse the given `BackingId` for all future [`ReplyOpen::opened_passthrough()`]
     /// invocations as long as the passed file handle stays open!
+    ///
+    /// The kernel reads and writes the backing file directly for most I/O on the handle, but it
+    /// can still send [`Filesystem::read()`](crate::Filesystem::read) requests for it, for
+    /// example to fill the page cache for `readahead(2)`. Keep enough to answer those, such as
+    /// the backing file itself, while the handle is open.
     pub fn opened_passthrough(self, fh: ll::FileHandle, flags: FopenFlags, backing_id: &BackingId) {
         // TODO: assert passthrough capability is enabled.
-        let flags = self.reply.open_flags(flags, self.zero_copy) | FopenFlags::FOPEN_PASSTHROUGH;
-        self.reply.send_ll(&ll::ResponseStruct::new_open(
-            fh,
-            flags,
-            backing_id.backing_id,
-        ));
+        let flags = flags | FopenFlags::FOPEN_PASSTHROUGH;
+        self.opened_raw(fh, flags, backing_id.backing_id);
     }
 
     /// Reply to a request with the given error code
@@ -802,8 +864,8 @@ impl ReplyWrite {
     /// The reply's sender, taken out so that this reply sends nothing: the ring answers a
     /// zero-copied write itself once its fixed operation is done.
     #[cfg(all(feature = "io-uring", target_os = "linux"))]
-    fn take_sender(mut self) -> Option<ReplySender> {
-        self.reply.sender.take()
+    fn take_sender(mut self) -> ReplySender {
+        self.reply.take_sender()
     }
 
     /// Reply to a request with the given error code
@@ -846,7 +908,7 @@ impl ZeroCopyWrite {
     /// The data of the zero-copied WRITE behind `sender`, `None` for any other request.
     pub(crate) fn new(sender: &ReplySender) -> Option<Self> {
         #[cfg(all(feature = "io-uring", target_os = "linux"))]
-        if let ReplySender::Ring(commit) = sender {
+        if let ReplySender::Ring { commit, .. } = sender {
             let len = commit.zero_copy_write_len()?;
             return Some(Self {
                 commit: commit.clone(),
@@ -892,7 +954,7 @@ impl ZeroCopyWrite {
     fn take_reply(&self, reply: ReplyWrite) -> bool {
         let ours = matches!(
             &reply.reply.sender,
-            Some(ReplySender::Ring(commit)) if commit.same_fetch(&self.commit)
+            Some(ReplySender::Ring { commit, .. }) if commit.same_fetch(&self.commit)
         );
         if ours {
             drop(reply.take_sender());
@@ -1005,16 +1067,64 @@ impl ReplyCreate {
         fh: ll::FileHandle,
         flags: FopenFlags,
     ) {
+        self.created_with_ttls(ttl, ttl, attr, generation, fh, flags);
+    }
+
+    /// Reply to a request with a newly created file entry and its newly open file handle.
+    ///
+    /// Use this function instead of `ReplyCreate::created` if the
+    /// entry TTL needs to be different from the attribute TTL.
+    ///
+    /// * `attr_ttl` - Time-to-live for the file attributes. Controls how long the
+    ///   kernel will cache inode metadata (e.g., size, permissions, timestamps)
+    ///   before issuing a new `GETATTR` request.
+    /// * `entry_ttl` - Time-to-live for the directory entry (name-to-inode mapping).
+    ///   Controls how long the kernel will cache the existence of this
+    ///   path without issuing a new `LOOKUP` request.
+    /// # Panics
+    /// When attempting to use kernel passthrough. Use `opened_passthrough()` instead.
+    pub fn created_with_ttls(
+        self,
+        attr_ttl: &Duration,
+        entry_ttl: &Duration,
+        attr: &FileAttr,
+        generation: Generation,
+        fh: ll::FileHandle,
+        flags: FopenFlags,
+    ) {
         assert!(!flags.contains(FopenFlags::FOPEN_PASSTHROUGH));
+        self.created_raw(attr_ttl, entry_ttl, attr, generation, fh, flags, 0);
+    }
+
+    /// Reply with `flags`, less `FOPEN_IO_URING_ZERO_COPY` where the file may not keep it (see
+    /// [`created_with_ttls`](Self::created_with_ttls)), and with the id of a `BackingId`, which
+    /// is 0 for none
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn created_raw(
+        self,
+        attr_ttl: &Duration,
+        entry_ttl: &Duration,
+        attr: &FileAttr,
+        generation: Generation,
+        fh: ll::FileHandle,
+        flags: FopenFlags,
+        backing_id: u32,
+    ) {
         let flags = self.reply.open_flags(flags, self.zero_copy);
         self.reply.send_ll(&ll::ResponseStruct::new_create(
-            ttl,
+            *attr_ttl,
+            *entry_ttl,
             &attr.into(),
             generation,
             fh,
             flags,
-            0,
+            backing_id,
         ));
+    }
+
+    /// The device that the request was read from, with which backing files are registered
+    pub(crate) fn channel(&self) -> ChannelSender {
+        self.reply.sender.as_ref().unwrap().channel()
     }
 
     /// Reply to a request with the given error code
@@ -1026,7 +1136,7 @@ impl ReplyCreate {
     /// you can pass it as the 6th parameter of `ReplyCreate::created_passthrough()`.  This is done in
     /// two separate steps because you must reuse backing IDs for the same inode for all open file handles.
     pub fn open_backing(&self, fd: impl std::os::fd::AsFd) -> std::io::Result<BackingId> {
-        self.reply.sender.as_ref().unwrap().open_backing(fd.as_fd())
+        self.channel().open_backing(fd.as_fd())
     }
 
     /// Wraps a raw FUSE `backing_id` value, returning a `BackingId`. Once you have the backing ID,
@@ -1043,7 +1153,7 @@ impl ReplyCreate {
     /// returned `BackingId` instance is still live.
     pub unsafe fn wrap_backing(&self, id: u32) -> BackingId {
         // TODO: assert passthrough capability is enabled.
-        unsafe { self.reply.sender.as_ref().unwrap().wrap_backing(id) }
+        unsafe { self.channel().wrap_backing(id) }
     }
 
     /// Reply to a request with an opened backing id. Call [`ReplyCreate::open_backing()`] to get one of
@@ -1051,6 +1161,9 @@ impl ReplyCreate {
     ///
     /// Note that you must reuse the given `BackingId` for all future [`ReplyOpen::opened_passthrough()`]
     /// invocations as long as the passed file handle stays open!
+    ///
+    /// As with [`ReplyOpen::opened_passthrough()`], the kernel can still send
+    /// [`Filesystem::read()`](crate::Filesystem::read) requests for the handle.
     pub fn created_passthrough(
         self,
         ttl: &Duration,
@@ -1060,15 +1173,8 @@ impl ReplyCreate {
         flags: FopenFlags,
         backing_id: &BackingId,
     ) {
-        let flags = self.reply.open_flags(flags, self.zero_copy);
-        self.reply.send_ll(&ll::ResponseStruct::new_create(
-            ttl,
-            &attr.into(),
-            generation,
-            fh,
-            flags | FopenFlags::FOPEN_PASSTHROUGH,
-            backing_id.backing_id,
-        ));
+        let flags = flags | FopenFlags::FOPEN_PASSTHROUGH;
+        self.created_raw(ttl, ttl, attr, generation, fh, flags, backing_id.backing_id);
     }
 }
 
@@ -1240,6 +1346,14 @@ impl ReplyDirectory {
         self.reply.send_ll(&response);
     }
 
+    /// Splits the reply into what answers the request and its list of entries.
+    ///
+    /// The async API fills in the list apart from the reply, so that the request can
+    /// still be answered with an error when the list is never handed back.
+    pub(crate) fn into_parts(self) -> (ReplyRaw, DirEntList) {
+        (self.reply, self.data)
+    }
+
     /// Reply to a request with the given error code
     pub fn error(self, err: Errno) {
         self.reply.error(err);
@@ -1292,15 +1406,40 @@ impl ReplyDirectoryPlus {
         attr: &FileAttr,
         generation: Generation,
     ) -> bool {
+        self.add_with_ttls(ino, offset, name, ttl, ttl, attr, generation)
+    }
+
+    /// Add an entry to the directory reply buffer. Returns true if the buffer is full.
+    ///
+    /// Use this function instead of `ReplyDirectoryPlus::add` if the
+    /// entry TTL needs to be different from the attribute TTL.
+    ///
+    /// * `attr_ttl` - Time-to-live for the file attributes. Controls how long the
+    ///   kernel will cache inode metadata (e.g., size, permissions, timestamps)
+    ///   before issuing a new `GETATTR` request.
+    /// * `entry_ttl` - Time-to-live for the directory entry (name-to-inode mapping).
+    ///   Controls how long the kernel will cache the existence of this
+    ///   path without issuing a new `LOOKUP` request.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_with_ttls<T: AsRef<OsStr>>(
+        &mut self,
+        ino: INodeNo,
+        offset: u64,
+        name: T,
+        attr_ttl: &Duration,
+        entry_ttl: &Duration,
+        attr: &FileAttr,
+        generation: Generation,
+    ) -> bool {
         let name = name.as_ref();
         self.buf.push(&DirEntryPlus::new(
             ino,
             generation,
             DirEntOffset(offset),
             name,
-            *ttl,
+            *entry_ttl,
             attr.into(),
-            *ttl,
+            *attr_ttl,
         ))
     }
 
@@ -1308,6 +1447,14 @@ impl ReplyDirectoryPlus {
     pub fn ok(self) {
         let response: ll::ResponseData = self.buf.into();
         self.reply.send_ll(&response);
+    }
+
+    /// Splits the reply into what answers the request and its list of entries.
+    ///
+    /// The async API fills in the list apart from the reply, so that the request can
+    /// still be answered with an error when the list is never handed back.
+    pub(crate) fn into_parts(self) -> (ReplyRaw, DirEntPlusList) {
+        (self.reply, self.buf)
     }
 
     /// Reply to a request with the given error code
@@ -1380,6 +1527,8 @@ impl ReplyLseek {
 
 #[cfg(test)]
 mod test {
+    use std::sync::Arc;
+    use std::sync::Mutex;
     use std::sync::mpsc::sync_channel;
     use std::thread;
     use std::time::Duration;
@@ -1480,14 +1629,14 @@ mod test {
         F: FnOnce(&mut [u8]) -> Result<usize, Errno>,
     {
         let (tx, rx) = std::sync::mpsc::channel();
-        let reply: ReplyData = Reply::new(ll::RequestId(0xdeadbeef), ReplySender::Capture(tx));
+        let reply: ReplyData = Reply::new(ll::RequestId(0xdeadbeef), ReplySender::Replies(tx));
         reply.fill(max_len, f);
         let sent = rx.try_recv().expect("no reply was sent");
         assert!(rx.try_recv().is_err(), "a second reply was sent");
         sent
     }
 
-    fn data_reply(payload: &[u8]) -> Vec<u8> {
+    fn wire_data(payload: &[u8]) -> Vec<u8> {
         let mut expected = vec![
             0x10 + payload.len() as u8,
             0x00,
@@ -1518,7 +1667,7 @@ mod test {
             buf.copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
             Ok(buf.len())
         });
-        assert_eq!(sent, data_reply(&[0xde, 0xad, 0xbe, 0xef]));
+        assert_eq!(sent, wire_data(&[0xde, 0xad, 0xbe, 0xef]));
     }
 
     /// Bytes the closure reported but did not write go out as zeros
@@ -1530,12 +1679,12 @@ mod test {
             buf[2..].copy_from_slice(&[0xff; 6]);
             Ok(2)
         });
-        assert_eq!(sent, data_reply(&[0xde, 0xad]));
+        assert_eq!(sent, wire_data(&[0xde, 0xad]));
         let sent = filled(4, |buf| {
             buf[0] = 1;
             Ok(4)
         });
-        assert_eq!(sent, data_reply(&[1, 0, 0, 0]));
+        assert_eq!(sent, wire_data(&[1, 0, 0, 0]));
     }
 
     #[test]
@@ -1555,7 +1704,7 @@ mod test {
     #[test]
     fn reply_fill_panic_replies_once() {
         let (tx, rx) = std::sync::mpsc::channel();
-        let reply: ReplyData = Reply::new(ll::RequestId(0xdeadbeef), ReplySender::Capture(tx));
+        let reply: ReplyData = Reply::new(ll::RequestId(0xdeadbeef), ReplySender::Replies(tx));
         let result = thread::spawn(move || {
             reply.fill(4, |_| -> Result<usize, Errno> {
                 panic!("deliberate panic in fill")
@@ -1681,21 +1830,6 @@ mod test {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
-    fn reply_xtimes() {
-        let sender = ReplySender::Assert(AssertSender {
-            expected: vec![
-                0x28, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
-                0x00, 0x00, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x12, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00,
-            ],
-        });
-        let reply: ReplyXTimes = Reply::new(ll::RequestId(0xdeadbeef), sender);
-        let time = UNIX_EPOCH + Duration::new(0x1234, 0x5678);
-        reply.xtimes(time, time);
-    }
-
-    #[test]
     fn reply_open() {
         let sender = ReplySender::Assert(AssertSender {
             expected: vec![
@@ -1805,6 +1939,114 @@ mod test {
             ll::FileHandle(0xbb),
             FopenFlags::from_bits_retain(0x0c),
         );
+    }
+
+    /// The `entry_valid` and `attr_valid` pairs of the `fuse_entry_out` that starts `at` bytes
+    /// into a reply, as (secs, nsecs)
+    fn entry_out_ttls(sent: &[u8], at: usize) -> ((u64, u32), (u64, u32)) {
+        let u64_at = |i: usize| u64::from_ne_bytes(sent[at + i..at + i + 8].try_into().unwrap());
+        let u32_at = |i: usize| u32::from_ne_bytes(sent[at + i..at + i + 4].try_into().unwrap());
+        ((u64_at(16), u32_at(32)), (u64_at(24), u32_at(36)))
+    }
+
+    fn capture() -> (ReplySender, Arc<Mutex<Vec<u8>>>) {
+        let sent = Arc::new(Mutex::new(vec![]));
+        (ReplySender::Capture(sent.clone()), sent)
+    }
+
+    /// What `data()` sends for the given bytes
+    fn data_reply(data: &[u8]) -> Vec<u8> {
+        let (sender, sent) = capture();
+        let reply: ReplyData = Reply::new(ll::RequestId(0xdeadbeef), sender);
+        reply.data(data);
+        sent.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn reply_data_vectored() {
+        let (sender, sent) = capture();
+        let reply: ReplyData = Reply::new(ll::RequestId(0xdeadbeef), sender);
+        reply.data_vectored(&[
+            IoSlice::new(b"he"),
+            IoSlice::new(b"llo"),
+            IoSlice::new(b""),
+            IoSlice::new(b" world"),
+        ]);
+        assert_eq!(*sent.lock().unwrap(), data_reply(b"hello world"));
+    }
+
+    /// More buffers than one write takes are copied into one rather than refused
+    #[test]
+    fn reply_data_vectored_beyond_iovec_limit() {
+        let bytes: Vec<u8> = (0..2 * ll::MAX_IOVECS).map(|i| i as u8).collect();
+        let slices: Vec<IoSlice<'_>> = bytes.chunks(1).map(IoSlice::new).collect();
+        let (sender, sent) = capture();
+        let reply: ReplyData = Reply::new(ll::RequestId(0xdeadbeef), sender);
+        reply.data_vectored(&slices);
+        assert_eq!(*sent.lock().unwrap(), data_reply(&bytes));
+    }
+
+    fn test_attr() -> FileAttr {
+        FileAttr {
+            ino: INodeNo(0x11),
+            size: 0,
+            blocks: 0,
+            atime: UNIX_EPOCH,
+            mtime: UNIX_EPOCH,
+            ctime: UNIX_EPOCH,
+            crtime: UNIX_EPOCH,
+            kind: FileType::RegularFile,
+            perm: 0o644,
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            flags: 0,
+            blksize: 512,
+        }
+    }
+
+    #[test]
+    fn reply_create_with_ttls() {
+        let (sender, sent) = capture();
+        let reply: ReplyCreate = Reply::new(ll::RequestId(0xdeadbeef), sender);
+        let attr_ttl = Duration::new(1, 2);
+        let entry_ttl = Duration::new(3600, 4);
+        reply.created_with_ttls(
+            &attr_ttl,
+            &entry_ttl,
+            &test_attr(),
+            ll::Generation(0),
+            ll::FileHandle(0),
+            FopenFlags::empty(),
+        );
+        // fuse_entry_out follows the 16-byte fuse_out_header
+        let (entry, attr) = entry_out_ttls(&sent.lock().unwrap(), 16);
+        assert_eq!(entry, (3600, 4));
+        assert_eq!(attr, (1, 2));
+    }
+
+    #[test]
+    fn reply_directory_plus_add_with_ttls() {
+        let (sender, sent) = capture();
+        let mut reply = ReplyDirectoryPlus::new(ll::RequestId(0xdeadbeef), sender, 4096);
+        let attr_ttl = Duration::new(1, 2);
+        let entry_ttl = Duration::new(3600, 4);
+        assert!(!reply.add_with_ttls(
+            INodeNo(0x11),
+            1,
+            "hello",
+            &attr_ttl,
+            &entry_ttl,
+            &test_attr(),
+            ll::Generation(0),
+        ));
+        reply.ok();
+        // The first fuse_direntplus, which starts with its fuse_entry_out, follows the
+        // 16-byte fuse_out_header
+        let (entry, attr) = entry_out_ttls(&sent.lock().unwrap(), 16);
+        assert_eq!(entry, (3600, 4));
+        assert_eq!(attr, (1, 2));
     }
 
     #[test]
@@ -1979,7 +2221,7 @@ mod test {
             );
             flags.contains(FopenFlags::FOPEN_IO_URING_ZERO_COPY)
         };
-        let zero_copy_queue = || ReplySender::Ring(pool_commit(true, false));
+        let zero_copy_queue = || ReplySender::ring(pool_commit(true, false));
         for writes in [false, true] {
             assert!(kept(zero_copy_queue(), libc::O_RDONLY, writes), "{writes}");
             for access in [libc::O_WRONLY, libc::O_RDWR] {
@@ -1987,12 +2229,12 @@ mod test {
             }
             for access in [libc::O_RDONLY, libc::O_RDWR] {
                 assert!(!kept(
-                    ReplySender::Ring(pool_commit(false, false)),
+                    ReplySender::ring(pool_commit(false, false)),
                     access,
                     writes
                 ));
                 let (tx, _rx) = std::sync::mpsc::channel();
-                assert!(!kept(ReplySender::Capture(tx), access, writes));
+                assert!(!kept(ReplySender::Replies(tx), access, writes));
             }
         }
         // A reply built without `for_open` keeps nothing
@@ -2027,7 +2269,7 @@ mod test {
         use crate::uring::ring::test::{
             entry_state, release, reply_error, zero_copied_write_commit, zero_copied_write_pair,
         };
-        let data = |commit: &RingCommit| ZeroCopyWrite::new(&ReplySender::Ring(commit.clone()));
+        let data = |commit: &RingCommit| ZeroCopyWrite::new(&ReplySender::ring(commit.clone()));
         let reply = |unique: u64, sender: ReplySender| -> ReplyWrite {
             Reply::new(ll::RequestId(unique), sender)
         };
@@ -2044,7 +2286,7 @@ mod test {
             let a = zero_copied_write_commit(7, 0, 100);
             answer(
                 data(&a).unwrap(),
-                reply(7, ReplySender::Ring(a.clone())),
+                reply(7, ReplySender::ring(a.clone())),
                 file(),
             );
             assert_eq!(entry_state(&a), "IoQueued", "{name}");
@@ -2059,7 +2301,7 @@ mod test {
                 );
                 answer(
                     data(&a).unwrap(),
-                    reply(other, ReplySender::Ring(b.clone())),
+                    reply(other, ReplySender::ring(b.clone())),
                     file(),
                 );
                 for commit in [&a, &b] {
@@ -2075,7 +2317,7 @@ mod test {
                 let [a, b] = zero_copied_write_pair(uniques, 100);
                 answer(
                     data(&a).unwrap(),
-                    reply(uniques[1], ReplySender::Ring(b.clone())),
+                    reply(uniques[1], ReplySender::ring(b.clone())),
                     file(),
                 );
                 for commit in [&a, &b] {
@@ -2091,7 +2333,7 @@ mod test {
             let (tx, rx) = std::sync::mpsc::channel();
             answer(
                 data(&a).unwrap(),
-                reply(7, ReplySender::Capture(tx)),
+                reply(7, ReplySender::Replies(tx)),
                 file(),
             );
             assert_eq!(reply_error(&a), -libc::EIO, "{name}");
@@ -2107,13 +2349,13 @@ mod test {
     fn read_from_on_a_copied_request_preads_into_the_reply() {
         use crate::uring::ring::test::pool_commit;
         let reply: ReplyData =
-            Reply::new(ll::RequestId(7), ReplySender::Ring(pool_commit(true, true)));
+            Reply::new(ll::RequestId(7), ReplySender::ring(pool_commit(true, true)));
         assert!(reply.is_zero_copy());
         let mut reply = reply;
         reply.reply.sender = None;
         let reply: ReplyData = Reply::new(
             ll::RequestId(7),
-            ReplySender::Ring(pool_commit(true, false)),
+            ReplySender::ring(pool_commit(true, false)),
         );
         assert!(!reply.is_zero_copy());
         let mut reply = reply;
@@ -2122,7 +2364,7 @@ mod test {
         let mut file = tempfile::tempfile().unwrap();
         std::io::Write::write_all(&mut file, b"0123456789").unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        let reply: ReplyData = Reply::new(ll::RequestId(0xdeadbeef), ReplySender::Capture(tx));
+        let reply: ReplyData = Reply::new(ll::RequestId(0xdeadbeef), ReplySender::Replies(tx));
         assert!(!reply.is_zero_copy());
         let file = std::sync::Arc::new(file);
         reply.read_from(std::sync::Arc::clone(&file), 3, 100);
@@ -2141,13 +2383,13 @@ mod test {
         let send = |reply: ReplyData, offset: u64, len: u32| {
             let (tx, rx) = std::sync::mpsc::channel();
             let mut reply = reply;
-            reply.reply.sender = Some(ReplySender::Capture(tx));
+            reply.reply.sender = Some(ReplySender::Replies(tx));
             reply.read_from(std::sync::Arc::clone(&file), offset, len);
             rx.recv().unwrap()
         };
         let new = || -> ReplyData {
             let (tx, _) = std::sync::mpsc::channel();
-            Reply::new(ll::RequestId(9), ReplySender::Capture(tx))
+            Reply::new(ll::RequestId(9), ReplySender::Replies(tx))
         };
         // A READ of 4 bytes asked for with the file's length, or far more
         for len in [10, u32::MAX] {

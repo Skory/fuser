@@ -1,28 +1,30 @@
 fn main() {
     // Register rustc cfg for switching between mount implementations.
     println!(
-        "cargo::rustc-check-cfg=cfg(fuser_mount_impl, values(\"pure-rust\", \"libfuse2\", \"libfuse3\", \"macos-no-mount\"))"
+        "cargo::rustc-check-cfg=cfg(fuser_mount_impl, values(\"pure-rust\", \"libfuse2\", \"libfuse3\", \"nfs\"))"
     );
+    // macFUSE's FSKit backend, mounted through its MFMount framework
+    println!("cargo::rustc-check-cfg=cfg(fuser_macfuse_fskit)");
 
     let target_os =
         std::env::var("CARGO_CFG_TARGET_OS").expect("CARGO_CFG_TARGET_OS should be set");
 
     if matches!(
         target_os.as_str(),
-        "linux" | "freebsd" | "dragonfly" | "openbsd" | "netbsd"
+        "linux" | "android" | "freebsd" | "dragonfly" | "openbsd" | "netbsd"
     ) && cfg!(not(feature = "libfuse"))
     {
         println!("cargo::rustc-cfg=fuser_mount_impl=\"pure-rust\"");
     } else if target_os == "macos" {
-        if cfg!(feature = "macos-no-mount") {
-            println!("cargo::rustc-cfg=fuser_mount_impl=\"macos-no-mount\"");
+        if cfg!(feature = "experimental-macos-nfs") {
+            // Mounts through macOS's own NFS client: nothing to link
+            println!("cargo::rustc-cfg=fuser_mount_impl=\"nfs\"");
         } else {
-            pkg_config::Config::new()
-                .atleast_version("2.6.0")
-                .probe("fuse") // for macFUSE 4.x
-                .map_err(|e| eprintln!("{e}"))
-                .unwrap();
+            // Mounts with macFUSE's FSKit backend, through its MFMount framework, which is
+            // loaded when mounting: nothing to link. The libfuse2 mount implementation is
+            // shared with other platforms, but does not call libfuse on macOS
             println!("cargo::rustc-cfg=fuser_mount_impl=\"libfuse2\"");
+            println!("cargo::rustc-cfg=fuser_macfuse_fskit");
         }
     } else if cfg!(feature = "libfuse3") {
         configure_libfuse3().unwrap();

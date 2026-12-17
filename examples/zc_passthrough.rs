@@ -398,7 +398,7 @@ mod linux {
             Ok(())
         }
 
-        fn destroy(&mut self) {
+        fn destroy(&self) {
             eprintln!(
                 "zc_passthrough: {} reads, {} zero-copied; {} writes, {} zero-copied",
                 self.reads.load(Ordering::Relaxed),

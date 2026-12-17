@@ -4,7 +4,12 @@
 
 #[cfg(fuser_mount_impl = "libfuse2")]
 mod fuse2;
-#[cfg(any(test, fuser_mount_impl = "libfuse2", fuser_mount_impl = "libfuse3"))]
+// libfuse is not called on macOS, where only macFUSE's FSKit backend is supported
+#[cfg(any(
+    test,
+    all(fuser_mount_impl = "libfuse2", not(fuser_macfuse_fskit)),
+    fuser_mount_impl = "libfuse3"
+))]
 mod fuse2_sys;
 #[cfg(fuser_mount_impl = "libfuse3")]
 mod fuse3;
@@ -13,11 +18,21 @@ mod fuse3_sys;
 
 #[cfg(fuser_mount_impl = "pure-rust")]
 mod fuse_pure;
+#[cfg(fuser_macfuse_fskit)]
+pub(crate) mod mfmount;
 pub(crate) mod mount_options;
+#[cfg(any(fuser_macfuse_fskit, fuser_mount_impl = "nfs"))]
+pub(crate) mod mount_table;
+#[cfg(any(fuser_mount_impl = "nfs", test))]
+pub(crate) mod nfs;
 
 use std::io;
 
-#[cfg(any(test, fuser_mount_impl = "libfuse2", fuser_mount_impl = "libfuse3"))]
+#[cfg(any(
+    test,
+    all(fuser_mount_impl = "libfuse2", not(fuser_macfuse_fskit)),
+    fuser_mount_impl = "libfuse3"
+))]
 use fuse2_sys::fuse_args;
 use log::error;
 use log::info;
@@ -29,7 +44,11 @@ use crate::dev_fuse::DevFuse;
 
 /// Helper function to provide options as a `fuse_args` struct
 /// (which contains an argc count and an argv pointer)
-#[cfg(any(test, fuser_mount_impl = "libfuse2", fuser_mount_impl = "libfuse3"))]
+#[cfg(any(
+    test,
+    all(fuser_mount_impl = "libfuse2", not(fuser_macfuse_fskit)),
+    fuser_mount_impl = "libfuse3"
+))]
 fn with_fuse_args<T, F: FnOnce(&fuse_args) -> T>(
     options: &[MountOption],
     acl: SessionACL,
@@ -37,19 +56,13 @@ fn with_fuse_args<T, F: FnOnce(&fuse_args) -> T>(
 ) -> T {
     use std::ffi::CString;
 
-    use mount_options::option_to_escaped_string;
-
     let mut args = vec![CString::new("rust-fuse").unwrap()];
-    for x in options {
+    for option in fuse_args_options(options, acl) {
         args.extend_from_slice(&[
             CString::new("-o").unwrap(),
-            CString::new(option_to_escaped_string(x))
+            CString::new(option)
                 .expect("option values are checked for NUL by check_option_values()"),
         ]);
-    }
-    if let Some(acl) = acl.to_mount_option() {
-        args.push(CString::new("-o").unwrap());
-        args.push(CString::new(acl).unwrap());
     }
     let argptrs: Vec<_> = args.iter().map(|s| s.as_ptr()).collect();
     f(&fuse_args {
@@ -57,6 +70,19 @@ fn with_fuse_args<T, F: FnOnce(&fuse_args) -> T>(
         argv: argptrs.as_ptr(),
         allocated: 0,
     })
+}
+
+/// The `-o` values libfuse is given for `options`, as is MFMount()
+#[cfg(any(test, fuser_mount_impl = "libfuse2", fuser_mount_impl = "libfuse3"))]
+fn fuse_args_options(options: &[MountOption], acl: SessionACL) -> Vec<String> {
+    let mut args: Vec<String> = options
+        .iter()
+        .map(mount_options::option_to_escaped_string)
+        .collect();
+    if let Some(acl) = acl.to_mount_option() {
+        args.push(acl.to_owned());
+    }
+    args
 }
 
 /// Name what could not be reached, so that a bare "No such file or directory" does not
@@ -90,7 +116,11 @@ pub(crate) fn with_message(err: io::Error, message: String) -> io::Error {
 /// "Success (os error 0)". Clearing errno first makes what remains attributable - anything
 /// non-zero was set during the call, and is worth passing on. When nothing was set, the
 /// only thing to report is which call failed; libfuse writes its own diagnostic to stderr.
-#[cfg(any(test, fuser_mount_impl = "libfuse2", fuser_mount_impl = "libfuse3"))]
+#[cfg(any(
+    test,
+    all(fuser_mount_impl = "libfuse2", not(fuser_macfuse_fskit)),
+    fuser_mount_impl = "libfuse3"
+))]
 fn libfuse_call<T>(
     function: &str,
     call: impl FnOnce() -> T,
@@ -109,12 +139,114 @@ fn libfuse_call<T>(
     })
 }
 
+#[cfg(not(target_os = "macos"))]
 use std::ffi::CStr;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::SessionACL;
+
+/// Refuses `MountOption::AutoUnmount` where the mount helper would silently leave the mount
+/// behind.
+///
+/// The helper's auto_unmount watcher runs as root and first checks that the connection is
+/// gone. Without `allow_other` the kernel refuses that check unless root owns the mount, so
+/// before fusermount3 3.15, which makes it as the mount's owner, the watcher leaves the mount
+/// in place. libfuse 2's fusermount never got that change.
+#[cfg(not(any(fuser_mount_impl = "nfs", fuser_macfuse_fskit)))]
+pub(crate) fn check_auto_unmount(options: &[MountOption], acl: SessionACL) -> io::Result<()> {
+    if !options.contains(&MountOption::AutoUnmount)
+        || acl != SessionACL::Owner
+        || nix::unistd::getuid().is_root()
+    {
+        return Ok(());
+    }
+    #[cfg(fuser_mount_impl = "pure-rust")]
+    let helper = match fuse_pure::detect_fusermount_bin() {
+        Ok(helper) => helper,
+        // Mounting reports the missing helper
+        Err(_) => return Ok(()),
+    };
+    // libfuse runs the helper in the directory it was built with (FUSERMOUNT_DIR, the distro's
+    // bindir) before searching PATH
+    #[cfg(fuser_mount_impl = "libfuse3")]
+    let helper = ["/usr/bin/fusermount3", "/bin/fusermount3"]
+        .into_iter()
+        .find(|path| Path::new(path).exists())
+        .unwrap_or("fusermount3")
+        .to_string();
+    #[cfg(fuser_mount_impl = "libfuse2")]
+    let helper = "fusermount".to_string();
+
+    let version = std::process::Command::new(&helper)
+        .arg("-V")
+        .output()
+        .ok()
+        .and_then(|out| fusermount_version(&String::from_utf8_lossy(&out.stdout)));
+    match version {
+        Some(version) if version >= (3, 15) => Ok(()),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "MountOption::AutoUnmount with SessionACL::Owner needs fusermount3 3.15 or later \
+                 when not running as root, and {helper} is {}. Older helpers leave the mount in \
+                 place. Use another SessionACL, which mounts with allow_other",
+                match version {
+                    Some((major, minor)) => format!("version {major}.{minor}"),
+                    None => "of an unknown version".to_string(),
+                }
+            ),
+        )),
+    }
+}
+
+/// The NFS backend has no helper: for `MountOption::AutoUnmount`, it forks a process of its own
+/// that unmounts the filesystem once the process has gone (see `nfs::exit_watcher`)
+#[cfg(fuser_mount_impl = "nfs")]
+pub(crate) fn check_auto_unmount(_options: &[MountOption], _acl: SessionACL) -> io::Result<()> {
+    Ok(())
+}
+
+/// macFUSE's FSKit backend has no helper either, and nothing that unmounts once the process
+/// has gone: its mount stays, answering "Device not configured", whatever the mount options
+#[cfg(fuser_macfuse_fskit)]
+pub(crate) fn check_auto_unmount(options: &[MountOption], _acl: SessionACL) -> io::Result<()> {
+    if options.contains(&MountOption::AutoUnmount) {
+        warn!(
+            "MountOption::AutoUnmount has no effect with macFUSE's FSKit backend: the mount stays \
+             if the process exits without unmounting"
+        );
+    }
+    Ok(())
+}
+
+/// Parses the major and minor version from `fusermount -V` output, such as
+/// "fusermount3 version: 3.14.0"
+#[cfg_attr(
+    all(any(fuser_mount_impl = "nfs", fuser_macfuse_fskit), not(test)),
+    expect(dead_code)
+)]
+fn fusermount_version(output: &str) -> Option<(u32, u32)> {
+    let version = output.split("version:").nth(1)?.trim();
+    let mut parts = version.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.trim_end().parse().ok()?;
+    Some((major, minor))
+}
+
+/// How a filesystem is unmounted where unmounting is eager, as on macOS, and so fails for
+/// one in use
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unmount {
+    /// A filesystem in use stays mounted, and served: the unmount fails, and can be tried
+    /// again
+    Orderly,
+    /// The mount is given up with this unmount, and nothing is left to try another with: a
+    /// filesystem that it fails for, as one in use, is unmounted by force, which fails what
+    /// its users are doing
+    Final,
+}
 
 #[derive(Debug)]
 enum MountImpl {
@@ -124,20 +256,29 @@ enum MountImpl {
     Fuse2(fuse2::MountImpl),
     #[cfg(fuser_mount_impl = "libfuse3")]
     Fuse3(fuse3::MountImpl),
+    #[cfg(fuser_mount_impl = "nfs")]
+    Nfs(nfs::MountImpl),
 }
 
 impl MountImpl {
-    fn umount_impl(&mut self) -> io::Result<()> {
+    /// `how` only makes a difference on macOS: unmounting is lazy on Linux, and never forced
+    /// on the BSDs
+    #[cfg_attr(
+        not(any(fuser_macfuse_fskit, fuser_mount_impl = "nfs")),
+        expect(unused_variables)
+    )]
+    fn umount_impl(&mut self, how: Unmount) -> io::Result<()> {
         match self {
             #[cfg(fuser_mount_impl = "pure-rust")]
             MountImpl::Pure(mount) => mount.umount_impl(),
-            #[cfg(fuser_mount_impl = "libfuse2")]
+            #[cfg(all(fuser_mount_impl = "libfuse2", not(fuser_macfuse_fskit)))]
             MountImpl::Fuse2(mount) => mount.umount_impl(),
+            #[cfg(fuser_macfuse_fskit)]
+            MountImpl::Fuse2(mount) => mount.umount_impl(how),
             #[cfg(fuser_mount_impl = "libfuse3")]
             MountImpl::Fuse3(mount) => mount.umount_impl(),
-            // This branch is needed because Rust does not consider & empty enum non-empty.
-            #[cfg(fuser_mount_impl = "macos-no-mount")]
-            _ => Ok(()),
+            #[cfg(fuser_mount_impl = "nfs")]
+            MountImpl::Nfs(mount) => mount.umount_impl(how),
         }
     }
 }
@@ -169,6 +310,8 @@ impl Mount {
         // Checked here, rather than in Session, so that every formatting of an option
         // value below can rely on it
         check_option_values(options)?;
+        #[cfg(fuser_macfuse_fskit)]
+        mfmount::check_caller_ids(acl)?;
 
         #[cfg(fuser_mount_impl = "pure-rust")]
         let (dev_fuse, mount_impl) = {
@@ -185,23 +328,43 @@ impl Mount {
             let (dev_fuse, mount) = fuse3::MountImpl::new(mountpoint, options, acl)?;
             (dev_fuse, MountImpl::Fuse3(mount))
         };
-        #[cfg(fuser_mount_impl = "macos-no-mount")]
-        {
-            let _ = (mountpoint, options, acl);
-            Err(io::Error::other(
-                "Mount is not enabled; this is test-only configuration",
-            ))
+        #[cfg(fuser_mount_impl = "nfs")]
+        let (dev_fuse, mount_impl) = {
+            let (dev_fuse, mount) = nfs::MountImpl::new(mountpoint, options, acl)?;
+            (dev_fuse, MountImpl::Nfs(mount))
+        };
+        Ok((
+            dev_fuse.clone(),
+            Mount {
+                mount_impl: Some(mount_impl),
+                mount_point: mountpoint.to_path_buf(),
+                fuse_device: dev_fuse,
+            },
+        ))
+    }
+
+    /// Waits until the filesystem is reachable at the mount point. The NFS backend and
+    /// macFUSE's FSKit backend mount in the background, as their mounts complete only once
+    /// the session runs
+    pub(crate) fn wait_mounted(&self) -> io::Result<()> {
+        match &self.mount_impl {
+            #[cfg(fuser_mount_impl = "nfs")]
+            Some(MountImpl::Nfs(mount)) => mount.wait_mounted(),
+            #[cfg(fuser_macfuse_fskit)]
+            Some(MountImpl::Fuse2(mount)) => mount.wait_mounted(),
+            _ => Ok(()),
         }
-        #[cfg(not(fuser_mount_impl = "macos-no-mount"))]
-        {
-            Ok((
-                dev_fuse.clone(),
-                Mount {
-                    mount_impl: Some(mount_impl),
-                    mount_point: mountpoint.to_path_buf(),
-                    fuse_device: dev_fuse,
-                },
-            ))
+    }
+
+    /// Asked once the session has ended: the error of a mount that failed in the
+    /// background, which is then what ended the session
+    pub(crate) fn outcome(&self) -> io::Result<()> {
+        match &self.mount_impl {
+            #[cfg(fuser_mount_impl = "nfs")]
+            Some(MountImpl::Nfs(mount)) => mount.outcome(),
+            #[cfg(fuser_macfuse_fskit)]
+            Some(MountImpl::Fuse2(mount)) => mount.wait_mounted(),
+            _ => Ok(()),
         }
     }
 
@@ -239,17 +402,32 @@ impl Mount {
         true
     }
 
-    pub(crate) fn umount(mut self) -> io::Result<()> {
+    /// Unmounts, and gives up the mount whether or not that unmounted it
+    pub(crate) fn umount(mut self, how: Unmount) -> io::Result<()> {
         match self.mount_impl.take() {
             Some(mut mount) => {
                 if !self.should_unmount() {
                     return Ok(());
                 }
                 info!("Unmounting {}", self.mount_point.display());
-                mount.umount_impl()
+                mount.umount_impl(how)
             }
             None => Ok(()),
         }
+    }
+
+    /// Unmounts as `umount` does, but keeps a mount that could not be unmounted, such as
+    /// one in use where unmounting is eager: it can then be tried again, and is when the
+    /// mount is dropped
+    pub(crate) fn try_umount(&mut self) -> io::Result<()> {
+        if self.mount_impl.is_some() && self.should_unmount() {
+            info!("Unmounting {}", self.mount_point.display());
+            if let Some(mount) = &mut self.mount_impl {
+                mount.umount_impl(Unmount::Orderly)?;
+            }
+        }
+        self.mount_impl = None;
+        Ok(())
     }
 }
 
@@ -259,7 +437,7 @@ impl Drop for Mount {
             if !self.should_unmount() {
                 return;
             }
-            if let Err(err) = mount.umount_impl() {
+            if let Err(err) = mount.umount_impl(Unmount::Final) {
                 // This is not necessarily an error: may happen if a user called 'umount'.
                 warn!("Unmount failed: {}", err);
             }
@@ -267,10 +445,11 @@ impl Drop for Mount {
     }
 }
 
-#[cfg_attr(fuser_mount_impl = "macos-no-mount", expect(dead_code))]
+// On macOS a filesystem is unmounted by `mount_table::unmount_filesystem`, once it is known
+// to be the one that was mounted
+#[cfg(not(target_os = "macos"))]
 fn libc_umount(mnt: &CStr) -> nix::Result<()> {
     #[cfg(any(
-        target_os = "macos",
         target_os = "freebsd",
         target_os = "dragonfly",
         target_os = "openbsd",
@@ -323,16 +502,30 @@ pub(crate) fn connection_ended(fuse_device: &DevFuse, timeout: std::time::Durati
 /// but it need not be: their unmount is eager, failing with EBUSY while the filesystem
 /// is in use, and a successful one has torn the connection down. FreeBSD's sends
 /// FUSE_DESTROY and marks the connection dead before returning, which ends the session
-/// loop (single-threaded on these platforms). The same is assumed of macFUSE, where it
-/// is untested.
-#[cfg(any(
-    target_os = "macos",
-    target_os = "freebsd",
-    target_os = "dragonfly",
-    target_os = "openbsd",
-    target_os = "netbsd"
+/// loop (single-threaded on the BSDs). The NFS backend ends its session itself once it
+/// has unmounted, with however many event loops it runs.
+#[cfg(all(
+    any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ),
+    not(fuser_macfuse_fskit)
 ))]
 pub(crate) fn connection_ended(_fuse_device: &DevFuse, _timeout: std::time::Duration) -> bool {
+    true
+}
+
+/// macFUSE ends the session of a volume that was unmounted, by closing its end of the
+/// connection. A session that still runs after `timeout` is ended from here: its volume is
+/// gone, so it has nothing left to serve
+#[cfg(fuser_macfuse_fskit)]
+pub(crate) fn connection_ended(fuse_device: &DevFuse, timeout: std::time::Duration) -> bool {
+    if let Some(channel) = &fuse_device.mf_channel {
+        channel.end_within(timeout);
+    }
     true
 }
 
@@ -432,6 +625,40 @@ mod test {
     use std::ffi::CStr;
 
     use crate::mnt::*;
+
+    #[test]
+    fn fusermount_version_is_parsed() {
+        assert_eq!(
+            fusermount_version("fusermount3 version: 3.14.0\n"),
+            Some((3, 14))
+        );
+        assert_eq!(
+            fusermount_version("fusermount3 version: 3.17.4\n"),
+            Some((3, 17))
+        );
+        assert_eq!(
+            fusermount_version("fusermount version: 2.9.9\n"),
+            Some((2, 9))
+        );
+        assert_eq!(fusermount_version("usage: mount_fusefs ..."), None);
+        assert_eq!(fusermount_version(""), None);
+    }
+
+    #[test]
+    fn auto_unmount_is_only_checked_without_allow_other() {
+        let options = [MountOption::AutoUnmount];
+        assert!(check_auto_unmount(&options, SessionACL::All).is_ok());
+        assert!(check_auto_unmount(&options, SessionACL::RootAndOwner).is_ok());
+        assert!(check_auto_unmount(&[], SessionACL::Owner).is_ok());
+    }
+
+    /// No fusermount is involved on macOS, so its version must not decide anything
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn auto_unmount_needs_no_fusermount_on_macos() {
+        let options = [MountOption::AutoUnmount];
+        assert!(check_auto_unmount(&options, SessionACL::Owner).is_ok());
+    }
 
     #[test]
     fn fuse_args() {
@@ -592,7 +819,7 @@ mod test {
             fields[3]
         );
 
-        mount.umount().unwrap();
+        mount.umount(Unmount::Final).unwrap();
         ManuallyDrop::into_inner(tmp);
     }
 
@@ -646,7 +873,7 @@ mod test {
         // already gone, on every mount backend (issue #658: the libfuse backends
         // used to fail with EINVAL here and log a spurious warning)
         mount
-            .umount()
+            .umount(Unmount::Final)
             .expect("unmount after external unmount must succeed");
         ManuallyDrop::into_inner(tmp);
     }
@@ -667,7 +894,7 @@ mod test {
         let (file, mount) = Mount::new(&mountpoint, &options, SessionACL::default()).unwrap();
         assert!(is_mounted(&file));
 
-        mount.umount().expect("unmount must succeed");
+        mount.umount(Unmount::Final).expect("unmount must succeed");
         let mnt = cmd_mount();
         assert!(
             !mnt.contains(&*mountpoint.to_string_lossy()),
@@ -700,14 +927,16 @@ mod test {
         assert!(is_mounted(&file_b));
 
         mount_a
-            .umount()
+            .umount(Unmount::Final)
             .expect("unmount after external unmount must succeed");
         assert!(
             is_mounted(&file_b),
             "teardown of the old session must not unmount the replacement filesystem"
         );
 
-        mount_b.umount().expect("replacement unmount must succeed");
+        mount_b
+            .umount(Unmount::Final)
+            .expect("replacement unmount must succeed");
         ManuallyDrop::into_inner(tmp);
     }
 

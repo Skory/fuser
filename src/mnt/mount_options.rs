@@ -12,7 +12,8 @@ pub struct Config {
     pub mount_options: Vec<MountOption>,
     /// Who can access the filesystem.
     pub acl: SessionACL,
-    /// Number of event loop threads, at least 1. If unspecified, one thread is used.
+    /// Number of event loop threads, at least 1. If unspecified, one thread is used. More than
+    /// one is supported on Linux and macOS.
     pub n_threads: Option<usize>,
     /// Use `FUSE_DEV_IOC_CLONE` to give each worker thread its own fd.
     /// This enables more efficient request processing
@@ -197,7 +198,8 @@ pub enum MountOption {
     FSName(String),
     /// Set the filesystem subtype in mtab
     ///
-    /// The value may not contain NUL, comma, or backslash.
+    /// The value may not contain NUL, comma, or backslash. macOS has no subtypes, and ignores
+    /// it.
     Subtype(String),
     /// Allows passing an option which is not otherwise supported in these enums
     ///
@@ -208,7 +210,26 @@ pub enum MountOption {
     /* Parameterless options */
     /// Automatically unmount when the mounting process exits
     ///
-    /// `AutoUnmount` requires `AllowOther` or `AllowRoot`. If `AutoUnmount` is set and neither `Allow...` is set, the FUSE configuration must permit `allow_other`, otherwise mounting will fail.
+    /// This needs a FUSE mount helper (`fusermount3`), which unmounts once the process exits.
+    /// With the default [`SessionACL::Owner`], which mounts without `allow_other`, only
+    /// fusermount3 3.15 or later does so for a user other than root, so mounting fails with
+    /// `InvalidInput` if the helper is older. [`SessionACL::All`] and
+    /// [`SessionACL::RootAndOwner`] mount with `allow_other`, which works with any helper, but a
+    /// user other than root then needs `user_allow_other` in `/etc/fuse.conf`, or the helper
+    /// refuses the mount.
+    ///
+    /// On macOS there is no helper. macFUSE's FSKit backend cannot unmount once the process
+    /// has gone, so this has no effect there: the mount stays, answering "Device not
+    /// configured", until unmounted with `umount`. The experimental NFS backend forks a process of
+    /// its own, without exec, which unmounts the mount by force as the process exits. It keeps
+    /// the pages of memory that the process had as it mounted, as the process changes them, and
+    /// files that the process then had mapped into memory stay in use until the mount goes. It
+    /// does not end an exit that waits on the mount itself, as with a thread of the process
+    /// inside an open, close or lock there, or a file open there above the watcher's pipe. See
+    /// [`docs/macos-nfs.md`] for the rest of what it does and does not do, and for when macOS
+    /// drops such a mount by itself.
+    ///
+    /// [`docs/macos-nfs.md`]: https://github.com/cberner/fuser/blob/master/docs/macos-nfs.md
     AutoUnmount,
     /// Enable permission checking in the kernel
     DefaultPermissions,
@@ -234,7 +255,8 @@ pub enum MountOption {
     Atime,
     /// Don't update inode access time
     NoAtime,
-    /// All modifications to directories will be done synchronously
+    /// All modifications to directories will be done synchronously. macOS has no such option,
+    /// and ignores it with a warning
     DirSync,
     /// All I/O will be done synchronously
     Sync,
@@ -433,7 +455,7 @@ pub(crate) fn option_group(option: &MountOption) -> MountOptionGroup {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[allow(dead_code)]
 pub(crate) fn option_to_flag(option: &MountOption) -> io::Result<nix::mount::MsFlags> {
     match option {
@@ -450,29 +472,6 @@ pub(crate) fn option_to_flag(option: &MountOption) -> io::Result<nix::mount::MsF
         MountOption::Async => Ok(nix::mount::MsFlags::empty()),
         MountOption::Sync => Ok(nix::mount::MsFlags::MS_SYNCHRONOUS),
         MountOption::DirSync => Ok(nix::mount::MsFlags::MS_DIRSYNC),
-        option => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("Invalid mount option for flag conversion: {option:?}"),
-        )),
-    }
-}
-
-#[cfg(target_os = "macos")]
-#[allow(dead_code)]
-pub(crate) fn option_to_flag(option: &MountOption) -> io::Result<nix::mount::MntFlags> {
-    match option {
-        MountOption::Dev => Ok(nix::mount::MntFlags::empty()), // There is no option for dev. It's the absence of NoDev
-        MountOption::NoDev => Ok(nix::mount::MntFlags::MNT_NODEV),
-        MountOption::Suid => Ok(nix::mount::MntFlags::empty()),
-        MountOption::NoSuid => Ok(nix::mount::MntFlags::MNT_NOSUID),
-        MountOption::RW => Ok(nix::mount::MntFlags::empty()),
-        MountOption::RO => Ok(nix::mount::MntFlags::MNT_RDONLY),
-        MountOption::Exec => Ok(nix::mount::MntFlags::empty()),
-        MountOption::NoExec => Ok(nix::mount::MntFlags::MNT_NOEXEC),
-        MountOption::Atime => Ok(nix::mount::MntFlags::empty()),
-        MountOption::NoAtime => Ok(nix::mount::MntFlags::MNT_NOATIME),
-        MountOption::Async => Ok(nix::mount::MntFlags::empty()),
-        MountOption::Sync => Ok(nix::mount::MntFlags::MNT_SYNCHRONOUS),
         option => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("Invalid mount option for flag conversion: {option:?}"),
@@ -503,8 +502,9 @@ pub(crate) fn option_to_flag(option: &MountOption) -> io::Result<nix::mount::Mnt
             io::ErrorKind::Unsupported,
             "NoDev option is not supported on FreeBSD",
         )),
+        // nix only defines MNT_NODEV for Apple targets
         #[cfg(not(target_os = "freebsd"))]
-        MountOption::NoDev => Ok(nix::mount::MntFlags::MNT_NODEV),
+        MountOption::NoDev => Ok(nix::mount::MntFlags::from_bits_retain(libc::MNT_NODEV)),
         MountOption::Suid => Ok(nix::mount::MntFlags::empty()),
         MountOption::NoSuid => Ok(nix::mount::MntFlags::MNT_NOSUID),
         MountOption::RW => Ok(nix::mount::MntFlags::empty()),

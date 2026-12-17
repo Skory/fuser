@@ -152,7 +152,7 @@ impl Filesystem for BenchFs {
         Ok(())
     }
 
-    fn destroy(&mut self) {
+    fn destroy(&self) {
         if !self.zero_copy.is_empty() {
             eprintln!(
                 "bench_fs: {} reads, {} zero-copied; {} zero-copied writes",
