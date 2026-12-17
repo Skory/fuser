@@ -233,6 +233,16 @@ impl RingSet {
             payloads: None,
         };
         let register_bufs = set.pool_bufs.filter(|_| pools.is_some_and(|p| p.register));
+        if let Some(bufs) = register_bufs {
+            let pinned = PinBudget::of_this_process();
+            let buf_size = buf.next_multiple_of(page_size::get());
+            pinned
+                .check(usize::from(n_queues), bufs, buf_size)
+                .map_err(|why| NewError::Refused {
+                    errno: libc::ENOMEM,
+                    err: io::Error::new(io::ErrorKind::OutOfMemory, why),
+                })?;
+        }
         // Ring 0 holds the most queues, so if its table fits, every ring's does
         let slots = largest.saturating_add(entries);
         if set.zero_copy && slots > IORING_MAX_REG_BUFFERS {
@@ -441,6 +451,87 @@ fn wait_registered(
     })?
 }
 
+/// What registered pools may pin: the kernel pins every page of them before the INIT reply,
+/// for the life of the session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PinBudget {
+    /// `RLIMIT_MEMLOCK`, which the pins count against; `None` when unlimited or the process has
+    /// `CAP_IPC_LOCK`.
+    memlock: Option<u64>,
+    /// Physical memory, `MemTotal`; `None` when unknown.
+    mem_total: Option<u64>,
+}
+
+impl PinBudget {
+    fn of_this_process() -> Self {
+        let memlock =
+            match nix::sys::resource::getrlimit(nix::sys::resource::Resource::RLIMIT_MEMLOCK) {
+                Ok((soft, _))
+                    if soft != nix::sys::resource::RLIM_INFINITY && !has_cap_ipc_lock() =>
+                {
+                    Some(soft)
+                }
+                _ => None,
+            };
+        Self {
+            memlock,
+            mem_total: mem_total(),
+        }
+    }
+
+    /// Refuses `queues` pools of `bufs` buffers of `buf_size` bytes that exceed
+    /// `RLIMIT_MEMLOCK` or half of physical memory, before any is pinned: the kernel would
+    /// refuse the first with `ENOMEM` after pinning what fits, and pin the second.
+    fn check(self, queues: usize, bufs: u32, buf_size: usize) -> Result<(), String> {
+        let total = (queues as u64)
+            .saturating_mul(u64::from(bufs))
+            .saturating_mul(buf_size as u64);
+        let pools = format!(
+            "registered buffer pools would pin {total} bytes ({queues} queues x {bufs} buffers \
+             x {buf_size} bytes)"
+        );
+        let lower = "lower max_write or io_uring_bufpool_buffers, or turn off \
+                     io_uring_register_bufpool";
+        if let Some(limit) = self.memlock.filter(|&limit| total > limit) {
+            return Err(format!(
+                "io_uring: {pools}, but RLIMIT_MEMLOCK is {limit} bytes; raise it \
+                 (ulimit -l, LimitMEMLOCK=), grant CAP_IPC_LOCK, or {lower}"
+            ));
+        }
+        if let Some(mem) = self.mem_total.filter(|&mem| total > mem / 2) {
+            return Err(format!(
+                "io_uring: {pools}, more than half of the {mem} bytes of memory; {lower}"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Whether the effective capabilities hold `CAP_IPC_LOCK`, which exempts pins from
+/// `RLIMIT_MEMLOCK`; false when `/proc/self/status` cannot tell.
+fn has_cap_ipc_lock() -> bool {
+    const CAP_IPC_LOCK: u32 = 14;
+    fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            let hex = status.lines().find_map(|l| l.strip_prefix("CapEff:"))?;
+            u64::from_str_radix(hex.trim(), 16).ok()
+        })
+        .is_some_and(|caps| caps & (1 << CAP_IPC_LOCK) != 0)
+}
+
+/// `MemTotal` of `/proc/meminfo`, in bytes.
+fn mem_total() -> Option<u64> {
+    let meminfo = fs::read_to_string("/proc/meminfo").ok()?;
+    let kb = meminfo
+        .lines()
+        .find_map(|l| l.strip_prefix("MemTotal:"))?
+        .trim()
+        .strip_suffix("kB")?
+        .trim();
+    kb.parse::<u64>().ok()?.checked_mul(1024)
+}
+
 /// Buffers per queue pool: `wanted`, but no more than `depth`, since only entries in
 /// userspace hold one, and no more than a `u32` pool length allows; at least 1.
 fn pool_size(wanted: u32, depth: u32, buf: usize) -> u32 {
@@ -563,6 +654,31 @@ pub(crate) fn partition(n_queues: u16, n_threads: usize) -> Vec<Vec<u16>> {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    /// 48 queues of 8 buffers of 16 MiB are 6 GiB: refused past `RLIMIT_MEMLOCK` or half of
+    /// memory, with the arithmetic and the limit named; allowed within both
+    #[test]
+    fn registered_pools_are_refused_past_the_pin_budget() {
+        const MIB: usize = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let check = |memlock, mem_total| PinBudget { memlock, mem_total }.check(48, 8, 16 * MIB);
+        let err = check(Some(8 << 20), Some(188 * GIB)).unwrap_err();
+        assert!(
+            err.contains("would pin 6442450944 bytes (48 queues x 8 buffers x 16777216 bytes)"),
+            "{err}"
+        );
+        assert!(err.contains("RLIMIT_MEMLOCK is 8388608 bytes"), "{err}");
+        let err = check(None, Some(8 * GIB)).unwrap_err();
+        assert!(
+            err.contains("more than half of the 8589934592 bytes"),
+            "{err}"
+        );
+        assert_eq!(check(None, Some(188 * GIB)), Ok(()));
+        assert_eq!(check(Some(6 * GIB), Some(13 * GIB)), Ok(()));
+        assert_eq!(check(None, None), Ok(()));
+        assert!(check(Some(6 * GIB - 1), None).is_err());
+        assert!(check(None, Some(12 * GIB - 1)).is_err());
+    }
 
     /// The probe answers by filesystem: tmpfs and ext4 punt buffered writes, xfs and btrfs do
     /// them inline; a file is no directory to probe

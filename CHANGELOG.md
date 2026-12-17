@@ -155,6 +155,10 @@ Bug fixes:
 * Android: `XattrFlags` and `FallocateFlags` have their named flags, as on Linux
 * A WRITE whose size disagrees with the data that follows it is refused as malformed instead of
   panicking
+* `Config::io_uring_register_bufpool`: a session refuses to start, before it pins anything, when
+  its pools would pin more than `RLIMIT_MEMLOCK` (for a process without `CAP_IPC_LOCK`) or more
+  than half of physical memory, and says how many bytes (queues x buffers x buffer size). With
+  the defaults a 48-CPU machine would pin 6 GiB
 * An `io::Error` without an OS error converts to the `Errno` of its kind (`InvalidInput` is
   `EINVAL`, `NotFound` is `ENOENT`, `Unsupported` is `EOPNOTSUPP`, ...) instead of always to
   `EIO`, and so does an `io::ErrorKind`. An `init()` that fails with such an error, and an
