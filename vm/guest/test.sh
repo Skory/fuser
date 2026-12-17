@@ -50,7 +50,7 @@ if [ "$pools" = Bufpool ]; then
   step "zero-copy reads and writes (zc_passthrough)" 900 /work/vm/guest/zc.sh
 fi
 # One reply read from several files, in every mode the kernel has
-step "read_from_extents (extents)" 900 /work/vm/guest/extents.sh
+step "read_from_extents (extents)" 120 /work/vm/guest/extents.sh
 if [ "${PJDFS:-1}" != 0 ]; then
   step "pjdfstest over io_uring ($pools)" 2700 env PJDFS_MODE="$pools" /work/vm/guest/pjdfs.sh
   step "pjdfstest over io_uring (PerEntry)" 2700 env PJDFS_MODE=PerEntry \
