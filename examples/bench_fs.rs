@@ -183,13 +183,18 @@ impl Filesystem for BenchFs {
         &self,
         _req: &Request,
         _ino: INodeNo,
-        flags: OpenFlags,
+        _flags: OpenFlags,
         _kill_suid_gid: bool,
         reply: ReplyOpen,
     ) {
+        // macOS has no O_DIRECT
+        #[cfg(not(target_os = "macos"))]
+        let direct = _flags.0 & libc::O_DIRECT != 0;
+        #[cfg(target_os = "macos")]
+        let direct = false;
         let flags = if !self.cached {
             FopenFlags::FOPEN_DIRECT_IO
-        } else if flags.0 & libc::O_DIRECT != 0 {
+        } else if direct {
             // As libfuse's passthrough_hp does: the kernel serializes O_DIRECT writes to a
             // file unless it is opened FOPEN_DIRECT_IO with FOPEN_PARALLEL_DIRECT_WRITES
             FopenFlags::FOPEN_DIRECT_IO | FopenFlags::FOPEN_PARALLEL_DIRECT_WRITES

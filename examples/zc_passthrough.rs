@@ -19,6 +19,7 @@
 //!
 //!   cargo run --features io-uring --example zc_passthrough -- --zero-copy --backing /b /mnt
 
+#[cfg(target_os = "linux")]
 mod common;
 
 #[cfg(target_os = "linux")]

@@ -2543,6 +2543,7 @@ mod tests {
     use crate::ll::request::*;
     use crate::ll::test::AlignedBuf;
     use crate::ll::test::AlignedData;
+    #[cfg(target_os = "linux")]
     use crate::ll::test::Rng;
 
     #[cfg(target_endian = "big")]
@@ -3211,6 +3212,7 @@ mod tests {
     /// fetches them. A split between two arguments parses to the same operation, one
     /// inside an argument is rejected, and one that is not a multiple of 8 is refused
     /// before parsing.
+    #[cfg(target_os = "linux")]
     fn check_split_parse(request: &[u8], units: &[usize], negotiated: InitFlags, rng: &mut Rng) {
         let header_sz = size_of::<fuse_in_header>();
         let args = &request[header_sz..];
@@ -3259,7 +3261,7 @@ mod tests {
 
     /// Every fixed request vector above, split at every point of its `op_in` area.
     #[test]
-    #[cfg(all(target_endian = "little", not(target_os = "macos")))]
+    #[cfg(all(target_endian = "little", target_os = "linux"))]
     fn split_parse_matches_vectors() {
         let mut rng = Rng::new(0x5eed_0003);
         let vectors: [(&[u8], &[usize], InitFlags); 11] = [

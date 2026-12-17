@@ -212,14 +212,13 @@ impl InitFlags {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "macos")))]
 mod tests {
     use super::InitFlags;
 
     /// `FUSE_HAS_IO_URING_BUFPOOL` of `include/uapi/linux/fuse.h` at v7.3 is `1ULL << 43`, a bit
     /// of the `flags2` half
     #[test]
-    #[cfg(not(target_os = "macos"))]
     fn io_uring_bufpool_bit() {
         assert_eq!(InitFlags::FUSE_HAS_IO_URING_BUFPOOL.bits(), 1 << 43);
         assert_eq!(InitFlags::FUSE_HAS_IO_URING_BUFPOOL.pair(), (0, 1 << 11));
