@@ -1,4 +1,6 @@
-//! FUSE-over-io_uring transport (kernel protocol 7.42 and later).
+//! FUSE-over-io_uring transport (kernel protocol 7.42 and later). The transport itself is
+//! internal; [`buffered_writes_stay_inline`] is public, for filesystems deciding where to ask for
+//! zero-copied writes.
 //!
 //! Userspace registers per-CPU queues of entries with `IORING_OP_URING_CMD` SQEs on an SQE128
 //! ring. The kernel fills an entry with a request and posts a CQE; the reply is written into the
@@ -15,6 +17,8 @@ pub(crate) mod ring;
 use std::fmt;
 use std::fs;
 use std::io;
+use std::os::fd::AsFd;
+use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
@@ -38,6 +42,54 @@ use crate::uring::ring::Ring;
 use crate::uring::ring::RingIo;
 use crate::uring::ring::Setup;
 use crate::uring::ring::ring_sizes;
+
+/// Whether io_uring does buffered writes to files in the directory `dir` inline, rather than
+/// handing each to an io-wq worker thread: true on xfs and btrfs, false on ext4 and tmpfs,
+/// whose buffered writes refuse `IOCB_NOWAIT`. [`ZeroCopyWrite::write_to`] issues
+/// `IORING_OP_WRITE_FIXED`, so on a filesystem where this is false every zero-copied write pays
+/// that handoff, which costs more than the copy it saves at small sizes (0.5x at 4 KiB on ext4)
+/// and less at large ones (1.2x at 1 MiB). A filesystem can probe each backing directory and
+/// return [`Filesystem::zero_copy_writes`] or set `FOPEN_IO_URING_ZERO_COPY` accordingly.
+///
+/// The probe writes one byte with `pwritev2(RWF_NOWAIT)` to an `O_TMPFILE` in `dir`, so no file
+/// is created or changed; a zero-length write would return before the filesystem sees it.
+/// Only buffered writes are probed: a backing file opened `O_DIRECT` takes another path.
+///
+/// # Errors
+///
+/// When `dir` is not a directory, or its filesystem cannot create an `O_TMPFILE`, or the write
+/// fails some other way.
+///
+/// [`ZeroCopyWrite::write_to`]: crate::ZeroCopyWrite::write_to
+/// [`Filesystem::zero_copy_writes`]: crate::Filesystem::zero_copy_writes
+pub fn buffered_writes_stay_inline(dir: impl AsFd) -> io::Result<bool> {
+    use nix::fcntl::OFlag;
+    use nix::sys::stat::Mode;
+    let file = nix::fcntl::openat(
+        dir,
+        ".",
+        OFlag::O_TMPFILE | OFlag::O_RDWR | OFlag::O_CLOEXEC,
+        Mode::S_IRUSR | Mode::S_IWUSR,
+    )?;
+    let byte = [0u8];
+    let iov = libc::iovec {
+        iov_base: byte.as_ptr().cast_mut().cast(),
+        iov_len: byte.len(),
+    };
+    // SAFETY: `iov` describes `byte`, which outlives the call and which a write only reads, and
+    // `file` is an open descriptor.
+    let res = unsafe { libc::pwritev2(file.as_raw_fd(), &iov, 1, 0, libc::RWF_NOWAIT) };
+    if res >= 0 {
+        return Ok(true);
+    }
+    let err = io::Error::last_os_error();
+    match err.raw_os_error() {
+        // Inline, though this write would have had to wait
+        Some(libc::EAGAIN) => Ok(true),
+        Some(libc::EOPNOTSUPP) => Ok(false),
+        _ => Err(err),
+    }
+}
 
 /// The kernel's `cpu_possible_mask`, which is the number of queues `REGISTER` must populate
 /// before the connection becomes ready.
@@ -504,6 +556,44 @@ pub(crate) fn partition(n_queues: u16, n_threads: usize) -> Vec<Vec<u16>> {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    /// The probe answers by filesystem: tmpfs and ext4 punt buffered writes, xfs and btrfs do
+    /// them inline; a file is no directory to probe
+    #[test]
+    fn buffered_write_probe_follows_the_filesystem() {
+        use nix::sys::statfs::BTRFS_SUPER_MAGIC;
+        use nix::sys::statfs::EXT4_SUPER_MAGIC;
+        use nix::sys::statfs::TMPFS_MAGIC;
+        use nix::sys::statfs::XFS_SUPER_MAGIC;
+        use nix::sys::statfs::fstatfs;
+        let dirs = [
+            std::env::temp_dir(),
+            "/dev/shm".into(),
+            env!("CARGO_MANIFEST_DIR").into(),
+        ];
+        let mut probed = 0;
+        for dir in dirs {
+            let Ok(fd) = fs::File::open(&dir) else {
+                continue;
+            };
+            let magic = fstatfs(&fd).unwrap().filesystem_type();
+            let want = match magic {
+                TMPFS_MAGIC | EXT4_SUPER_MAGIC => false,
+                XFS_SUPER_MAGIC | BTRFS_SUPER_MAGIC => true,
+                _ => continue,
+            };
+            assert_eq!(
+                buffered_writes_stay_inline(&fd).unwrap(),
+                want,
+                "{} ({magic:?})",
+                dir.display()
+            );
+            probed += 1;
+        }
+        eprintln!("probed {probed} directories");
+        let file = tempfile::tempfile().unwrap();
+        assert!(buffered_writes_stay_inline(&file).is_err());
+    }
 
     #[test]
     fn parses_cpu_lists() {

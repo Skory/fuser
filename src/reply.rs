@@ -326,8 +326,8 @@ impl ReplyRaw {
     }
 
     /// `flags` without `FOPEN_IO_URING_ZERO_COPY` unless the request came over a zero-copy
-    /// queue and `zero_copy` allows it (the file is not open for writing, which zero-copy
-    /// does not serve).
+    /// queue, the only place the kernel acts on it, and `zero_copy` allows it for the file
+    /// (`zero_copy_allowed`).
     #[cfg(all(feature = "io-uring", target_os = "linux"))]
     fn open_flags(&self, flags: FopenFlags, zero_copy: bool) -> FopenFlags {
         if !flags.contains(FopenFlags::FOPEN_IO_URING_ZERO_COPY) {
@@ -344,7 +344,7 @@ impl ReplyRaw {
             "dropping FOPEN_IO_URING_ZERO_COPY from the open reply for request {}: {}",
             self.unique.0,
             if queue {
-                "the file is open for writing"
+                "the file is open for writing, and Filesystem::zero_copy_writes is false"
             } else {
                 "the request did not come over a zero-copy queue"
             }
@@ -685,7 +685,7 @@ impl ReplyXTimes {
 #[derive(Debug)]
 pub struct ReplyOpen {
     reply: ReplyRaw,
-    /// The file may keep `FOPEN_IO_URING_ZERO_COPY`: it is not open for writing.
+    /// The file may keep `FOPEN_IO_URING_ZERO_COPY` (`zero_copy_allowed`).
     zero_copy: bool,
 }
 
@@ -698,25 +698,29 @@ impl Reply for ReplyOpen {
     }
 }
 
-/// Whether a file opened with `flags` may be zero-copied: only reads are, so a file open for
-/// writing, whose writes would arrive zero-copied too, may not.
-pub(crate) fn zero_copy_allowed(flags: crate::OpenFlags) -> bool {
-    flags.0 & libc::O_ACCMODE == libc::O_RDONLY
+/// Whether a file opened with `flags` may keep `FOPEN_IO_URING_ZERO_COPY`: its reads are always
+/// served zero-copied, and its writes only when the filesystem asked for them with
+/// [`Filesystem::zero_copy_writes`](crate::Filesystem::zero_copy_writes), so a file open for
+/// writing may keep it only then.
+pub(crate) fn zero_copy_allowed(flags: crate::OpenFlags, zero_copy_writes: bool) -> bool {
+    zero_copy_writes || flags.0 & libc::O_ACCMODE == libc::O_RDONLY
 }
 
 impl ReplyOpen {
-    /// The reply to an open with `flags`, which decide whether it may keep
-    /// `FOPEN_IO_URING_ZERO_COPY`.
-    pub(crate) fn for_open(mut self, flags: crate::OpenFlags) -> Self {
-        self.zero_copy = zero_copy_allowed(flags);
+    /// The reply to an open with `flags`, by a filesystem whose
+    /// [`zero_copy_writes`](crate::Filesystem::zero_copy_writes) is `zero_copy_writes`; they
+    /// decide whether it may keep `FOPEN_IO_URING_ZERO_COPY`.
+    pub(crate) fn for_open(mut self, flags: crate::OpenFlags, zero_copy_writes: bool) -> Self {
+        self.zero_copy = zero_copy_allowed(flags, zero_copy_writes);
         self
     }
 
     /// Reply to a request with the given open result.
     ///
     /// `FOPEN_IO_URING_ZERO_COPY` is dropped, with a debug message, unless the session's queues
-    /// are zero-copy and the file is opened read-only, so a filesystem may set it on every
-    /// open.
+    /// are zero-copy and the file is open read-only or
+    /// [`Filesystem::zero_copy_writes`](crate::Filesystem::zero_copy_writes) is true, so a
+    /// filesystem may set it on every open.
     /// # Panics
     /// When attempting to use kernel passthrough.
     /// Use [`opened_passthrough()`](Self::opened_passthrough) instead.
@@ -795,9 +799,130 @@ impl ReplyWrite {
         self.reply.send_ll(&ll::ResponseStruct::new_write(size));
     }
 
+    /// The reply's sender, taken out so that this reply sends nothing: the ring answers a
+    /// zero-copied write itself once its fixed operation is done.
+    #[cfg(all(feature = "io-uring", target_os = "linux"))]
+    fn take_sender(mut self) -> Option<ReplySender> {
+        self.reply.sender.take()
+    }
+
     /// Reply to a request with the given error code
     pub fn error(self, err: Errno) {
         self.reply.error(err);
+    }
+}
+
+/// The data of a zero-copied WRITE: the writer's pages, which the kernel put in the session's
+/// io_uring (`Config::io_uring_zero_copy`, a file opened with
+/// [`FOPEN_IO_URING_ZERO_COPY`](crate::FopenFlags::FOPEN_IO_URING_ZERO_COPY)).
+///
+/// The bytes cannot be read here; only an io_uring operation reaches them. Use them up with
+/// [`write_to`](Self::write_to), which writes them to a file with no copy in userspace, or
+/// [`copy_to_write`](Self::copy_to_write), which copies them into memory and calls
+/// [`Filesystem::write`](crate::Filesystem::write) with them. Each takes the WRITE's
+/// [`ReplyWrite`]: it is answered with the count once the bytes moved. Dropping the value
+/// without either leaves the reply to the filesystem, which then answers without the data.
+///
+/// The reply passed in must be this WRITE's own; any other is answered `EIO`, and so is this
+/// WRITE.
+#[must_use = "a zero-copied WRITE's data is written only by write_to or copy_to_write"]
+pub struct ZeroCopyWrite {
+    #[cfg(all(feature = "io-uring", target_os = "linux"))]
+    commit: crate::uring::ring::RingCommit,
+    #[cfg(not(all(feature = "io-uring", target_os = "linux")))]
+    never: std::convert::Infallible,
+    len: u32,
+}
+
+impl std::fmt::Debug for ZeroCopyWrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ZeroCopyWrite")
+            .field("len", &self.len)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ZeroCopyWrite {
+    /// The data of the zero-copied WRITE behind `sender`, `None` for any other request.
+    pub(crate) fn new(sender: &ReplySender) -> Option<Self> {
+        #[cfg(all(feature = "io-uring", target_os = "linux"))]
+        if let ReplySender::Ring(commit) = sender {
+            let len = commit.zero_copy_write_len()?;
+            return Some(Self {
+                commit: commit.clone(),
+                len,
+            });
+        }
+        let _ = sender;
+        None
+    }
+
+    /// Bytes to write.
+    pub fn len(&self) -> u32 {
+        self.len
+    }
+
+    /// Whether there are no bytes to write.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Writes the bytes to `file` at `offset` with `IORING_OP_WRITE_FIXED` and answers `reply`
+    /// with the count: all of them, fewer if the file stopped taking them, or the error of a
+    /// write that moved nothing. The session's ring does the write; the file is kept open until
+    /// it is done, so pass an `Arc<File>` or an `OwnedFd`. The file must support `write_iter`,
+    /// as regular files of every common filesystem, pipes and sockets do, and an `offset + len`
+    /// beyond `i64::MAX` is answered `EINVAL`.
+    pub fn write_to(self, file: impl AsFd + Send + 'static, offset: u64, reply: ReplyWrite) {
+        #[cfg(all(feature = "io-uring", target_os = "linux"))]
+        if self.take_reply(reply) {
+            log_send(self.commit.write_to(Box::new(file), offset));
+        }
+        #[cfg(not(all(feature = "io-uring", target_os = "linux")))]
+        {
+            let _ = (file, offset, reply);
+            match self.never {}
+        }
+    }
+
+    /// Silences `reply` when it is this WRITE's own, since the ring answers the WRITE through
+    /// the same commit; any other reply is answered `EIO`, and so is this WRITE, and `false`
+    /// is returned.
+    #[cfg(all(feature = "io-uring", target_os = "linux"))]
+    fn take_reply(&self, reply: ReplyWrite) -> bool {
+        let ours = matches!(
+            &reply.reply.sender,
+            Some(ReplySender::Ring(commit)) if commit.same_fetch(&self.commit)
+        );
+        if ours {
+            drop(reply.take_sender());
+            return true;
+        }
+        error!(
+            "zero-copied write {} was given the reply of request {}; replying EIO to both",
+            self.commit.unique(),
+            reply.reply.unique.0
+        );
+        reply.error(Errno::EIO);
+        self.commit.commit_errno(Errno::EIO);
+        false
+    }
+
+    /// Copies the bytes into memory, then calls [`Filesystem::write`](crate::Filesystem::write)
+    /// with them and with `reply`, on the session's ring thread, as if the WRITE had not been
+    /// zero-copied. This is what [`Filesystem::write_zero_copy`](crate::Filesystem::write_zero_copy)
+    /// does by default; it copies the bytes once more than a copied WRITE, so it is slower than
+    /// not asking for zero-copy.
+    pub fn copy_to_write(self, reply: ReplyWrite) {
+        #[cfg(all(feature = "io-uring", target_os = "linux"))]
+        if self.take_reply(reply) {
+            log_send(self.commit.copy_to_write());
+        }
+        #[cfg(not(all(feature = "io-uring", target_os = "linux")))]
+        {
+            let _ = reply;
+            match self.never {}
+        }
     }
 }
 
@@ -848,7 +973,7 @@ impl ReplyStatfs {
 #[derive(Debug)]
 pub struct ReplyCreate {
     reply: ReplyRaw,
-    /// The file may keep `FOPEN_IO_URING_ZERO_COPY`: it is not open for writing.
+    /// As `ReplyOpen::zero_copy`.
     zero_copy: bool,
 }
 
@@ -862,10 +987,9 @@ impl Reply for ReplyCreate {
 }
 
 impl ReplyCreate {
-    /// The reply to a create with `flags`, which decide whether it may keep
-    /// `FOPEN_IO_URING_ZERO_COPY`.
-    pub(crate) fn for_open(mut self, flags: crate::OpenFlags) -> Self {
-        self.zero_copy = zero_copy_allowed(flags);
+    /// As [`ReplyOpen::for_open`].
+    pub(crate) fn for_open(mut self, flags: crate::OpenFlags, zero_copy_writes: bool) -> Self {
+        self.zero_copy = zero_copy_allowed(flags, zero_copy_writes);
         self
     }
 
@@ -1837,18 +1961,17 @@ mod test {
         rx.recv().unwrap();
     }
 
-    /// `FOPEN_IO_URING_ZERO_COPY` survives only on a zero-copy queue and a read-only open
+    /// `FOPEN_IO_URING_ZERO_COPY` survives only on a zero-copy queue, and on a file open for
+    /// writing only when the filesystem asked for zero-copied writes
     #[cfg(all(feature = "io-uring", target_os = "linux"))]
     #[test]
-    fn open_replies_keep_zero_copy_only_where_it_works() {
-        use crate::OpenFlags;
+    fn open_replies_keep_zero_copy_only_where_it_is_served() {
         use crate::uring::ring::test::pool_commit;
         let zc = FopenFlags::FOPEN_IO_URING_ZERO_COPY | FopenFlags::FOPEN_KEEP_CACHE;
-        let kept = |sender: ReplySender, access: i32| {
+        let kept = |sender: ReplySender, access: i32, writes: bool| {
             let reply: ReplyOpen = Reply::new(ll::RequestId(7), sender);
-            let reply = reply.for_open(OpenFlags(access | libc::O_CLOEXEC));
+            let mut reply = reply.for_open(crate::OpenFlags(access | libc::O_CLOEXEC), writes);
             let flags = reply.reply.open_flags(zc, reply.zero_copy);
-            let mut reply = reply;
             reply.reply.sender = None;
             assert!(
                 flags.contains(FopenFlags::FOPEN_KEEP_CACHE),
@@ -1856,45 +1979,126 @@ mod test {
             );
             flags.contains(FopenFlags::FOPEN_IO_URING_ZERO_COPY)
         };
-        assert!(kept(
-            ReplySender::Ring(pool_commit(true, false)),
-            libc::O_RDONLY
-        ));
-        for access in [libc::O_WRONLY, libc::O_RDWR] {
-            assert!(
-                !kept(ReplySender::Ring(pool_commit(true, false)), access),
-                "{access}"
-            );
+        let zero_copy_queue = || ReplySender::Ring(pool_commit(true, false));
+        for writes in [false, true] {
+            assert!(kept(zero_copy_queue(), libc::O_RDONLY, writes), "{writes}");
+            for access in [libc::O_WRONLY, libc::O_RDWR] {
+                assert_eq!(kept(zero_copy_queue(), access, writes), writes, "{access}");
+            }
+            for access in [libc::O_RDONLY, libc::O_RDWR] {
+                assert!(!kept(
+                    ReplySender::Ring(pool_commit(false, false)),
+                    access,
+                    writes
+                ));
+                let (tx, _rx) = std::sync::mpsc::channel();
+                assert!(!kept(ReplySender::Capture(tx), access, writes));
+            }
         }
-        assert!(!kept(
-            ReplySender::Ring(pool_commit(false, false)),
-            libc::O_RDONLY
-        ));
-        let (tx, _rx) = std::sync::mpsc::channel();
-        assert!(!kept(ReplySender::Capture(tx), libc::O_RDONLY));
-        // A reply made without the open's flags, as for OPENDIR, never keeps it
-        let reply: ReplyOpen = Reply::new(
-            ll::RequestId(7),
-            ReplySender::Ring(pool_commit(true, false)),
-        );
-        let flags = reply.reply.open_flags(zc, reply.zero_copy);
-        let mut reply = reply;
+        // A reply built without `for_open` keeps nothing
+        let mut reply: ReplyOpen = Reply::new(ll::RequestId(7), zero_copy_queue());
+        assert!(!reply.zero_copy);
         reply.reply.sender = None;
-        assert!(!flags.contains(FopenFlags::FOPEN_IO_URING_ZERO_COPY));
         // Create replies follow the same rule
-        let reply: ReplyCreate = Reply::new(
-            ll::RequestId(7),
-            ReplySender::Ring(pool_commit(true, false)),
-        );
-        let reply = reply.for_open(OpenFlags(libc::O_RDONLY));
-        assert!(
-            reply
-                .reply
-                .open_flags(zc, reply.zero_copy)
-                .contains(FopenFlags::FOPEN_IO_URING_ZERO_COPY)
-        );
-        let mut reply = reply;
-        reply.reply.sender = None;
+        for (access, writes, want) in [
+            (libc::O_RDWR, false, false),
+            (libc::O_RDWR, true, true),
+            (libc::O_RDONLY, false, true),
+        ] {
+            let reply: ReplyCreate = Reply::new(ll::RequestId(7), zero_copy_queue());
+            let mut reply = reply.for_open(crate::OpenFlags(access), writes);
+            assert_eq!(
+                reply
+                    .reply
+                    .open_flags(zc, reply.zero_copy)
+                    .contains(FopenFlags::FOPEN_IO_URING_ZERO_COPY),
+                want,
+                "{access} {writes}"
+            );
+            reply.reply.sender = None;
+        }
+    }
+
+    /// A zero-copied WRITE answers only through its own reply: given another request's, both
+    /// are answered `EIO` and nothing is written
+    #[cfg(all(feature = "io-uring", target_os = "linux"))]
+    #[test]
+    fn zero_copied_writes_take_only_their_own_reply() {
+        use crate::uring::ring::test::{
+            entry_state, release, reply_error, zero_copied_write_commit, zero_copied_write_pair,
+        };
+        let data = |commit: &RingCommit| ZeroCopyWrite::new(&ReplySender::Ring(commit.clone()));
+        let reply = |unique: u64, sender: ReplySender| -> ReplyWrite {
+            Reply::new(ll::RequestId(unique), sender)
+        };
+        let file = || std::sync::Arc::new(tempfile::tempfile().unwrap());
+        type Answer = fn(ZeroCopyWrite, ReplyWrite, std::sync::Arc<std::fs::File>);
+        let answers: [(&str, Answer); 2] = [
+            ("write_to", |data, reply, file| {
+                data.write_to(file, 0, reply)
+            }),
+            ("copy_to_write", |data, reply, _| data.copy_to_write(reply)),
+        ];
+        for (name, answer) in answers {
+            // Its own reply: the write is queued, and the reply sends nothing
+            let a = zero_copied_write_commit(7, 0, 100);
+            answer(
+                data(&a).unwrap(),
+                reply(7, ReplySender::Ring(a.clone())),
+                file(),
+            );
+            assert_eq!(entry_state(&a), "IoQueued", "{name}");
+            release(&a);
+
+            // Another WRITE's reply, on another ring, with another unique or the same one:
+            // both answered EIO
+            for other in [8, 7] {
+                let (a, b) = (
+                    zero_copied_write_commit(7, 0, 100),
+                    zero_copied_write_commit(other, 0, 100),
+                );
+                answer(
+                    data(&a).unwrap(),
+                    reply(other, ReplySender::Ring(b.clone())),
+                    file(),
+                );
+                for commit in [&a, &b] {
+                    assert_eq!(entry_state(commit), "Pending", "{name} {other}");
+                    assert_eq!(reply_error(commit), -libc::EIO, "{name} {other}");
+                    release(commit);
+                }
+            }
+
+            // The other entry's reply on the same ring, with another unique or the same one:
+            // both answered EIO
+            for uniques in [[7, 8], [7, 7]] {
+                let [a, b] = zero_copied_write_pair(uniques, 100);
+                answer(
+                    data(&a).unwrap(),
+                    reply(uniques[1], ReplySender::Ring(b.clone())),
+                    file(),
+                );
+                for commit in [&a, &b] {
+                    assert_eq!(entry_state(commit), "Pending", "{name} {uniques:?}");
+                    assert_eq!(reply_error(commit), -libc::EIO, "{name} {uniques:?}");
+                }
+                release(&a);
+                release(&b);
+            }
+
+            // A reply with the same unique that does not come from the WRITE's ring
+            let a = zero_copied_write_commit(7, 0, 100);
+            let (tx, rx) = std::sync::mpsc::channel();
+            answer(
+                data(&a).unwrap(),
+                reply(7, ReplySender::Capture(tx)),
+                file(),
+            );
+            assert_eq!(reply_error(&a), -libc::EIO, "{name}");
+            let sent = rx.try_recv().expect("the foreign reply is answered");
+            assert_eq!(&sent[4..8], (-libc::EIO).to_ne_bytes(), "{name}");
+            release(&a);
+        }
     }
 
     /// `is_zero_copy` follows the fetch, and `read_from` on a copied request is `fill`

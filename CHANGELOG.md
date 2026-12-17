@@ -40,8 +40,20 @@
   zero-copied read, through a slower bounce copy. Zero-copy needs `CAP_SYS_ADMIN`; without it
   the session warns and runs plain buffer pools (`IoUringMode::ZeroCopy` or `Bufpool`).
   Open and create replies drop `FOPEN_IO_URING_ZERO_COPY` unless the queue is zero-copy and
-  the file is opened read-only, so a filesystem may set it on every open. Add
-  `ReplyData::is_zero_copy()` and the `zc_passthrough` example
+  the file is opened read-only or the filesystem asks for zero-copied writes, so a filesystem
+  may set it on every open. Add `ReplyData::is_zero_copy()` and the `zc_passthrough` example
+* Add zero-copy writes, for a filesystem that opts in with the new
+  `Filesystem::zero_copy_writes` (false by default): on a zero-copy queue, a WRITE to a file
+  opened with `FOPEN_IO_URING_ZERO_COPY` arrives as the writer's pages and goes to the new
+  `Filesystem::write_zero_copy` with a `ZeroCopyWrite`. `ZeroCopyWrite::write_to(file, offset,
+  reply)` writes the pages to a file with `IORING_OP_WRITE_FIXED`, with no copy in userspace;
+  the default `write_zero_copy` copies them to `write` (`ZeroCopyWrite::copy_to_write`), one
+  copy slower than a copied WRITE. A `ZeroCopyWrite` given another request's reply answers both
+  `EIO`. Add `fuser::uring::buffered_writes_stay_inline(dir)`, which tells whether io_uring
+  does buffered writes to a backing directory inline (xfs, btrfs) or through a worker thread
+  (ext4, tmpfs), where zero-copied writes gain only when large
+* A WRITE whose size disagrees with the data that follows it is refused as malformed instead of
+  panicking
 
 ## 0.19.0 - 2026-11-20
 

@@ -15,16 +15,19 @@ vm/vm.sh /work/vm/guest/probe.sh   # one command in a guest, as root
 
 | File | Role |
 |---|---|
-| `Dockerfile` | Debian trixie with QEMU, virtme-ng, virtiofsd, the Rust toolchain of `rust-toolchain`, fio, pjdfstest at the revision of `pjdfs.Dockerfile`, libfuse master (`/opt/libfuse/build`) |
+| `Dockerfile` | Debian trixie with QEMU, virtme-ng, virtiofsd, the Rust toolchain of `rust-toolchain`, fio, pjdfstest at the revision of `pjdfs.Dockerfile`, libfuse master (`/opt/libfuse/build`), fuse-xfstests at the revision of `xfstests.Dockerfile` (`/opt/fuse-xfstests`) and xfsprogs |
 | `vm.sh` | boots a guest and runs one command in it as root |
 | `build.sh` | builds the guest's binaries in the image, as the calling user, into `target/vm` |
 | `host-load.sh` | samples host load once a second while a guest runs, for `transport-bench --host-load` |
 | `guest/test.sh` | `make vm_test`: smoke, lib tests, `fuser-tests linux-io-uring` and `simple`, `zc.sh` (7.3+), pjdfstest over io_uring, `dmesg` check |
 | `guest/zc.sh`, `guest/zc_check.py` | zero-copy reads through `zc_passthrough`: every reader's bytes against the backing files, fio crc32c random reads, as root (ZeroCopy over 1, 2 and 4 rings, `read_from` and `data()`) and as nobody (Bufpool); `ZC_RUNS` picks runs |
 | `guest/zc_negative.sh` | the negative control: fio and `zc_check.py` must fail on one corrupted backing byte |
+| `guest/zc_write_check.py` | writes through the mount (buffered, O_DIRECT aligned and skewed, mmap, unaligned overwrites, a hole) and checks the backing files and an uncached read back; `zc.sh` runs it |
+| `guest/xfstests.sh`, `guest/xfs_classify.py` | fuse-xfstests' generic quick group on `zc_passthrough` in one mode (`XFS_MODE=zc` or `pool`), with `xfstests.sh`'s exclusions; a pass/fail/notrun/excluded list per test in `/var/out/xfstests-$XFS_MODE.tsv`, and the mounts' io_uring modes and read/write counters from `/var/out/xfstests-$XFS_MODE-mounts.log` |
+| `guest/zc_write_ab.sh` | zero-copy writes against plain pools on ext4 and xfs loop devices (`vm/out/ext4.img`, `MEM=5G`), with `WRITE_FIXED` punts counted; `ARMS=pool,before,after,zc` adds a write-only filesystem with and without the opt-in (`vm/results/e5/write-optin-ext4-xfs.txt`) |
 | `guest/zc_backing_ab.sh` | zero-copy against plain pools on a tmpfs and an ext4 backing file (`vm/out/e4.img`, made on the host with `mke2fs -d`), CPU from `/proc/<pid>/stat`, io-wq punts counted with bpftrace |
 | `results/tsv2md.py` | markdown tables from `transport-bench --raw` TSVs; `--max-host-other 5` keeps only quiet runs |
-| `guest/bench.sh` | `make vm_bench`: `transport-bench` on a 1 GiB file in guest tmpfs |
+| `guest/bench.sh` | `make vm_bench`: `transport-bench` on a 1 GiB file in guest tmpfs, or with `BENCH_EXT4=/var/out/ext4.img` on ext4 on a loop device (`MEM=5G`) |
 
 The guest sees the repository read-only at `/work` and `vm/out` read-write at `/var/out`; its
 root is the image's filesystem with tmpfs over `/tmp`, `/var` and `/etc`, so mounts and

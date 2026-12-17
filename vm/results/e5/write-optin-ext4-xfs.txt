@@ -1,0 +1,222 @@
+# zc_write_ab.sh, REPS=5 ARMS=pool,before,after,zc, MEM=5G, Linux 7.3.9 guest, 4 vCPUs (E5 round 2)
+# before: a write-only filesystem as round 1 served it (flag kept, default bounce); after: zero_copy_writes false
+
+| backing | workload | pool MiB/s (CPU s/GiB) | before MiB/s (CPU s/GiB) | after MiB/s (CPU s/GiB) | zc MiB/s (CPU s/GiB) | before/pool | after/pool | zc/pool |
+|---|---|---|---|---|---|---|---|---|
+| ext4 | randwrite 4k direct | 346 (2.00) | 173 (4.07) | 347 (1.99) | 185 (3.87) | 0.50 (0/5) | 1.00 (3/5) | 0.53 (0/5) |
+| ext4 | write 4k buffered | 492 (1.19) | 213 (3.01) | 498 (1.17) | 229 (2.81) | 0.43 (0/5) | 1.03 (3/5) | 0.48 (0/5) |
+| ext4 | write 1M direct | 3289 (0.26) | 2972 (0.27) | 3373 (0.25) | 4056 (0.18) | 0.87 (0/5) | 1.01 (3/5) | 1.22 (5/5) |
+| ext4 | write 1M buffered | 1757 (0.25) | 1595 (0.26) | 1791 (0.24) | 1864 (0.17) | 0.92 (0/5) | 1.01 (4/5) | 1.06 (5/5) |
+| xfs | randwrite 4k direct | 439 (1.36) | 206 (3.22) | 438 (1.37) | 409 (1.50) | 0.47 (0/5) | 0.99 (2/5) | 0.92 (1/5) |
+| xfs | write 4k buffered | 523 (1.06) | 217 (2.91) | 497 (1.08) | 461 (1.23) | 0.41 (0/5) | 0.95 (2/5) | 0.89 (0/5) |
+| xfs | write 1M direct | 3710 (0.23) | 3240 (0.24) | 3539 (0.24) | 4613 (0.16) | 0.88 (1/5) | 1.01 (3/5) | 1.27 (5/5) |
+| xfs | write 1M buffered | 1815 (0.23) | 1692 (0.24) | 1811 (0.23) | 1916 (0.15) | 0.93 (1/5) | 0.98 (2/5) | 1.06 (5/5) |
+
+ext4 rep 1 pool [--rw=randwrite --bs=4k --direct=1] write KiB/s 354262 cpu_s_per_GiB 1.998
+ext4 rep 1 before [--rw=randwrite --bs=4k --direct=1] write KiB/s 175456 cpu_s_per_GiB 4.123
+ext4 rep 1 after [--rw=randwrite --bs=4k --direct=1] write KiB/s 355160 cpu_s_per_GiB 1.985
+ext4 rep 1 zc [--rw=randwrite --bs=4k --direct=1] write KiB/s 189109 cpu_s_per_GiB 3.868
+ext4 rep 1 pool [--rw=write --bs=4k --direct=0] write KiB/s 432791 cpu_s_per_GiB 1.284
+ext4 rep 1 before [--rw=write --bs=4k --direct=0] write KiB/s 214501 cpu_s_per_GiB 3.006
+ext4 rep 1 after [--rw=write --bs=4k --direct=0] write KiB/s 470718 cpu_s_per_GiB 1.203
+ext4 rep 1 zc [--rw=write --bs=4k --direct=0] write KiB/s 227125 cpu_s_per_GiB 2.770
+ext4 rep 1 pool [--rw=write --bs=1M --direct=1] write KiB/s 3335358 cpu_s_per_GiB 0.263
+ext4 rep 1 before [--rw=write --bs=1M --direct=1] write KiB/s 2913063 cpu_s_per_GiB 0.280
+ext4 rep 1 after [--rw=write --bs=1M --direct=1] write KiB/s 3530637 cpu_s_per_GiB 0.249
+ext4 rep 1 zc [--rw=write --bs=1M --direct=1] write KiB/s 4153841 cpu_s_per_GiB 0.185
+ext4 rep 1 pool [--rw=write --bs=1M --direct=0] write KiB/s 1822776 cpu_s_per_GiB 0.247
+ext4 rep 1 before [--rw=write --bs=1M --direct=0] write KiB/s 1539967 cpu_s_per_GiB 0.276
+ext4 rep 1 after [--rw=write --bs=1M --direct=0] write KiB/s 1794879 cpu_s_per_GiB 0.247
+ext4 rep 1 zc [--rw=write --bs=1M --direct=0] write KiB/s 1826587 cpu_s_per_GiB 0.167
+ext4 rep 2 pool [--rw=randwrite --bs=4k --direct=1] write KiB/s 347541 cpu_s_per_GiB 2.013
+ext4 rep 2 before [--rw=randwrite --bs=4k --direct=1] write KiB/s 178336 cpu_s_per_GiB 4.028
+ext4 rep 2 after [--rw=randwrite --bs=4k --direct=1] write KiB/s 365150 cpu_s_per_GiB 1.938
+ext4 rep 2 zc [--rw=randwrite --bs=4k --direct=1] write KiB/s 192080 cpu_s_per_GiB 3.820
+ext4 rep 2 pool [--rw=write --bs=4k --direct=0] write KiB/s 519722 cpu_s_per_GiB 1.150
+ext4 rep 2 before [--rw=write --bs=4k --direct=0] write KiB/s 221049 cpu_s_per_GiB 3.000
+ext4 rep 2 after [--rw=write --bs=4k --direct=0] write KiB/s 509474 cpu_s_per_GiB 1.168
+ext4 rep 2 zc [--rw=write --bs=4k --direct=0] write KiB/s 207253 cpu_s_per_GiB 3.149
+ext4 rep 2 pool [--rw=write --bs=1M --direct=1] write KiB/s 3583872 cpu_s_per_GiB 0.244
+ext4 rep 2 before [--rw=write --bs=1M --direct=1] write KiB/s 3107319 cpu_s_per_GiB 0.260
+ext4 rep 2 after [--rw=write --bs=1M --direct=1] write KiB/s 3436452 cpu_s_per_GiB 0.253
+ext4 rep 2 zc [--rw=write --bs=1M --direct=1] write KiB/s 4248537 cpu_s_per_GiB 0.181
+ext4 rep 2 pool [--rw=write --bs=1M --direct=0] write KiB/s 1830230 cpu_s_per_GiB 0.247
+ext4 rep 2 before [--rw=write --bs=1M --direct=0] write KiB/s 1607022 cpu_s_per_GiB 0.263
+ext4 rep 2 after [--rw=write --bs=1M --direct=0] write KiB/s 1833888 cpu_s_per_GiB 0.244
+ext4 rep 2 zc [--rw=write --bs=1M --direct=0] write KiB/s 1945113 cpu_s_per_GiB 0.167
+ext4 rep 3 pool [--rw=randwrite --bs=4k --direct=1] write KiB/s 362957 cpu_s_per_GiB 1.942
+ext4 rep 3 before [--rw=randwrite --bs=4k --direct=1] write KiB/s 178289 cpu_s_per_GiB 4.043
+ext4 rep 3 after [--rw=randwrite --bs=4k --direct=1] write KiB/s 363813 cpu_s_per_GiB 1.953
+ext4 rep 3 zc [--rw=randwrite --bs=4k --direct=1] write KiB/s 191030 cpu_s_per_GiB 3.814
+ext4 rep 3 pool [--rw=write --bs=4k --direct=0] write KiB/s 510324 cpu_s_per_GiB 1.176
+ext4 rep 3 before [--rw=write --bs=4k --direct=0] write KiB/s 199857 cpu_s_per_GiB 3.318
+ext4 rep 3 after [--rw=write --bs=4k --direct=0] write KiB/s 491377 cpu_s_per_GiB 1.221
+ext4 rep 3 zc [--rw=write --bs=4k --direct=0] write KiB/s 234020 cpu_s_per_GiB 2.845
+ext4 rep 3 pool [--rw=write --bs=1M --direct=1] write KiB/s 3307205 cpu_s_per_GiB 0.264
+ext4 rep 3 before [--rw=write --bs=1M --direct=1] write KiB/s 3125746 cpu_s_per_GiB 0.264
+ext4 rep 3 after [--rw=write --bs=1M --direct=1] write KiB/s 3335870 cpu_s_per_GiB 0.262
+ext4 rep 3 zc [--rw=write --bs=1M --direct=1] write KiB/s 4149234 cpu_s_per_GiB 0.185
+ext4 rep 3 pool [--rw=write --bs=1M --direct=0] write KiB/s 1785665 cpu_s_per_GiB 0.254
+ext4 rep 3 before [--rw=write --bs=1M --direct=0] write KiB/s 1653602 cpu_s_per_GiB 0.263
+ext4 rep 3 after [--rw=write --bs=1M --direct=0] write KiB/s 1795391 cpu_s_per_GiB 0.251
+ext4 rep 3 zc [--rw=write --bs=1M --direct=0] write KiB/s 1943066 cpu_s_per_GiB 0.169
+ext4 rep 4 pool [--rw=randwrite --bs=4k --direct=1] write KiB/s 356563 cpu_s_per_GiB 1.970
+ext4 rep 4 before [--rw=randwrite --bs=4k --direct=1] write KiB/s 171773 cpu_s_per_GiB 4.196
+ext4 rep 4 after [--rw=randwrite --bs=4k --direct=1] write KiB/s 355050 cpu_s_per_GiB 1.986
+ext4 rep 4 zc [--rw=randwrite --bs=4k --direct=1] write KiB/s 184182 cpu_s_per_GiB 3.984
+ext4 rep 4 pool [--rw=write --bs=4k --direct=0] write KiB/s 460388 cpu_s_per_GiB 1.310
+ext4 rep 4 before [--rw=write --bs=4k --direct=0] write KiB/s 224502 cpu_s_per_GiB 2.953
+ext4 rep 4 after [--rw=write --bs=4k --direct=0] write KiB/s 520363 cpu_s_per_GiB 1.149
+ext4 rep 4 zc [--rw=write --bs=4k --direct=0] write KiB/s 235536 cpu_s_per_GiB 2.815
+ext4 rep 4 pool [--rw=write --bs=1M --direct=1] write KiB/s 3368373 cpu_s_per_GiB 0.261
+ext4 rep 4 before [--rw=write --bs=1M --direct=1] write KiB/s 3038984 cpu_s_per_GiB 0.271
+ext4 rep 4 after [--rw=write --bs=1M --direct=1] write KiB/s 3454368 cpu_s_per_GiB 0.252
+ext4 rep 4 zc [--rw=write --bs=1M --direct=1] write KiB/s 4113915 cpu_s_per_GiB 0.186
+ext4 rep 4 pool [--rw=write --bs=1M --direct=0] write KiB/s 1798974 cpu_s_per_GiB 0.251
+ext4 rep 4 before [--rw=write --bs=1M --direct=0] write KiB/s 1646692 cpu_s_per_GiB 0.264
+ext4 rep 4 after [--rw=write --bs=1M --direct=0] write KiB/s 1846834 cpu_s_per_GiB 0.243
+ext4 rep 4 zc [--rw=write --bs=1M --direct=0] write KiB/s 1908258 cpu_s_per_GiB 0.172
+ext4 rep 5 pool [--rw=randwrite --bs=4k --direct=1] write KiB/s 344063 cpu_s_per_GiB 2.049
+ext4 rep 5 before [--rw=randwrite --bs=4k --direct=1] write KiB/s 177043 cpu_s_per_GiB 4.071
+ext4 rep 5 after [--rw=randwrite --bs=4k --direct=1] write KiB/s 326266 cpu_s_per_GiB 2.193
+ext4 rep 5 zc [--rw=randwrite --bs=4k --direct=1] write KiB/s 185255 cpu_s_per_GiB 3.919
+ext4 rep 5 pool [--rw=write --bs=4k --direct=0] write KiB/s 503596 cpu_s_per_GiB 1.192
+ext4 rep 5 before [--rw=write --bs=4k --direct=0] write KiB/s 218200 cpu_s_per_GiB 3.039
+ext4 rep 5 after [--rw=write --bs=4k --direct=0] write KiB/s 519004 cpu_s_per_GiB 1.147
+ext4 rep 5 zc [--rw=write --bs=4k --direct=0] write KiB/s 241323 cpu_s_per_GiB 2.780
+ext4 rep 5 pool [--rw=write --bs=1M --direct=1] write KiB/s 3611001 cpu_s_per_GiB 0.243
+ext4 rep 5 before [--rw=write --bs=1M --direct=1] write KiB/s 3043079 cpu_s_per_GiB 0.267
+ext4 rep 5 after [--rw=write --bs=1M --direct=1] write KiB/s 3521423 cpu_s_per_GiB 0.248
+ext4 rep 5 zc [--rw=write --bs=1M --direct=1] write KiB/s 4249561 cpu_s_per_GiB 0.181
+ext4 rep 5 pool [--rw=write --bs=1M --direct=0] write KiB/s 1757768 cpu_s_per_GiB 0.253
+ext4 rep 5 before [--rw=write --bs=1M --direct=0] write KiB/s 1632871 cpu_s_per_GiB 0.262
+ext4 rep 5 after [--rw=write --bs=1M --direct=0] write KiB/s 1844530 cpu_s_per_GiB 0.244
+ext4 rep 5 zc [--rw=write --bs=1M --direct=0] write KiB/s 1879082 cpu_s_per_GiB 0.172
+=== ext4 pool: io-wq punts per WRITE_FIXED during 4k direct random writes
+
+
+@punted: 0
+@write_fixed: 0
+=== ext4 before: io-wq punts per WRITE_FIXED during 4k direct random writes
+
+
+@punted: 87149
+@write_fixed: 87149
+=== ext4 after: io-wq punts per WRITE_FIXED during 4k direct random writes
+
+
+@punted: 0
+@write_fixed: 0
+=== ext4 zc: io-wq punts per WRITE_FIXED during 4k direct random writes
+
+
+@punted: 112845
+@write_fixed: 112845
+ext4 pool: 
+ext4 before: bench_fs: 0 reads, 0 zero-copied; 2137630 zero-copied writes
+ext4 after: bench_fs: 0 reads, 0 zero-copied; 0 zero-copied writes
+ext4 zc: bench_fs: 0 reads, 0 zero-copied; 2319007 zero-copied writes
+xfs rep 1 pool [--rw=randwrite --bs=4k --direct=1] write KiB/s 414884 cpu_s_per_GiB 1.598
+xfs rep 1 before [--rw=randwrite --bs=4k --direct=1] write KiB/s 199387 cpu_s_per_GiB 3.391
+xfs rep 1 after [--rw=randwrite --bs=4k --direct=1] write KiB/s 450882 cpu_s_per_GiB 1.366
+xfs rep 1 zc [--rw=randwrite --bs=4k --direct=1] write KiB/s 432578 cpu_s_per_GiB 1.454
+xfs rep 1 pool [--rw=write --bs=4k --direct=0] write KiB/s 535046 cpu_s_per_GiB 1.058
+xfs rep 1 before [--rw=write --bs=4k --direct=0] write KiB/s 229617 cpu_s_per_GiB 2.820
+xfs rep 1 after [--rw=write --bs=4k --direct=0] write KiB/s 508503 cpu_s_per_GiB 1.077
+xfs rep 1 zc [--rw=write --bs=4k --direct=0] write KiB/s 444778 cpu_s_per_GiB 1.231
+xfs rep 1 pool [--rw=write --bs=1M --direct=1] write KiB/s 3897905 cpu_s_per_GiB 0.223
+xfs rep 1 before [--rw=write --bs=1M --direct=1] write KiB/s 3443619 cpu_s_per_GiB 0.240
+xfs rep 1 after [--rw=write --bs=1M --direct=1] write KiB/s 3479450 cpu_s_per_GiB 0.247
+xfs rep 1 zc [--rw=write --bs=1M --direct=1] write KiB/s 4290511 cpu_s_per_GiB 0.175
+xfs rep 1 pool [--rw=write --bs=1M --direct=0] write KiB/s 1890087 cpu_s_per_GiB 0.230
+xfs rep 1 before [--rw=write --bs=1M --direct=0] write KiB/s 1759816 cpu_s_per_GiB 0.235
+xfs rep 1 after [--rw=write --bs=1M --direct=0] write KiB/s 1854512 cpu_s_per_GiB 0.233
+xfs rep 1 zc [--rw=write --bs=1M --direct=0] write KiB/s 2027269 cpu_s_per_GiB 0.153
+xfs rep 2 pool [--rw=randwrite --bs=4k --direct=1] write KiB/s 452541 cpu_s_per_GiB 1.344
+xfs rep 2 before [--rw=randwrite --bs=4k --direct=1] write KiB/s 211143 cpu_s_per_GiB 3.202
+xfs rep 2 after [--rw=randwrite --bs=4k --direct=1] write KiB/s 446556 cpu_s_per_GiB 1.373
+xfs rep 2 zc [--rw=randwrite --bs=4k --direct=1] write KiB/s 418349 cpu_s_per_GiB 1.497
+xfs rep 2 pool [--rw=write --bs=4k --direct=0] write KiB/s 538757 cpu_s_per_GiB 1.046
+xfs rep 2 before [--rw=write --bs=4k --direct=0] write KiB/s 222324 cpu_s_per_GiB 2.912
+xfs rep 2 after [--rw=write --bs=4k --direct=0] write KiB/s 547575 cpu_s_per_GiB 1.034
+xfs rep 2 zc [--rw=write --bs=4k --direct=0] write KiB/s 498241 cpu_s_per_GiB 1.184
+xfs rep 2 pool [--rw=write --bs=1M --direct=1] write KiB/s 3799370 cpu_s_per_GiB 0.230
+xfs rep 2 before [--rw=write --bs=1M --direct=1] write KiB/s 3052548 cpu_s_per_GiB 0.269
+xfs rep 2 after [--rw=write --bs=1M --direct=1] write KiB/s 3443619 cpu_s_per_GiB 0.251
+xfs rep 2 zc [--rw=write --bs=1M --direct=1] write KiB/s 4814412 cpu_s_per_GiB 0.161
+xfs rep 2 pool [--rw=write --bs=1M --direct=0] write KiB/s 1858863 cpu_s_per_GiB 0.233
+xfs rep 2 before [--rw=write --bs=1M --direct=0] write KiB/s 1732430 cpu_s_per_GiB 0.239
+xfs rep 2 after [--rw=write --bs=1M --direct=0] write KiB/s 1813050 cpu_s_per_GiB 0.240
+xfs rep 2 zc [--rw=write --bs=1M --direct=0] write KiB/s 1960943 cpu_s_per_GiB 0.155
+xfs rep 3 pool [--rw=randwrite --bs=4k --direct=1] write KiB/s 449976 cpu_s_per_GiB 1.369
+xfs rep 3 before [--rw=randwrite --bs=4k --direct=1] write KiB/s 211008 cpu_s_per_GiB 3.217
+xfs rep 3 after [--rw=randwrite --bs=4k --direct=1] write KiB/s 441691 cpu_s_per_GiB 1.389
+xfs rep 3 zc [--rw=randwrite --bs=4k --direct=1] write KiB/s 423938 cpu_s_per_GiB 1.490
+xfs rep 3 pool [--rw=write --bs=4k --direct=0] write KiB/s 530584 cpu_s_per_GiB 1.067
+xfs rep 3 before [--rw=write --bs=4k --direct=0] write KiB/s 217650 cpu_s_per_GiB 2.986
+xfs rep 3 after [--rw=write --bs=4k --direct=0] write KiB/s 370956 cpu_s_per_GiB 1.533
+xfs rep 3 zc [--rw=write --bs=4k --direct=0] write KiB/s 472448 cpu_s_per_GiB 1.232
+xfs rep 3 pool [--rw=write --bs=1M --direct=1] write KiB/s 3488407 cpu_s_per_GiB 0.248
+xfs rep 3 before [--rw=write --bs=1M --direct=1] write KiB/s 3293896 cpu_s_per_GiB 0.248
+xfs rep 3 after [--rw=write --bs=1M --direct=1] write KiB/s 3738713 cpu_s_per_GiB 0.231
+xfs rep 3 zc [--rw=write --bs=1M --direct=1] write KiB/s 4544911 cpu_s_per_GiB 0.164
+xfs rep 3 pool [--rw=write --bs=1M --direct=0] write KiB/s 1846066 cpu_s_per_GiB 0.234
+xfs rep 3 before [--rw=write --bs=1M --direct=0] write KiB/s 1697402 cpu_s_per_GiB 0.243
+xfs rep 3 after [--rw=write --bs=1M --direct=0] write KiB/s 1870380 cpu_s_per_GiB 0.231
+xfs rep 3 zc [--rw=write --bs=1M --direct=0] write KiB/s 1962005 cpu_s_per_GiB 0.154
+xfs rep 4 pool [--rw=randwrite --bs=4k --direct=1] write KiB/s 461050 cpu_s_per_GiB 1.325
+xfs rep 4 before [--rw=randwrite --bs=4k --direct=1] write KiB/s 210741 cpu_s_per_GiB 3.197
+xfs rep 4 after [--rw=randwrite --bs=4k --direct=1] write KiB/s 448714 cpu_s_per_GiB 1.373
+xfs rep 4 zc [--rw=randwrite --bs=4k --direct=1] write KiB/s 410790 cpu_s_per_GiB 1.532
+xfs rep 4 pool [--rw=write --bs=4k --direct=0] write KiB/s 538565 cpu_s_per_GiB 1.051
+xfs rep 4 before [--rw=write --bs=4k --direct=0] write KiB/s 228154 cpu_s_per_GiB 2.860
+xfs rep 4 after [--rw=write --bs=4k --direct=0] write KiB/s 472552 cpu_s_per_GiB 1.203
+xfs rep 4 zc [--rw=write --bs=4k --direct=0] write KiB/s 463509 cpu_s_per_GiB 1.233
+xfs rep 4 pool [--rw=write --bs=1M --direct=1] write KiB/s 3802953 cpu_s_per_GiB 0.229
+xfs rep 4 before [--rw=write --bs=1M --direct=1] write KiB/s 3317698 cpu_s_per_GiB 0.242
+xfs rep 4 after [--rw=write --bs=1M --direct=1] write KiB/s 3827779 cpu_s_per_GiB 0.227
+xfs rep 4 zc [--rw=write --bs=1M --direct=1] write KiB/s 4764504 cpu_s_per_GiB 0.160
+xfs rep 4 pool [--rw=write --bs=1M --direct=0] write KiB/s 1896997 cpu_s_per_GiB 0.229
+xfs rep 4 before [--rw=write --bs=1M --direct=0] write KiB/s 1591154 cpu_s_per_GiB 0.254
+xfs rep 4 after [--rw=write --bs=1M --direct=0] write KiB/s 1900836 cpu_s_per_GiB 0.227
+xfs rep 4 zc [--rw=write --bs=1M --direct=0] write KiB/s 1963797 cpu_s_per_GiB 0.155
+xfs rep 5 pool [--rw=randwrite --bs=4k --direct=1] write KiB/s 448412 cpu_s_per_GiB 1.362
+xfs rep 5 before [--rw=randwrite --bs=4k --direct=1] write KiB/s 207536 cpu_s_per_GiB 3.245
+xfs rep 5 after [--rw=randwrite --bs=4k --direct=1] write KiB/s 458147 cpu_s_per_GiB 1.339
+xfs rep 5 zc [--rw=randwrite --bs=4k --direct=1] write KiB/s 403489 cpu_s_per_GiB 1.553
+xfs rep 5 pool [--rw=write --bs=4k --direct=0] write KiB/s 519786 cpu_s_per_GiB 1.094
+xfs rep 5 before [--rw=write --bs=4k --direct=0] write KiB/s 206925 cpu_s_per_GiB 3.154
+xfs rep 5 after [--rw=write --bs=4k --direct=0] write KiB/s 546586 cpu_s_per_GiB 1.036
+xfs rep 5 zc [--rw=write --bs=4k --direct=0] write KiB/s 484524 cpu_s_per_GiB 1.201
+xfs rep 5 pool [--rw=write --bs=1M --direct=1] write KiB/s 2423458 cpu_s_per_GiB 0.351
+xfs rep 5 before [--rw=write --bs=1M --direct=1] write KiB/s 3422120 cpu_s_per_GiB 0.241
+xfs rep 5 after [--rw=write --bs=1M --direct=1] write KiB/s 3623798 cpu_s_per_GiB 0.239
+xfs rep 5 zc [--rw=write --bs=1M --direct=1] write KiB/s 4723299 cpu_s_per_GiB 0.161
+xfs rep 5 pool [--rw=write --bs=1M --direct=0] write KiB/s 1676124 cpu_s_per_GiB 0.258
+xfs rep 5 before [--rw=write --bs=1M --direct=0] write KiB/s 1739085 cpu_s_per_GiB 0.238
+xfs rep 5 after [--rw=write --bs=1M --direct=0] write KiB/s 1467025 cpu_s_per_GiB 0.295
+xfs rep 5 zc [--rw=write --bs=1M --direct=0] write KiB/s 1927710 cpu_s_per_GiB 0.158
+=== xfs pool: io-wq punts per WRITE_FIXED during 4k direct random writes
+
+
+@punted: 0
+@write_fixed: 0
+=== xfs before: io-wq punts per WRITE_FIXED during 4k direct random writes
+
+
+@punted: 124183
+@write_fixed: 124183
+=== xfs after: io-wq punts per WRITE_FIXED during 4k direct random writes
+
+
+@punted: 0
+@write_fixed: 0
+=== xfs zc: io-wq punts per WRITE_FIXED during 4k direct random writes
+
+
+@punted: 2127
+@write_fixed: 198477
+xfs pool: 
+xfs before: bench_fs: 0 reads, 0 zero-copied; 2366997 zero-copied writes
+xfs after: bench_fs: 0 reads, 0 zero-copied; 0 zero-copied writes
+xfs zc: bench_fs: 0 reads, 0 zero-copied; 4780668 zero-copied writes
