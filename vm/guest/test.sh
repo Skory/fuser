@@ -13,7 +13,9 @@ failed=
 # laptop). Past it the step gets SIGTERM, 30 s later SIGKILL, and fails under its name instead
 # of holding the guest, and vm.lock, forever. STEP_TIMEOUT, if set, replaces every budget.
 step() {
-  name=$1 secs=${STEP_TIMEOUT:-$2}; shift 2
+  name=$1
+  case ${2-} in ''|*[!0-9]*) echo "test.sh: step '$name' has no timeout in seconds" >&2; exit 2 ;; esac
+  secs=${STEP_TIMEOUT:-$2}; shift 2
   echo "=== $name"
   start=$(date +%s)
   timeout -k 30 "$secs" "$@"
@@ -48,7 +50,7 @@ if [ "$pools" = Bufpool ]; then
   step "zero-copy reads and writes (zc_passthrough)" 900 /work/vm/guest/zc.sh
 fi
 # One reply read from several files, in every mode the kernel has
-step "read_from_extents (extents)" /work/vm/guest/extents.sh
+step "read_from_extents (extents)" 900 /work/vm/guest/extents.sh
 if [ "${PJDFS:-1}" != 0 ]; then
   step "pjdfstest over io_uring ($pools)" 2700 env PJDFS_MODE="$pools" /work/vm/guest/pjdfs.sh
   step "pjdfstest over io_uring (PerEntry)" 2700 env PJDFS_MODE=PerEntry \
