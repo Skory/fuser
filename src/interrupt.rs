@@ -215,6 +215,12 @@ impl InFlight {
         }
     }
 
+    /// The uniques of the requests that the event loop `index` tracks
+    #[cfg(all(test, feature = "io-uring", target_os = "linux"))]
+    pub(crate) fn tracked(&self, index: usize) -> Vec<u64> {
+        self.loops[index].requests.lock().keys().copied().collect()
+    }
+
     /// The requests of the event loop `index`, which the replies to tracked ones take them out of
     pub(crate) fn requests(&self, index: usize) -> &Arc<LoopRequests> {
         &self.loops[index]

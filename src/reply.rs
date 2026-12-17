@@ -121,7 +121,13 @@ impl ReplySender {
                 commit,
                 tracked: Some(tracked),
             },
-            other => other,
+            // A request's prototype is never tracked yet, and a test's answers nothing real
+            ReplySender::Tracked(_) => self,
+            #[cfg(test)]
+            ReplySender::Assert(_)
+            | ReplySender::Sync(_)
+            | ReplySender::Capture(_)
+            | ReplySender::Replies(_) => self,
         }
     }
 
@@ -131,7 +137,12 @@ impl ReplySender {
             ReplySender::Tracked(requests) => Some(requests),
             #[cfg(all(feature = "io-uring", target_os = "linux"))]
             ReplySender::Ring { tracked, .. } => tracked.as_deref(),
-            _ => None,
+            ReplySender::Channel(_) => None,
+            #[cfg(test)]
+            ReplySender::Assert(_)
+            | ReplySender::Sync(_)
+            | ReplySender::Capture(_)
+            | ReplySender::Replies(_) => None,
         }
     }
 

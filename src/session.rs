@@ -5238,6 +5238,236 @@ pub(crate) mod uring_test {
         }
     }
 
+    /// An event loop of a session that is not connected to a kernel, for requests that tests
+    /// hand to `handle_fetch` from made-up ring commits
+    fn unconnected_event_loop<FS: Filesystem>(fs: FS) -> SessionEventLoop<FS> {
+        let device = Arc::new(DevFuse::new(File::open("/dev/null").unwrap()));
+        let ch = Channel::new(device);
+        SessionEventLoop {
+            thread_name: "test".into(),
+            in_flight: Arc::new(InFlight::new([ch.sender()])),
+            index: 0,
+            ch,
+            filesystem: Arc::new(FilesystemHolder::new(fs)),
+            allowed: SessionACL::All,
+            session_owner: geteuid(),
+            negotiated: InitFlags::empty(),
+            kernel_capabilities: InitFlags::empty(),
+            kernel_abi: None,
+        }
+    }
+
+    /// Every way of answering a ring request takes it out of those its event loop tracks for
+    /// interrupts: `data()`, `fill()`, `read_from()` and a zero-copied write's `write_to()` and
+    /// `copy_to_write()`. One left in would never be let go of
+    #[test]
+    fn every_ring_answer_untracks_its_request() {
+        use std::sync::OnceLock;
+
+        use zerocopy::IntoBytes;
+
+        use crate::ZeroCopyWrite;
+        use crate::ll::fuse_abi::fuse_opcode;
+        use crate::ll::fuse_abi::fuse_read_in;
+        use crate::uring::fetch::SplitRequest;
+        use crate::uring::ring::test::fetched_header;
+        use crate::uring::ring::test::release;
+        use crate::uring::ring::test::zero_copied_write_commit;
+        use crate::uring::ring::test::zero_copy_queue_commit;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Answer {
+            Data,
+            Fill,
+            ReadFrom,
+            WriteTo,
+            CopyToWrite,
+        }
+        struct Answers {
+            answer: Answer,
+            in_flight: Arc<OnceLock<Arc<InFlight>>>,
+            /// What the session tracked while the handler ran
+            tracked: Arc<Mutex<Vec<u64>>>,
+        }
+        impl Answers {
+            fn record(&self) {
+                *self.tracked.lock() = self.in_flight.get().unwrap().tracked(0);
+            }
+        }
+        impl Filesystem for Answers {
+            fn zero_copy_writes(&self) -> bool {
+                true
+            }
+            fn read(
+                &self,
+                _req: &Request,
+                _ino: INodeNo,
+                _fh: FileHandle,
+                _offset: u64,
+                _size: u32,
+                _flags: crate::OpenFlags,
+                _lock_owner: Option<crate::LockOwner>,
+                reply: ReplyData,
+            ) {
+                self.record();
+                match self.answer {
+                    Answer::Data => reply.data(b"abc"),
+                    Answer::Fill => reply.fill(3, |buf| {
+                        buf.copy_from_slice(b"abc");
+                        Ok(3)
+                    }),
+                    Answer::ReadFrom => reply.read_from(File::open("/dev/zero").unwrap(), 0, 3),
+                    Answer::WriteTo | Answer::CopyToWrite => unreachable!(),
+                }
+            }
+            fn write(
+                &self,
+                _req: &Request,
+                _ino: INodeNo,
+                _fh: FileHandle,
+                _offset: u64,
+                _data: &[u8],
+                _write_flags: crate::WriteFlags,
+                _flags: crate::OpenFlags,
+                _lock_owner: Option<crate::LockOwner>,
+                reply: ReplyWrite,
+            ) {
+                reply.error(Errno::EROFS);
+            }
+            fn write_zero_copy(
+                &self,
+                _req: &Request,
+                _ino: INodeNo,
+                _fh: FileHandle,
+                offset: u64,
+                data: ZeroCopyWrite,
+                _write_flags: crate::WriteFlags,
+                _flags: crate::OpenFlags,
+                _lock_owner: Option<crate::LockOwner>,
+                reply: ReplyWrite,
+            ) {
+                self.record();
+                match self.answer {
+                    Answer::WriteTo => {
+                        data.write_to(File::open("/dev/null").unwrap(), offset, reply)
+                    }
+                    Answer::CopyToWrite => data.copy_to_write(reply),
+                    Answer::Data | Answer::Fill | Answer::ReadFrom => unreachable!(),
+                }
+            }
+        }
+
+        const UNIQUE: u64 = 11;
+        for answer in [
+            Answer::Data,
+            Answer::Fill,
+            Answer::ReadFrom,
+            Answer::WriteTo,
+            Answer::CopyToWrite,
+        ] {
+            let in_flight = Arc::new(OnceLock::new());
+            let tracked = Arc::new(Mutex::new(Vec::new()));
+            let se = unconnected_event_loop(Answers {
+                answer,
+                in_flight: in_flight.clone(),
+                tracked: tracked.clone(),
+            });
+            in_flight.set(se.in_flight.clone()).unwrap();
+            let (commit, zero_copy_write) = match answer {
+                Answer::Data | Answer::Fill | Answer::ReadFrom => {
+                    let read_in = fuse_read_in {
+                        fh: 1,
+                        offset: 0,
+                        size: 3,
+                        read_flags: 0,
+                        lock_owner: 0,
+                        flags: libc::O_RDONLY,
+                        padding: 0,
+                    };
+                    let opcode = fuse_opcode::FUSE_READ as u32;
+                    (
+                        zero_copy_queue_commit(UNIQUE, opcode, read_in.as_bytes()),
+                        None,
+                    )
+                }
+                Answer::WriteTo | Answer::CopyToWrite => {
+                    (zero_copied_write_commit(UNIQUE, 0, 3000), Some(3000))
+                }
+            };
+            let header = fetched_header(&commit);
+            let request = SplitRequest {
+                in_out: &header.in_out,
+                op_in: &header.op_in,
+                payload: &[],
+                zero_copy_write,
+            };
+            se.handle_fetch(commit.clone(), request);
+            release(&commit);
+            assert_eq!(
+                *tracked.lock(),
+                [UNIQUE],
+                "{answer:?}: tracked while handled"
+            );
+            assert!(
+                se.in_flight.tracked(0).is_empty(),
+                "{answer:?}: still tracked once answered"
+            );
+        }
+    }
+
+    /// A DESTROY fetched over a ring is answered once `destroy()` returned, as over `/dev/fuse`:
+    /// the kernel completes the unmount once it has the reply
+    #[test]
+    fn a_ring_destroy_is_answered_after_destroy() {
+        use std::sync::OnceLock;
+
+        use crate::ll::fuse_abi::fuse_opcode;
+        use crate::uring::fetch::SplitRequest;
+        use crate::uring::ring::RingCommit;
+        use crate::uring::ring::test::entry_state;
+        use crate::uring::ring::test::fetched_header;
+        use crate::uring::ring::test::release;
+        use crate::uring::ring::test::zero_copy_queue_commit;
+
+        struct Destroyed {
+            commit: Arc<OnceLock<RingCommit>>,
+            /// The state of the DESTROY's entry as `destroy()` ran
+            seen: Arc<Mutex<Option<&'static str>>>,
+        }
+        impl Filesystem for Destroyed {
+            fn destroy(&self) {
+                if let Some(commit) = self.commit.get() {
+                    *self.seen.lock() = Some(entry_state(commit));
+                }
+            }
+        }
+
+        let commit = zero_copy_queue_commit(13, fuse_opcode::FUSE_DESTROY as u32, &[]);
+        let slot = Arc::new(OnceLock::new());
+        let seen = Arc::new(Mutex::new(None));
+        let se = unconnected_event_loop(Destroyed {
+            commit: slot.clone(),
+            seen: seen.clone(),
+        });
+        slot.set(commit.clone()).unwrap();
+        let header = fetched_header(&commit);
+        let request = SplitRequest {
+            in_out: &header.in_out,
+            op_in: &header.op_in,
+            payload: &[],
+            zero_copy_write: None,
+        };
+        se.handle_fetch(commit.clone(), request);
+        let after = entry_state(&commit);
+        release(&commit);
+        assert_eq!(
+            *seen.lock(),
+            Some("Dispatched"),
+            "not answered during destroy()"
+        );
+        assert_eq!(after, "Pending", "answered after destroy()");
+    }
+
     /// Writes over rings in whichever mode the kernel and the caller's privileges give, and as
     /// root with `io_uring_zero_copy` zero-copied: every WRITE reaches `write_zero_copy`, whose
     /// `write_to` puts the pages in the file, or whose default bounces them to `write`; a
