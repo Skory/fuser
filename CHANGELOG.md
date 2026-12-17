@@ -157,6 +157,10 @@ New features:
   server's memory falls back after a burst of large requests; the next request faults them in
   again. `None` keeps them. Rings whose buffers are registered with the kernel (registered
   buffer pools, zero-copy queues) keep theirs. The examples take `--io-uring-idle-release-ms`
+* The `zc_passthrough` and `async_zc_passthrough` examples take `--direct-io`, which answers
+  `O_DIRECT` opens with `FOPEN_DIRECT_IO | FOPEN_PARALLEL_DIRECT_WRITES`. Without it the kernel
+  sends one `O_DIRECT` write to a file at a time, so several writers of one file run no faster
+  than one
 
 Bug fixes:
 * Export the argument type of `Filesystem::batch_forget()`, so that it can be implemented outside

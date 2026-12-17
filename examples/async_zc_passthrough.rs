@@ -122,6 +122,11 @@ mod linux {
         /// Let the kernel cache writes (`FUSE_WRITEBACK_CACHE`)
         #[clap(long)]
         writeback: bool,
+        /// Open O_DIRECT files with `FOPEN_DIRECT_IO | FOPEN_PARALLEL_DIRECT_WRITES`, as
+        /// libfuse's passthrough_hp and bench_fs --cached do, so the kernel sends their reads
+        /// and writes as they come and runs concurrent direct writes to one file in parallel
+        #[clap(long)]
+        direct_io: bool,
         /// Largest request the kernel may send, in bytes
         #[clap(long)]
         max_write: Option<u32>,
@@ -159,6 +164,7 @@ mod linux {
         bounce_writes: bool,
         zero_copy_writes: bool,
         writeback: bool,
+        direct_io: bool,
         max_write: Option<u32>,
         counts: Counts,
     }
@@ -226,6 +232,7 @@ mod linux {
                 bounce_writes: args.bounce_writes,
                 zero_copy_writes: !args.no_zero_copy_writes,
                 writeback: args.writeback,
+                direct_io: args.direct_io,
                 max_write: args.max_write,
                 counts: Counts::default(),
             })
@@ -300,6 +307,17 @@ mod linux {
                     nlookup: 1,
                 });
             Ok(EntryResponse::new(TTL, TTL, self.attr(&st), Generation(0)))
+        }
+
+        /// What an open with the kernel's `flags` is answered: zero-copy, kept only on
+        /// zero-copy queues (the session drops it everywhere else), and with `--direct-io`
+        /// direct I/O with parallel writes for an `O_DIRECT` open.
+        fn open_flags(&self, flags: i32) -> FopenFlags {
+            if self.direct_io && flags & libc::O_DIRECT != 0 {
+                ZERO_COPY | FopenFlags::FOPEN_DIRECT_IO | FopenFlags::FOPEN_PARALLEL_DIRECT_WRITES
+            } else {
+                ZERO_COPY
+            }
         }
 
         /// The flags a backing file is opened with for the kernel's `flags`: no creation flags,
@@ -494,7 +512,7 @@ mod linux {
             )
             .map_err(errno)?;
             let entry = self.lookup_at(parent, name)?;
-            let opened = OpenResponse::new(self.add_file(file), ZERO_COPY);
+            let opened = OpenResponse::new(self.add_file(file), self.open_flags(flags.0));
             Ok((entry, opened))
         }
 
@@ -530,7 +548,7 @@ mod linux {
                 Mode::empty(),
             )
             .map_err(errno)?;
-            Ok(OpenResponse::new(self.add_file(file), ZERO_COPY))
+            Ok(OpenResponse::new(self.add_file(file), self.open_flags(flags.0)))
         }
 
         async fn release(
