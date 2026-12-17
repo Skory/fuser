@@ -4354,6 +4354,8 @@ pub(crate) mod uring_test {
         fills: Arc<AtomicUsize>,
         /// `init` negotiates `FUSE_ABORT_ERROR`
         abort_error: bool,
+        /// `init` fails with an error of this kind, which has no OS errno
+        init_error: Option<io::ErrorKind>,
         /// `read` of `hello.txt` was dispatched
         hello_read: Option<mpsc::Sender<Instant>>,
         /// `read` of `other.txt` was dispatched
@@ -4424,6 +4426,9 @@ pub(crate) mod uring_test {
 
     impl Filesystem for RingFs {
         fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> io::Result<()> {
+            if let Some(kind) = self.init_error {
+                return Err(io::Error::new(kind, "deliberate init failure"));
+            }
             if self.abort_error {
                 let _ = config.add_capabilities(InitFlags::FUSE_ABORT_ERROR);
             }
@@ -6631,6 +6636,16 @@ pub(crate) mod uring_test {
         close_peer: bool,
         config: Config,
     ) -> (io::Result<Session<RingFs>>, OwnedFd) {
+        from_fd_over_socketpair_with(RingFs::default(), flags, close_peer, config)
+    }
+
+    /// `from_fd_over_socketpair` serving `fs`
+    fn from_fd_over_socketpair_with(
+        fs: RingFs,
+        flags: InitFlags,
+        close_peer: bool,
+        config: Config,
+    ) -> (io::Result<Session<RingFs>>, OwnedFd) {
         use zerocopy::IntoBytes;
 
         use crate::ll::fuse_abi::fuse_in_header;
@@ -6667,9 +6682,43 @@ pub(crate) mod uring_test {
             kernel
         };
         (
-            Session::from_fd(RingFs::default(), daemon, SessionACL::Owner, config),
+            Session::from_fd(fs, daemon, SessionACL::Owner, config),
             kernel,
         )
+    }
+
+    /// A failed `init` answers INIT with the errno of its error's kind, and `Session::from_fd`
+    /// returns that error
+    #[test]
+    fn a_failed_init_answers_with_the_errno_of_its_cause() {
+        let _serial = serial();
+        for (kind, errno) in [
+            (io::ErrorKind::InvalidInput, libc::EINVAL),
+            (io::ErrorKind::PermissionDenied, libc::EACCES),
+            (io::ErrorKind::OutOfMemory, libc::ENOMEM),
+            (io::ErrorKind::Other, libc::EIO),
+        ] {
+            let fs = RingFs {
+                init_error: Some(kind),
+                ..RingFs::default()
+            };
+            let (session, kernel) = from_fd_over_socketpair_with(
+                fs,
+                InitFlags::FUSE_ASYNC_READ,
+                false,
+                Config::default(),
+            );
+            let Err(err) = session else {
+                panic!("{kind:?}: the session started");
+            };
+            assert_eq!(err.kind(), kind);
+            assert_eq!(err.to_string(), "deliberate init failure");
+            let mut reply = [0u8; 64];
+            let n = nix::unistd::read(&kernel, &mut reply).unwrap();
+            assert_eq!(n, 16, "{kind:?}: an error reply is a bare fuse_out_header");
+            let error = i32::from_ne_bytes(reply[4..8].try_into().unwrap());
+            assert_eq!(error, -errno, "{kind:?}");
+        }
     }
 
     #[test]
