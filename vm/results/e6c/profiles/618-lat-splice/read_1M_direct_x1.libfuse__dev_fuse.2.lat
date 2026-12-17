@@ -1,0 +1,48 @@
+@entered[276]: 281267898690
+@entered[350]: 281271446062
+@entered[278]: 281273911750
+@entered[351]: 281278682987
+@left[276]: 281267878760
+@left[350]: 281271438500
+@left[278]: 281273905851
+@left[351]: 281278679682
+@nr[350]: 275
+@nr[278]: 275
+@nr[276]: 275
+@nr[351]: 275
+@off[276]: 6008363
+@out_at[350]: 281271456778
+@out_at[278]: 281273922906
+@out_at[276]: 281273931379
+@out_at[351]: 281278694844
+@sys_n[server, 257]: 8
+@sys_n[server, 3]: 8
+@sys_n[server, 262]: 19
+@sys_n[server, 20]: 23
+@sys_n[server, 278]: 1024
+@sys_n[server, 0]: 1047
+@sys_n[server, 275]: 3091
+@sys_ns[server, 3]: 62182
+@sys_ns[server, 262]: 97544
+@sys_ns[server, 257]: 1570597
+@sys_ns[server, 20]: 6034545
+@sys_ns[server, 278]: 6415977
+@sys_ns[server, 0]: 7165360
+@sys_ns[server, 275]: 9162880086
+@sys_off_ns[server, 3]: 0
+@sys_off_ns[server, 20]: 0
+@sys_off_ns[server, 262]: 0
+@sys_off_ns[server, 0]: 0
+@sys_off_ns[server, 257]: 9645
+@sys_off_ns[server, 278]: 1464967
+@sys_off_ns[server, 275]: 8508615453
+@user_ns[server]: 49048745
+@wakeups[tokio-rt-worker, 3]: 1
+@wakeups[fio, 3]: 31
+@wakeups[fio, 0]: 59
+@wakeups[fio, 2]: 66
+@wakeups[fio, 1]: 76
+@wakeups[swapper/3, 3]: 91
+@wakeups[swapper/2, 2]: 172
+@wakeups[swapper/0, 0]: 188
+@wakeups[swapper/1, 1]: 316

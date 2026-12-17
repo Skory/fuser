@@ -1,0 +1,47 @@
+@entered[278]: 69102459285
+@entered[276]: 69102839526
+@entered[351]: 69103806206
+@entered[350]: 69104535330
+@left[278]: 69102453687
+@left[276]: 69102833196
+@left[351]: 69103801249
+@left[350]: 69104533937
+@nr[350]: 275
+@nr[276]: 275
+@nr[351]: 275
+@nr[278]: 275
+@out_at[278]: 69102469180
+@out_at[276]: 69102850412
+@out_at[351]: 69103815891
+@out_at[350]: 69104541809
+@sys_n[server, 3]: 8
+@sys_n[server, 257]: 8
+@sys_n[server, 262]: 19
+@sys_n[server, 20]: 23
+@sys_n[server, 278]: 1024
+@sys_n[server, 0]: 1047
+@sys_n[server, 275]: 3091
+@sys_ns[server, 3]: 40660
+@sys_ns[server, 262]: 84286
+@sys_ns[server, 257]: 1566401
+@sys_ns[server, 278]: 4808843
+@sys_ns[server, 0]: 5578740
+@sys_ns[server, 20]: 8099929
+@sys_ns[server, 275]: 6512666689
+@sys_off_ns[server, 262]: 0
+@sys_off_ns[server, 20]: 0
+@sys_off_ns[server, 278]: 0
+@sys_off_ns[server, 0]: 0
+@sys_off_ns[server, 3]: 0
+@sys_off_ns[server, 257]: 1256515
+@sys_off_ns[server, 275]: 5969707499
+@user_ns[server]: 32331264
+@wakeups[passthrough_hp, 2]: 1
+@wakeups[fio, 2]: 28
+@wakeups[fio, 3]: 29
+@wakeups[fio, 1]: 30
+@wakeups[fio, 0]: 35
+@wakeups[swapper/3, 3]: 183
+@wakeups[swapper/1, 1]: 197
+@wakeups[swapper/0, 0]: 252
+@wakeups[swapper/2, 2]: 287

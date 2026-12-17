@@ -1,0 +1,13 @@
+@alloc[calloc]: 1024
+@alloc[free]: 1024
+@alloc_bytes[calloc]: 1073741824
+@faults: 1034
+@iowq: 0
+@switches: 1039
+@syscalls[10]: 4
+@syscalls[17]: 1024
+@syscalls[20]: 1039
+@syscalls[0]: 1039
+@task_add: 0
+
+

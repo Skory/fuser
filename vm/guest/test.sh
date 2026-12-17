@@ -1,7 +1,8 @@
 #!/bin/sh
 # Guest side of `make vm_test`: the io_uring smoke test, the library tests of
-# `cargo test --features io-uring`, `fuser-tests linux-io-uring` and `simple`, the zero-copy
-# read checks (zc.sh), and pjdfstest over io_uring, all as root. Prints a PASS/FAIL line per step and fails if any step did.
+# `cargo test --features io-uring`, `fuser-tests linux-io-uring` and `simple`, spliced reads
+# over /dev/fuse (splice_check.sh), the zero-copy read checks (zc.sh), and pjdfstest over
+# io_uring, all as root. Prints a PASS/FAIL line per step and fails if any step did.
 set -u
 target=/work/target/vm
 export FUSER_TESTS_IN_DOCKER=true FUSER_TESTS_PREBUILT=$target
@@ -31,6 +32,7 @@ while read -r exe; do
 done < "$target/tests.list"
 step "fuser-tests linux-io-uring" "$target/release/fuser-tests" linux-io-uring
 step "fuser-tests simple" "$target/release/fuser-tests" simple
+step "spliced reads over /dev/fuse" /work/vm/guest/splice_check.sh
 # Buffer pools exist from Linux 7.3 (FUSE 7.46); the session uses them by default
 pools=$(uname -r | awk -F. '{ print ($1 > 7 || ($1 == 7 && $2 >= 3)) ? "Bufpool" : "PerEntry" }')
 # The library's session tests again, with every session's pools registered as fixed buffers
