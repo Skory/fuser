@@ -74,3 +74,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends libnuma-dev \
 # mkfs.ext4 for the benchmark disks the guest formats (vm/guest/bench.sh BENCH_FS=ext4)
 RUN apt-get update && apt-get install -y --no-install-recommends e2fsprogs \
     && rm -rf /var/lib/apt/lists/*
+
+# Profilers for the E6c root-causing (vm/guest/profile.sh): perf (Debian's, which reads newer
+# kernels' perf_event ABI) and FlameGraph's folding and SVG scripts at a fixed revision.
+ARG FLAMEGRAPH_REV=41fee1f99f9276008b7cd112fca19dc3ea84ac32
+RUN apt-get update && apt-get install -y --no-install-recommends linux-perf ltrace \
+    && rm -rf /var/lib/apt/lists/* \
+    && git clone https://github.com/brendangregg/FlameGraph /opt/FlameGraph \
+    && cd /opt/FlameGraph && git checkout "$FLAMEGRAPH_REV"

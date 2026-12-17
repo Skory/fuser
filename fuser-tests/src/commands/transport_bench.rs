@@ -98,6 +98,18 @@ pub(crate) struct TransportBenchArgs {
     /// CPUs for the filesystem processes, in taskset -c syntax
     #[arg(long)]
     server_cpus: Option<String>,
+    /// Program run as `PROG start LABEL PID` before each run and `PROG stop LABEL PID` after
+    /// it, PID the run's filesystem, e.g. to profile it (vm/guest/profile.sh). Its runs pay
+    /// for whatever it does, so they are for profiles, not for the rate tables
+    #[arg(long)]
+    around: Option<PathBuf>,
+    /// Another bench_fs build, e.g. of the commit before a change, for before/after runs in one
+    /// guest: `--alt-transports` mounts it next to `--transports`, as columns named "... (B)"
+    #[arg(long, requires = "alt_transports")]
+    alt_bench_fs: Option<PathBuf>,
+    /// The bench_fs transports to mount with `--alt-bench-fs` too
+    #[arg(long, value_delimiter = ',', requires = "alt_bench_fs")]
+    alt_transports: Vec<Transport>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -114,6 +126,12 @@ pub(crate) enum Transport {
     /// bench_fs over FUSE-over-io_uring zero-copy queues (--io-uring-zero-copy, Linux 7.3 as
     /// root): reads of the backing file go straight into the reader's pages
     UringZc,
+    /// libfuse passthrough_hp on /dev/fuse with its defaults: `--num-threads` and `--clone-fd`
+    /// as bench_fs, splice for request reads, read replies and writes
+    LibfuseDev,
+    /// libfuse passthrough_hp on /dev/fuse with `--nosplice`: read(2) and writev(2) only, as
+    /// bench_fs on /dev/fuse
+    LibfuseDevNosplice,
     /// libfuse passthrough_hp over io_uring, a payload buffer per ring entry
     LibfuseUring,
     /// libfuse passthrough_hp over io_uring with kernel buffer pools (Linux 7.3+)
@@ -137,6 +155,8 @@ impl Transport {
             Transport::UringEntry => "io_uring entry",
             Transport::UringReg => "io_uring reg",
             Transport::UringZc => "io_uring zc",
+            Transport::LibfuseDev => "libfuse /dev/fuse",
+            Transport::LibfuseDevNosplice => "libfuse nosplice",
             Transport::LibfuseUring => "libfuse io_uring",
             Transport::LibfuseBufpool => "libfuse bufpool",
             Transport::LibfuseZc => "libfuse zc",
@@ -146,12 +166,19 @@ impl Transport {
     fn is_libfuse(self) -> bool {
         matches!(
             self,
-            Transport::LibfuseUring | Transport::LibfuseBufpool | Transport::LibfuseZc
+            Transport::LibfuseDev
+                | Transport::LibfuseDevNosplice
+                | Transport::LibfuseUring
+                | Transport::LibfuseBufpool
+                | Transport::LibfuseZc
         )
     }
 
     fn uses_ring(self) -> bool {
-        self != Transport::Dev
+        !matches!(
+            self,
+            Transport::Dev | Transport::LibfuseDev | Transport::LibfuseDevNosplice
+        )
     }
 }
 
@@ -831,32 +858,47 @@ fn williams_orders(n: usize) -> Vec<Vec<usize>> {
     rows
 }
 
+/// The row of `williams_orders` that workload `w` runs in at repetition `rep`: consecutive
+/// repetitions of a workload take consecutive rows, so each workload goes through every row,
+/// whatever the number of workloads.
+fn order_row(rep: u32, w: usize, rows: usize) -> usize {
+    (rep as usize + w) % rows
+}
+
 /// Runs every workload on every target `reps` times. Within a repetition each workload runs on
 /// all targets back to back, in the orders of a balanced Latin square taken in turn over the
-/// repetitions and workloads (`williams_orders`).
+/// repetitions (`williams_orders`, `order_row`).
 fn run_interleaved(
     targets: &[Target],
     workloads: &[Workload],
     names: &[&str],
     reps: u32,
     cache: BackingCache,
+    around: Option<&Path>,
 ) -> anyhow::Result<Vec<Run>> {
     let orders = williams_orders(targets.len());
     let mut runs = Vec::new();
     for rep in 0..reps {
         for (w, workload) in workloads.iter().enumerate() {
-            let order = &orders[(rep as usize * workloads.len() + w) % orders.len()];
+            let order = &orders[order_row(rep, w, orders.len())];
             for &t in order {
                 let target = &targets[t];
                 let guest_load1 = load1()?;
                 let cpu_before = CpuTimes::now()?;
                 let server_before = process_cpu_secs(target.pid)?;
                 let live_before = live_threads_cpu_secs(target.pid)?;
+                let label = run_label(&workload.name(), names[t], rep);
+                if let Some(around) = around {
+                    run_around(around, "start", &label, target.pid)?;
+                }
                 let start_ms = unix_ms();
                 let (rate, work) = workload.run(&target.data, cache).with_context(|| {
                     format!("workload '{}' failed on {}", workload.name(), names[t])
                 })?;
                 let end_ms = unix_ms();
+                if let Some(around) = around {
+                    run_around(around, "stop", &label, target.pid)?;
+                }
                 let server_secs = process_cpu_secs(target.pid)? - server_before;
                 let live_secs = live_threads_cpu_secs(target.pid)? - live_before;
                 let server_rss = process_rss(target.pid)?;
@@ -887,6 +929,28 @@ fn run_interleaved(
         }
     }
     Ok(runs)
+}
+
+/// A file-name-safe name of one run, e.g. `read_1M_direct_x1.libfuse_bufpool.0`.
+fn run_label(workload: &str, transport: &str, rep: u32) -> String {
+    let safe = |s: &str| -> String {
+        s.chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect()
+    };
+    format!("{}.{}.{rep}", safe(workload), safe(transport))
+}
+
+/// Runs `--around`'s program, which must succeed.
+fn run_around(program: &Path, phase: &str, label: &str, pid: u32) -> anyhow::Result<()> {
+    let status = std::process::Command::new(program)
+        .args([phase, label, &pid.to_string()])
+        .status()
+        .with_context(|| format!("Failed to run {}", program.display()))?;
+    if !status.success() {
+        bail!("{} {phase} {label} {pid}: {status}", program.display());
+    }
+    Ok(())
 }
 
 /// Host load over one run: the mean of the host samples inside it.
@@ -947,6 +1011,7 @@ fn host_load_during(samples: &[(u64, HostLoad)], start_ms: u64, end_ms: u64) -> 
 /// How to start the filesystems, apart from the transport.
 struct Servers<'a> {
     bench_fs: &'a Path,
+    alt_bench_fs: Option<&'a Path>,
     passthrough_hp: PathBuf,
     passthrough_hp_zc: PathBuf,
     backing_direct: bool,
@@ -959,10 +1024,12 @@ struct Servers<'a> {
 }
 
 impl Servers<'_> {
-    fn command(&self, transport: Transport, mount_path: &str) -> anyhow::Result<Command> {
+    fn command(&self, arm: Arm, mount_path: &str) -> anyhow::Result<Command> {
+        let Arm { transport, alt } = arm;
         let exe = match transport {
             Transport::LibfuseZc => self.passthrough_hp_zc.as_path(),
             _ if transport.is_libfuse() => self.passthrough_hp.as_path(),
+            _ if alt => self.alt_bench_fs.context("no --alt-bench-fs")?,
             _ => self.bench_fs,
         };
         let mut command = match self.cpus {
@@ -987,6 +1054,19 @@ impl Servers<'_> {
             }
             if let Some(max_write) = self.max_write {
                 command.arg(format!("--max-write={max_write}"));
+            }
+            if !transport.uses_ring() {
+                // bench_fs's readers on /dev/fuse: n_threads, each on its own cloned fd
+                command.arg(format!("--num-threads={}", self.n_threads));
+                if self.n_threads > 1 {
+                    command.arg("--clone-fd");
+                }
+                if transport == Transport::LibfuseDevNosplice {
+                    command.arg("--nosplice");
+                }
+                command.arg(backing_dir).arg(mount_path);
+                command.env("FUSE_INIT_STATUS", "1");
+                return Ok(command);
             }
             command.args(["-o", "io_uring"]);
             match transport {
@@ -1098,6 +1178,12 @@ impl Mount {
                 0 => bail!("the libfuse zero-copy draft registered no buffers:\n{log}"),
                 _ => Ok(()),
             },
+            Transport::LibfuseDev | Transport::LibfuseDevNosplice
+                if log.contains("io_uring=on") =>
+            {
+                bail!("passthrough_hp is on io_uring:\n{log}")
+            }
+            Transport::LibfuseDev | Transport::LibfuseDevNosplice => Ok(()),
             _ if !log.contains("io_uring=on") => {
                 bail!("passthrough_hp is not on io_uring:\n{log}")
             }
@@ -1126,11 +1212,30 @@ fn registered_buffers(pid: u32) -> anyhow::Result<u64> {
     Ok(total)
 }
 
-async fn mount(servers: &Servers<'_>, transport: Transport) -> anyhow::Result<Mount> {
+/// One column: a transport, served by `--alt-bench-fs` when `alt`.
+#[derive(Clone, Copy)]
+struct Arm {
+    transport: Transport,
+    alt: bool,
+}
+
+impl Arm {
+    fn name(self) -> &'static str {
+        if self.alt {
+            // A handful per process, alive until it exits
+            String::leak(format!("{} (B)", self.transport.name()))
+        } else {
+            self.transport.name()
+        }
+    }
+}
+
+async fn mount(servers: &Servers<'_>, arm: Arm) -> anyhow::Result<Mount> {
+    let transport = arm.transport;
     let dir = CanonicalTempDir::new()?;
     let log = NamedTempFile::new().context("Failed to create log file")?;
     let mount_path = dir.path().to_str().context("Mount path is not UTF-8")?;
-    let mut command = servers.command(transport, mount_path)?;
+    let mut command = servers.command(arm, mount_path)?;
     let child = command
         .env(Fusermount::ENV_VAR, Fusermount::False.as_path())
         .stdout(Stdio::from(log.reopen()?))
@@ -1162,7 +1267,7 @@ async fn mount(servers: &Servers<'_>, transport: Transport) -> anyhow::Result<Mo
     };
     ready
         .await
-        .with_context(|| format!("{} log:\n{}", transport.name(), mount.log()))?;
+        .with_context(|| format!("{} log:\n{}", arm.name(), mount.log()))?;
     Ok(mount)
 }
 
@@ -1184,10 +1289,24 @@ pub(crate) async fn run_transport_bench(args: TransportBenchArgs) -> anyhow::Res
         host_load,
         client_cpus,
         server_cpus,
+        around,
+        alt_bench_fs,
+        mut alt_transports,
     } = args;
-    if transports.iter().any(|t| t.uses_ring()) && !uring_enabled().await {
+    if let Some(libfuse) = alt_transports.iter().find(|t| t.is_libfuse()) {
+        bail!(
+            "--alt-transports takes bench_fs transports, not {}",
+            libfuse.name()
+        );
+    }
+    let any_ring = transports
+        .iter()
+        .chain(&alt_transports)
+        .any(|t| t.uses_ring());
+    if any_ring && !uring_enabled().await {
         eprintln!("note: {ENABLE_URING} is not Y, skipping the io_uring transports");
         transports.retain(|transport| !transport.uses_ring());
+        alt_transports.retain(|transport| !transport.uses_ring());
     }
     if transports.is_empty() {
         bail!("No transport to measure");
@@ -1225,6 +1344,7 @@ pub(crate) async fn run_transport_bench(args: TransportBenchArgs) -> anyhow::Res
     }
     let servers = Servers {
         bench_fs: &bench_fs,
+        alt_bench_fs: alt_bench_fs.as_deref(),
         passthrough_hp: libfuse_build.join("example/passthrough_hp"),
         passthrough_hp_zc: libfuse_zc_build.join("example/passthrough_hp"),
         backing_direct,
@@ -1236,10 +1356,21 @@ pub(crate) async fn run_transport_bench(args: TransportBenchArgs) -> anyhow::Res
         max_write,
     };
 
+    let arms: Vec<Arm> = transports
+        .iter()
+        .map(|&transport| Arm {
+            transport,
+            alt: false,
+        })
+        .chain(alt_transports.iter().map(|&transport| Arm {
+            transport,
+            alt: true,
+        }))
+        .collect();
     let mut mounts = Vec::new();
-    for transport in &transports {
-        eprintln!("mounting {}", transport.name());
-        mounts.push(mount(&servers, *transport).await?);
+    for &arm in &arms {
+        eprintln!("mounting {}", arm.name());
+        mounts.push(mount(&servers, arm).await?);
     }
     let mut workloads = match suite {
         Suite::Classic => classic_workloads(),
@@ -1270,12 +1401,19 @@ pub(crate) async fn run_transport_bench(args: TransportBenchArgs) -> anyhow::Res
             pid: mount.pid,
         })
         .collect();
-    let names: Vec<&'static str> = transports.iter().map(|t| t.name()).collect();
+    let names: Vec<&'static str> = arms.iter().map(|arm| arm.name()).collect();
     let mut runs = {
         let workloads = workloads.clone();
         let names = names.clone();
         tokio::task::spawn_blocking(move || {
-            run_interleaved(&targets, &workloads, &names, reps, backing_cache)
+            run_interleaved(
+                &targets,
+                &workloads,
+                &names,
+                reps,
+                backing_cache,
+                around.as_deref(),
+            )
         })
         .await
         .context("workload thread panicked")??
@@ -1499,6 +1637,26 @@ mod tests {
         let nearest = host_load_during(&samples, 8_700, 8_800).unwrap();
         assert_eq!(nearest.busy, 50.0);
         assert!(host_load_during(&samples, 20_000, 20_100).is_none());
+    }
+
+    /// A rotation by `rep * workloads + w` gave a workload the same row in every repetition
+    /// whenever the number of workloads was a multiple of the number of rows
+    #[test]
+    fn every_workload_goes_through_every_order() {
+        for rows in 1..=16 {
+            for workloads in 1..=20 {
+                for w in 0..workloads {
+                    let mut seen: Vec<usize> =
+                        (0..rows as u32).map(|rep| order_row(rep, w, rows)).collect();
+                    seen.sort_unstable();
+                    assert_eq!(
+                        seen,
+                        (0..rows).collect::<Vec<_>>(),
+                        "rows={rows} workloads={workloads} w={w}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
