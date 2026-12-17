@@ -541,7 +541,7 @@ impl ReplyData {
 
     /// Whether the kernel handed this request the reader's own pages (a zero-copy session,
     /// `Config::io_uring_zero_copy`, reading a file opened with
-    /// [`FOPEN_IO_URING_ZERO_COPY`](crate::FopenFlags::FOPEN_IO_URING_ZERO_COPY)).
+    /// `FOPEN_IO_URING_ZERO_COPY`).
     ///
     /// Such a request has no reply buffer: [`read_from`](Self::read_from) fills the pages
     /// from a file without a copy in userspace, while `data()` and `fill()` still work but
@@ -876,7 +876,7 @@ impl ReplyWrite {
 
 /// The data of a zero-copied WRITE: the writer's pages, which the kernel put in the session's
 /// io_uring (`Config::io_uring_zero_copy`, a file opened with
-/// [`FOPEN_IO_URING_ZERO_COPY`](crate::FopenFlags::FOPEN_IO_URING_ZERO_COPY)).
+/// `FOPEN_IO_URING_ZERO_COPY`).
 ///
 /// The bytes cannot be read here; only an io_uring operation reaches them. Use them up with
 /// [`write_to`](Self::write_to), which writes them to a file with no copy in userspace, or

@@ -1105,7 +1105,7 @@ pub trait Filesystem: Send + Sync + 'static {
     }
 
     /// Whether files open for writing keep
-    /// [`FopenFlags::FOPEN_IO_URING_ZERO_COPY`], so that their WRITEs arrive zero-copied at
+    /// `FopenFlags::FOPEN_IO_URING_ZERO_COPY`, so that their WRITEs arrive zero-copied at
     /// [`write_zero_copy`](Self::write_zero_copy). Asked on every open and create; files open
     /// read-only keep the flag either way, since zero-copied reads cost nothing extra.
     ///
@@ -1113,7 +1113,7 @@ pub trait Filesystem: Send + Sync + 'static {
     /// default `write_zero_copy` copies each WRITE's pages through a bounce file before calling
     /// [`write`](Self::write), which is slower than a copied WRITE (0.4x at 4 KiB). Even with
     /// `write_to`, a backing file whose buffered writes io_uring cannot do inline (ext4, tmpfs:
-    /// see [`uring::buffered_writes_stay_inline`]) gains only on large writes.
+    /// see `fuser::uring::buffered_writes_stay_inline`) gains only on large writes.
     /// The default is false: writable files have the flag dropped, and their WRITEs are copied.
     ///
     /// The flag belongs to the open file, not to each request, so a filesystem that returns
@@ -1125,7 +1125,7 @@ pub trait Filesystem: Send + Sync + 'static {
     }
 
     /// Write data that the kernel handed over zero-copied: a WRITE on a file whose open reply
-    /// set [`FopenFlags::FOPEN_IO_URING_ZERO_COPY`], in a session with zero-copy queues
+    /// set `FopenFlags::FOPEN_IO_URING_ZERO_COPY`, in a session with zero-copy queues
     /// (`Config::io_uring_zero_copy`). The writer's bytes are in the session's io_uring, so
     /// `data` cannot be read; [`ZeroCopyWrite::write_to`] writes them to a file with no copy in
     /// userspace. The other arguments are those of [`write`](Self::write).

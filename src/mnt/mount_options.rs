@@ -115,7 +115,7 @@ pub struct Config {
     /// has buffer pools (Linux 7.3 and later). Default false.
     ///
     /// The kernel then puts the pages of a READ or WRITE on a file whose open reply set
-    /// [`FopenFlags::FOPEN_IO_URING_ZERO_COPY`](crate::FopenFlags::FOPEN_IO_URING_ZERO_COPY)
+    /// `FopenFlags::FOPEN_IO_URING_ZERO_COPY`
     /// into the ring instead of a buffer.
     /// [`ReplyData::read_from`](crate::ReplyData::read_from) reads a file straight into a
     /// reader's pages, and a WRITE goes to
@@ -135,7 +135,7 @@ pub struct Config {
     /// handoff, since io_uring cannot do them without blocking, so zero-copied writes there
     /// lose at 4 KiB (about 0.5x) and gain only on large writes (about 1.2x at 1 MiB); on xfs
     /// and btrfs they stay inline.
-    /// [`uring::buffered_writes_stay_inline`](crate::uring::buffered_writes_stay_inline) tells
+    /// `fuser::uring::buffered_writes_stay_inline` tells
     /// which a backing directory does.
     ///
     /// Zero-copy needs `CAP_SYS_ADMIN` in the initial user namespace. Without it the session
