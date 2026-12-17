@@ -10,6 +10,7 @@ use std::convert::AsRef;
 use std::ffi::OsStr;
 use std::io::IoSlice;
 use std::os::fd::AsFd;
+use std::os::fd::AsRawFd;
 use std::os::fd::BorrowedFd;
 use std::sync::Arc;
 use std::time::Duration;
@@ -218,28 +219,26 @@ impl ReplySender {
         matches!(self, ReplySender::Ring { commit, .. } if commit.zero_copy_queue())
     }
 
-    /// Replies with up to `len` bytes of `file` from `offset`: read by the ring straight into
-    /// the reader's pages on a zero-copied request, else `pread` into the reply buffer as
-    /// `fill` does. Exactly one reply is sent.
-    pub(crate) fn read_from<F>(
+    /// Replies with `extents` read one after another, stopping at the first that comes back
+    /// short: by the ring straight into the reader's pages on a zero-copied request, else with
+    /// `pread` into the reply buffer as `fill` does. An extent that ends beyond `i64::MAX` is
+    /// answered `EINVAL`, as `pread(2)` would. Exactly one reply is sent.
+    pub(crate) fn read_from(
         &self,
         unique: ll::RequestId,
-        file: F,
-        offset: u64,
-        len: u32,
-    ) -> std::io::Result<()>
-    where
-        F: AsFd + Send + 'static,
-    {
+        extents: Vec<Extent>,
+    ) -> std::io::Result<()> {
         #[cfg(all(feature = "io-uring", target_os = "linux"))]
         if let ReplySender::Ring { commit, .. } = self {
             if commit.is_zero_copy() {
-                return commit.read_from(Box::new(file), offset, len);
+                return commit.read_from(extents);
             }
         }
-        self.fill(unique, len as usize, |buf| {
-            pread_full(file.as_fd(), buf, offset)
-        })
+        if !extents.iter().all(Extent::in_range) {
+            return ll::ResponseErrno(Errno::EINVAL).with_iovec(unique, |iov| self.send(iov));
+        }
+        let len = extents.iter().map(|extent| extent.len as usize).sum();
+        self.fill(unique, len, |buf| pread_extents(&extents, buf))
     }
 
     /// Records that a reply object was created for the request, so a transport that answers
@@ -270,6 +269,83 @@ fn pread_full(fd: BorrowedFd<'_>, buf: &mut [u8], offset: u64) -> Result<usize, 
         }
     }
     Ok(done)
+}
+
+/// Reads `extents` one after another into `buf`, which holds them all. An extent that comes
+/// back short, or fails after earlier bytes, ends the read with the bytes before it, as one
+/// `pread` of their concatenation would.
+fn pread_extents(extents: &[Extent], buf: &mut [u8]) -> Result<usize, Errno> {
+    let mut at = 0;
+    for extent in extents {
+        let want = extent.len as usize;
+        match pread_full(extent.file.as_fd(), &mut buf[at..at + want], extent.offset) {
+            Ok(n) => {
+                at += n;
+                if n < want {
+                    break;
+                }
+            }
+            Err(_) if at > 0 => break,
+            Err(errno) => return Err(errno),
+        }
+    }
+    Ok(at)
+}
+
+/// `len` bytes of a file from `offset`: one piece of a reply that
+/// [`ReplyData::read_from_extents`] assembles from several files.
+///
+/// The extent owns the file, which stays open until the reply is sent: pass an `Arc<File>` or
+/// an `OwnedFd` duplicate.
+pub struct Extent {
+    pub(crate) file: Box<dyn AsFd + Send>,
+    pub(crate) offset: u64,
+    pub(crate) len: u32,
+}
+
+impl Extent {
+    /// `len` bytes of `file` from `offset`.
+    pub fn new(file: impl AsFd + Send + 'static, offset: u64, len: u32) -> Self {
+        Self {
+            file: Box::new(file),
+            offset,
+            len,
+        }
+    }
+
+    /// Whether the extent ends at or before `i64::MAX`, the largest offset `pread(2)` takes;
+    /// io_uring would read at the file position for an offset of -1.
+    pub(crate) fn in_range(&self) -> bool {
+        self.offset
+            .checked_add(u64::from(self.len))
+            .is_some_and(|end| end <= i64::MAX as u64)
+    }
+}
+
+impl std::fmt::Debug for Extent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Extent")
+            .field("fd", &self.file.as_fd().as_raw_fd())
+            .field("offset", &self.offset)
+            .field("len", &self.len)
+            .finish()
+    }
+}
+
+/// `extents` cut to `cap` bytes in all, in order, without empty ones.
+pub(crate) fn take_extents(extents: impl IntoIterator<Item = Extent>, cap: u32) -> Vec<Extent> {
+    let mut room = cap;
+    extents
+        .into_iter()
+        .map_while(|mut extent| {
+            (room > 0).then(|| {
+                extent.len = extent.len.min(room);
+                room -= extent.len;
+                extent
+            })
+        })
+        .filter(|extent| extent.len > 0)
+        .collect()
 }
 
 /// The largest payload `fuse_out_header.len` can describe.
@@ -389,15 +465,12 @@ impl ReplyRaw {
 
     /// `ReplySender::read_from`; the sender answers on every path, so `Drop` has nothing left
     /// to do.
-    pub(crate) fn send_read_from<F>(mut self, file: F, offset: u64, len: u32)
-    where
-        F: AsFd + Send + 'static,
-    {
+    pub(crate) fn send_read_from(mut self, extents: Vec<Extent>) {
         if self.sender.is_none() {
             return;
         }
         let sender = self.take_sender();
-        log_send(sender.read_from(self.unique, file, offset, len));
+        log_send(sender.read_from(self.unique, extents));
     }
 
     /// `flags` without `FOPEN_IO_URING_ZERO_COPY` unless the request came over a zero-copy
@@ -484,7 +557,7 @@ impl ReplyEmpty {
 #[derive(Debug)]
 pub struct ReplyData {
     reply: ReplyRaw,
-    /// The `size` of the READ this answers, which caps `read_from`.
+    /// The `size` of the READ this answers, which caps `read_from` and `read_from_extents`.
     size: Option<u32>,
 }
 
@@ -593,8 +666,52 @@ impl ReplyData {
     /// }
     /// ```
     pub fn read_from(self, file: impl AsFd + Send + 'static, offset: u64, len: u32) {
-        let len = self.size.map_or(len, |size| len.min(size));
-        self.reply.send_read_from(file, offset, len);
+        self.read_from_extents([Extent::new(file, offset, len)]);
+    }
+
+    /// Reply with the bytes of several file ranges, one after another, as one read: each
+    /// [`Extent`]'s bytes follow the previous one's in the reply.
+    ///
+    /// This is [`read_from`](Self::read_from) for data that is split across files, such as a
+    /// file stored as chunks. On a zero-copied request the ring reads each extent straight into
+    /// the reader's pages, at the offset where the extents before it end, and replies once the
+    /// last read is done; on any other request the extents are read with `pread(2)` into the
+    /// reply buffer, on every transport.
+    ///
+    /// The reply ends at the first extent that comes back short (its file ends early) or
+    /// fails after earlier bytes, so it is always a contiguous prefix of the extents; an error
+    /// before any byte is the reply. The extents are cut to the READ's `size` in all, and one
+    /// that ends beyond `i64::MAX` is answered `EINVAL`.
+    ///
+    /// # Examples
+    ///
+    /// One reply from two files, the second continuing where the first ends:
+    ///
+    /// ```
+    /// use std::fs::File;
+    /// use std::sync::Arc;
+    ///
+    /// use fuser::Extent;
+    /// use fuser::ReplyData;
+    ///
+    /// /// Reads at `offset` of a file whose first `head_len` bytes are in `head` and the rest
+    /// /// in `tail`.
+    /// fn read(head: &Arc<File>, head_len: u64, tail: &Arc<File>, offset: u64, size: u32,
+    ///         reply: ReplyData) {
+    ///     let in_head = head_len.saturating_sub(offset).min(u64::from(size)) as u32;
+    ///     reply.read_from_extents([
+    ///         Extent::new(Arc::clone(head), offset, in_head),
+    ///         Extent::new(
+    ///             Arc::clone(tail),
+    ///             offset.saturating_sub(head_len),
+    ///             size - in_head,
+    ///         ),
+    ///     ]);
+    /// }
+    /// ```
+    pub fn read_from_extents(self, extents: impl IntoIterator<Item = Extent>) {
+        let extents = take_extents(extents, self.size.unwrap_or(u32::MAX));
+        self.reply.send_read_from(extents);
     }
 
     /// Reply to a request with data gathered from several buffers, in order.
@@ -2382,6 +2499,83 @@ mod test {
         let bytes = rx.recv().unwrap();
         assert_eq!(&bytes[16..], b"3456789", "to the end of the file");
         assert_eq!(u32::from_ne_bytes(bytes[0..4].try_into().unwrap()), 16 + 7);
+    }
+
+    /// A copied `read_from_extents` (every transport but a zero-copied read) is one pread of
+    /// the extents' concatenation: cut to the READ's size, ended by the first extent that
+    /// comes back short or fails after earlier bytes, an error before any byte as the reply,
+    /// and `EINVAL` for an extent past `i64::MAX` wherever it is
+    #[test]
+    fn read_from_extents_on_a_copied_request_joins_its_files() {
+        let file = |bytes: &[u8]| {
+            let mut file = tempfile::tempfile().unwrap();
+            std::io::Write::write_all(&mut file, bytes).unwrap();
+            std::sync::Arc::new(file)
+        };
+        let (a, b, c) = (file(b"0123456789"), file(b"abcde"), file(b"VWXYZ"));
+        let unreadable = std::fs::File::options()
+            .write(true)
+            .open(format!("/proc/self/fd/{}", a.as_raw_fd()))
+            .unwrap();
+        let unreadable = std::sync::Arc::new(unreadable);
+        let ext = |file: &std::sync::Arc<std::fs::File>, offset, len| {
+            Extent::new(std::sync::Arc::clone(file), offset, len)
+        };
+        // (error, payload) of the reply to a READ of `size` bytes
+        let send = |size: u32, extents: Vec<Extent>| -> (i32, Vec<u8>) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let reply: ReplyData = Reply::new(ll::RequestId(9), ReplySender::Replies(tx));
+            reply.for_read(size).read_from_extents(extents);
+            let bytes = rx.recv().unwrap();
+            assert_eq!(
+                u32::from_ne_bytes(bytes[0..4].try_into().unwrap()) as usize,
+                bytes.len()
+            );
+            let error = i32::from_ne_bytes(bytes[4..8].try_into().unwrap());
+            (error, bytes[16..].to_vec())
+        };
+        let ok = |bytes: &[u8]| (0, bytes.to_vec());
+
+        assert_eq!(
+            send(
+                100,
+                vec![ext(&a, 7, 3), ext(&b, 0, 0), ext(&b, 1, 4), ext(&c, 2, 3)]
+            ),
+            ok(b"789bcdeXYZ")
+        );
+        assert_eq!(send(5, vec![ext(&a, 7, 3), ext(&b, 0, 5)]), ok(b"789ab"));
+        // The middle file ends early, or the middle extent starts past its end
+        assert_eq!(
+            send(100, vec![ext(&a, 8, 2), ext(&b, 3, 10), ext(&c, 0, 5)]),
+            ok(b"89de")
+        );
+        assert_eq!(
+            send(100, vec![ext(&a, 8, 2), ext(&b, 9, 1), ext(&c, 0, 5)]),
+            ok(b"89")
+        );
+        assert_eq!(send(100, vec![]), ok(b""));
+        assert_eq!(
+            send(
+                100,
+                vec![ext(&a, 8, 2), ext(&unreadable, 0, 5), ext(&c, 0, 5)]
+            ),
+            ok(b"89")
+        );
+        assert_eq!(
+            send(100, vec![ext(&unreadable, 0, 5), ext(&c, 0, 5)]),
+            (-libc::EBADF, vec![])
+        );
+        assert_eq!(
+            send(
+                100,
+                vec![
+                    ext(&a, 0, 2),
+                    ext(&b, 0, 2),
+                    ext(&c, i64::MAX as u64 - 1, 2)
+                ]
+            ),
+            (-libc::EINVAL, vec![])
+        );
     }
 
     /// `read_from` caps `len` at the READ's size, and a copied read refuses an `offset + len`
