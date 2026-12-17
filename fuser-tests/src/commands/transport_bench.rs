@@ -588,7 +588,7 @@ fn run_fio(data: &Path, fio: Fio, cache: BackingCache) -> anyhow::Result<(f64, W
 fn drop_file_cache(data: &Path) -> anyhow::Result<()> {
     let file = File::open(data).with_context(|| format!("Failed to open {}", data.display()))?;
     nix::fcntl::posix_fadvise(
-        std::os::fd::AsRawFd::as_raw_fd(&file),
+        &file,
         0,
         0,
         nix::fcntl::PosixFadviseAdvice::POSIX_FADV_DONTNEED,
