@@ -1,0 +1,26 @@
+@entered[280]: 60141506886
+@entered[282]: 60198507808
+@entered[281]: 60203665735
+@left[280]: 60141503321
+@left[282]: 60198504213
+@left[281]: 60203656100
+@nr[280]: 426
+@nr[282]: 426
+@nr[281]: 426
+@out_at[280]: 60141605184
+@out_at[282]: 60198797562
+@out_at[281]: 60203675650
+@sys_n[server, 1]: 1
+@sys_n[server, 17]: 1024
+@sys_n[server, 426]: 1037
+@sys_ns[server, 1]: 21713
+@sys_ns[server, 17]: 72497367
+@sys_ns[server, 426]: 945941325
+@sys_off_ns[server, 17]: 0
+@sys_off_ns[server, 1]: 0
+@sys_off_ns[server, 426]: 881347597
+@user_ns[server]: 5950646
+@wakeups[tokio-rt-worker, 3]: 3
+@wakeups[fio, 3]: 23
+@wakeups[fio, 2]: 357
+@wakeups[fio, 1]: 654

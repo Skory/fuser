@@ -1,0 +1,77 @@
+Lost 24315 events
+@entered[468]: 68451474036
+@entered[296]: 68451625713
+@entered[298]: 68451734426
+@left[468]: 68451470250
+@left[296]: 68451622148
+@left[298]: 68451733294
+@nr[468]: 275
+@nr[296]: 275
+@nr[298]: 275
+@out_at[468]: 68451481567
+@out_at[296]: 68451633014
+@out_at[298]: 68451738933
+@sys_n[server, 293]: 1
+@sys_n[server, 16]: 1
+@sys_n[server, 157]: 1
+@sys_n[server, 273]: 1
+@sys_n[server, 334]: 1
+@sys_n[server, 72]: 1
+@sys_n[server, 435]: 1
+@sys_n[server, 10]: 2
+@sys_n[server, 9]: 3
+@sys_n[server, 202]: 4
+@sys_n[server, 14]: 5
+@sys_n[server, 3]: 8
+@sys_n[server, 257]: 9
+@sys_n[server, 262]: 19
+@sys_n[server, 20]: 23
+@sys_n[server, 278]: 8192
+@sys_n[server, 0]: 8215
+@sys_n[server, 275]: 24597
+@sys_ns[server, 273]: 891
+@sys_ns[server, 334]: 2613
+@sys_ns[server, 72]: 3866
+@sys_ns[server, 157]: 4517
+@sys_ns[server, 14]: 5227
+@sys_ns[server, 16]: 6350
+@sys_ns[server, 293]: 8813
+@sys_ns[server, 10]: 24136
+@sys_ns[server, 3]: 26281
+@sys_ns[server, 9]: 63054
+@sys_ns[server, 262]: 63782
+@sys_ns[server, 435]: 90796
+@sys_ns[server, 202]: 380039
+@sys_ns[server, 257]: 1183757
+@sys_ns[server, 20]: 1256807
+@sys_ns[server, 0]: 20698952
+@sys_ns[server, 278]: 21190527
+@sys_ns[server, 275]: 6993787036
+@sys_off_ns[server, 157]: 0
+@sys_off_ns[server, 334]: 0
+@sys_off_ns[server, 3]: 0
+@sys_off_ns[server, 273]: 0
+@sys_off_ns[server, 72]: 0
+@sys_off_ns[server, 10]: 0
+@sys_off_ns[server, 435]: 0
+@sys_off_ns[server, 9]: 0
+@sys_off_ns[server, 14]: 0
+@sys_off_ns[server, 0]: 0
+@sys_off_ns[server, 20]: 0
+@sys_off_ns[server, 293]: 0
+@sys_off_ns[server, 262]: 0
+@sys_off_ns[server, 278]: 0
+@sys_off_ns[server, 16]: 0
+@sys_off_ns[server, 202]: 310486
+@sys_off_ns[server, 257]: 636615
+@sys_off_ns[server, 275]: 6229878423
+@user_ns[server]: 107718165
+@wakeups[kworker/u16:3, 2]: 1
+@wakeups[fio, 3]: 41
+@wakeups[fio, 1]: 67
+@wakeups[fio, 2]: 68
+@wakeups[fio, 0]: 94
+@wakeups[swapper/3, 3]: 1192
+@wakeups[swapper/0, 0]: 1655
+@wakeups[swapper/2, 2]: 2413
+@wakeups[swapper/1, 1]: 2684
