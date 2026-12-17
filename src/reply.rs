@@ -335,17 +335,18 @@ impl std::fmt::Debug for Extent {
 /// `extents` cut to `cap` bytes in all, in order, without empty ones.
 pub(crate) fn take_extents(extents: impl IntoIterator<Item = Extent>, cap: u32) -> Vec<Extent> {
     let mut room = cap;
-    extents
-        .into_iter()
-        .map_while(|mut extent| {
-            (room > 0).then(|| {
-                extent.len = extent.len.min(room);
-                room -= extent.len;
-                extent
-            })
-        })
-        .filter(|extent| extent.len > 0)
-        .collect()
+    let mut taken = Vec::new();
+    for mut extent in extents {
+        if room == 0 {
+            break;
+        }
+        extent.len = extent.len.min(room);
+        room -= extent.len;
+        if extent.len > 0 {
+            taken.push(extent);
+        }
+    }
+    taken
 }
 
 /// The largest payload `fuse_out_header.len` can describe.

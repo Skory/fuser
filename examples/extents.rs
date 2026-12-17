@@ -38,6 +38,7 @@ use fuser::Filesystem;
 use fuser::FopenFlags;
 use fuser::Generation;
 use fuser::INodeNo;
+use fuser::IoctlFlags;
 use fuser::LockOwner;
 use fuser::MountOption;
 use fuser::OpenAccMode;
@@ -47,6 +48,7 @@ use fuser::ReplyData;
 use fuser::ReplyDirectory;
 use fuser::ReplyEmpty;
 use fuser::ReplyEntry;
+use fuser::ReplyIoctl;
 use fuser::ReplyOpen;
 use fuser::Request;
 use fuser::Session;
@@ -238,6 +240,21 @@ impl Filesystem for ExtentsFs {
         reply: ReplyEmpty,
     ) {
         reply.ok();
+    }
+
+    /// No ioctls; ENOTTY is what a reader's `isatty` check expects of a file.
+    fn ioctl(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        _flags: IoctlFlags,
+        _cmd: u32,
+        _in_data: &[u8],
+        _out_size: u32,
+        reply: ReplyIoctl,
+    ) {
+        reply.error(Errno::ENOTTY);
     }
 
     fn read(

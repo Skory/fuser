@@ -53,7 +53,6 @@ use crate::dev_fuse::DevFuse;
 use crate::ll::Errno;
 use crate::ll::fuse_abi as abi;
 use crate::reply::Extent;
-use crate::reply::take_extents;
 use crate::uring::NewError;
 use crate::uring::fetch::FetchError;
 use crate::uring::fetch::PayloadBuf;
@@ -596,17 +595,24 @@ impl FixedOp {
         }
     }
 
-    /// The `READ_FIXED`s of `first` and then `rest` into a READ's pages.
-    fn read(first: Extent, rest: VecDeque<Extent>) -> Self {
-        Self {
-            rest,
+    /// The `READ_FIXED`s of `extents`, in order, into a READ's pages; `None` when none has a
+    /// byte to read. Empty extents are dropped here, so a zero-byte result always means the
+    /// file ended, never an extent with nothing to read.
+    fn read(extents: impl IntoIterator<Item = Extent>) -> Option<Self> {
+        let mut extents: VecDeque<Extent> = extents
+            .into_iter()
+            .filter(|extent| extent.len > 0)
+            .collect();
+        let first = extents.pop_front()?;
+        Some(Self {
+            rest: extents,
             ..Self::new(
                 OpFile::File(first.file),
                 first.offset,
                 first.len,
                 Then::ReadReply,
             )
-        }
+        })
     }
 
     /// Whether the operation reads the request's pages (`WRITE_FIXED`) instead of filling
@@ -628,7 +634,6 @@ impl FixedOp {
         self.offset = next.offset;
         self.len = next.len;
         self.done = 0;
-        self.retries = 0;
         Some(std::mem::replace(&mut self.file, OpFile::File(next.file)))
     }
 }
@@ -976,7 +981,8 @@ impl RingCommit {
         self.ring.zero_copy.get().is_some()
     }
 
-    /// Replies to a zero-copied READ with `extents`, cut to the read's size: the ring thread
+    /// Replies to a zero-copied READ with `extents`, which `ReplyData` cut to the read's size
+    /// (the size of the reader's pages): the ring thread
     /// reads them one after another straight into the reader's pages, then commits with the
     /// count, up to the first extent that comes back short. The files stay open until the
     /// reads are done.
@@ -986,19 +992,18 @@ impl RingCommit {
     /// `NotConnected` when the connection ended, `Other` for a duplicate reply, as `commit`;
     /// `InvalidInput` for a fetch that is not zero-copied, which `ReplyData` never makes.
     pub(crate) fn read_from(&self, extents: Vec<Extent>) -> io::Result<()> {
-        let Some(zero_copy) = self.zero_copy_read() else {
+        if !self.is_zero_copy() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "read_from on a request that is not a zero-copied read",
             ));
-        };
-        let mut extents = VecDeque::from(take_extents(extents, zero_copy.len));
+        }
         // The copied path's pread refuses these ranges too (`rw_verify_area`)
         if !extents.iter().all(Extent::in_range) {
             self.commit_errno(Errno::EINVAL);
             return Ok(());
         }
-        let Some(first) = extents.pop_front() else {
+        let Some(op) = FixedOp::read(extents) else {
             let header = success_header(self.commit_id, 0);
             return self.commit(&[IoSlice::new(header.as_bytes())]);
         };
@@ -1013,10 +1018,7 @@ impl RingCommit {
                 );
                 self.commit_errno(Errno::EIO);
             }
-            Begun::Direct => {
-                self.ring
-                    .hand_off_io(self.entry(), self.commit_id, FixedOp::read(first, extents))
-            }
+            Begun::Direct => self.ring.hand_off_io(self.entry(), self.commit_id, op),
         }
         Ok(())
     }
@@ -5404,14 +5406,15 @@ pub(crate) mod test {
                 e
             };
 
-        // Several extents, cut to the read's size in all, without the empty ones
+        // Several extents, in order, without the empty one in the middle; `ReplyData` cut them
+        // to the read's size
         let e = reply_with(0, 69, 4096, &mut |commit| {
             let extent = |offset, len| Extent::new(Arc::clone(&file), offset, len);
             commit
                 .read_from(vec![
                     extent(0, 3000),
                     extent(0, 0),
-                    extent(5000, 2000),
+                    extent(5000, 1000),
                     extent(0, 9),
                 ])
                 .unwrap();
@@ -5423,7 +5426,7 @@ pub(crate) mod test {
                 let rest: Vec<(u64, u32)> = op.rest.iter().map(|x| (x.offset, x.len)).collect();
                 assert_eq!(
                     (op.offset, op.len, op.at, rest),
-                    (0, 3000, 0, vec![(5000, 1096)])
+                    (0, 3000, 0, vec![(5000, 1000), (0, 9)])
                 );
             }
             other => panic!("not a queued read: {other:?}"),
@@ -5432,11 +5435,11 @@ pub(crate) mod test {
         ring.live.lock().in_kernel -= 1;
         std::mem::take(&mut ring.live.lock().pending);
 
-        // read_from: the file, capped at the read's size
+        // read_from: the file, at the offset and length asked for
         let e = reply_with(0, 70, 4096, &mut |commit| {
             let file: Box<dyn AsFd + Send> = Box::new(Arc::clone(&file));
             commit
-                .read_from(vec![Extent::new(file, 12288, 1 << 20)])
+                .read_from(vec![Extent::new(file, 12288, 4096)])
                 .unwrap();
         });
         let (source, offset, len) = queued_read(e).unwrap();
@@ -5747,10 +5750,8 @@ pub(crate) mod test {
             let extent = |i: usize, offset, len| Extent::new(Arc::clone(&files[i]), offset, len);
             *e.state.lock() = EntryState::Io {
                 commit_id,
-                op: FixedOp::read(
-                    extent(0, 1000, 300),
-                    VecDeque::from([extent(1, 50, 200), extent(2, 7, 100)]),
-                ),
+                op: FixedOp::read([extent(0, 1000, 300), extent(1, 50, 200), extent(2, 7, 100)])
+                    .expect("extents with bytes to read"),
                 pushed: true,
             };
         };
@@ -6389,6 +6390,11 @@ pub(crate) mod test {
                 Event::CommitPushed
             ]
         );
+        // An empty middle extent is skipped, not taken for the end of a file
+        let gap = extents([(0, 4095), (0, 0), (0, 4097)]);
+        let (got, n, err) = read(Box::new(move |c| c.read_from(gap).unwrap()));
+        assert_eq!((n, err), (8192, 0));
+        assert_eq!(got, [&chunks[0][..], &chunks[2][..]].concat());
         // The middle extent asks for 10 bytes of a 1-byte file: the reply ends with that byte
         let short = extents([(100, 3995), (0, 10), (0, 4097)]);
         let (got, n, err) = read(Box::new(move |c| c.read_from(short).unwrap()));
