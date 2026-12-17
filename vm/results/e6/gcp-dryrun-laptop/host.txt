@@ -1,8 +1,8 @@
-host: skory, Linux 7.2.15-1-omarchy, 16 CPUs, 12th Gen Intel(R) Core(TM) i7-1260P
+host: Linux 7.2.15-1-omarchy, 16 CPUs, 12th Gen Intel(R) Core(TM) i7-1260P
 commit: 0e6fbdaede447f738fd35b6587ec273182d0fbed (dirty)
 cpuset: 2-7, reps: 2
 memory: 15590 MiB
-disk under /home/skory/work/fuser-uring/fuser-e6: /dev/mapper/root
+disk: (device not recorded)
 topology (lscpu -e):
 CPU NODE SOCKET CORE L1d:L1i:L2:L3 ONLINE    MAXMHZ   MINMHZ       MHZ
   0    0      0    0 0:0:0:0          yes 4700.0000 400.0000  461.1040

@@ -10,9 +10,10 @@
 # DISK_GIB GiB, created sparse and, on btrfs, NOCOW) as ext4 or xfs in the guest, which sees it
 # as /dev/vda with the host page cache bypassed. Environment: REPS (5), CPUSET, MEM (5G),
 # VM_CACHE, VM_LOCK (a file to flock around each guest; ../vm.lock next to the worktree if it
-# exists), DISK, DISK_GIB (3), ROWS and TRANSPORTS (the e6c runs
-# --workloads), EXTRA_ARGS (more transport-bench arguments), EXTRA_ENV (more guest
-# environment, e.g. PROFILE_MODE=record for vm/guest/profile.sh).
+# exists), DISK, DISK_GIB (3), IMAGE (the image tag every guest runs; meta.txt records its layers),
+# ROWS and TRANSPORTS (the e6c runs' --workloads and --transports), EXTRA_ARGS (more
+# transport-bench arguments), EXTRA_ENV (more guest environment, e.g. PROFILE_MODE=record for
+# vm/guest/profile.sh).
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 out=$1; shift
@@ -22,14 +23,18 @@ lock=${VM_LOCK:-}
 [ -z "$lock" ] && [ -e "$root/../vm.lock" ] && lock=$root/../vm.lock
 mkdir -p "$out"
 
-# libfuse-zc is left out: the zero-copy draft aborts on 7.3.9 (vm/guest/libfuse_zc_probe.sh)
-all6=dev,uring-entry,uring,uring-reg,uring-zc,libfuse-bufpool
+# libfuse-zc is the zero-copy draft with vm/libfuse/patch_libfuse_zc.py
+all7=dev,uring-entry,uring,uring-reg,uring-zc,libfuse-bufpool,libfuse-zc
+# The like-for-like pairs: fuser pool+reg with libfuse bufpool (which registers its pools),
+# fuser zc with the libfuse draft
+h2h=uring,uring-reg,uring-zc,libfuse-bufpool,libfuse-zc
 common="--n-threads 4 --max-write 1048576 --reps $reps"
 # Cold runs read only: a write would leave the backing file dirty, so cached (bench.sh)
 cold_rows="read 1M direct x1,read 1M direct x4,read 1M buffered x1,read 128k direct x1"
 cold_rows="$cold_rows,read 128k buffered x1,read 4k direct x1,randread"
 p9_rows="read 1M direct x1,read 1M direct x4,read 128k direct x1,read 4k direct x1"
 decisive_rows="read 1M direct,write 1M direct,read 1M buffered,randread,stat,pread 4k"
+merge_rows="read 1M direct x1,write 1M direct x1,read 4k direct x1,randread,stat (lookup+getattr) x1,pread 4k x1"
 # E6c, the copying paths against libfuse: like for like on a pre-7.3 kernel (6.18, no pools:
 # /dev/fuse and per-entry io_uring) and on 7.3.9 (pools)
 e6c_rows="read 1M direct x1,read 1M direct x4,read 128k direct x1,read 4k direct x1,randread"
@@ -41,20 +46,28 @@ pre73=dev,libfuse-dev,libfuse-dev-nosplice,uring-entry,libfuse-uring
 spec() {
   kernel=${KERNEL:-v7.3.9}
   case $1 in
-    plan-ext4-warm) fs=ext4 args="--suite plan --transports $all6 --backing-cache warm" ;;
-    plan-xfs-warm) fs=xfs args="--suite plan --transports $all6 --backing-cache warm" ;;
+    plan-ext4-warm) fs=ext4 args="--suite plan --transports $all7 --backing-cache warm" ;;
+    plan-xfs-warm) fs=xfs args="--suite plan --transports $all7 --backing-cache warm" ;;
+    # fuser against libfuse like for like, the whole plan suite
+    h2h-ext4-warm) fs=ext4 args="--suite plan --transports $h2h --backing-cache warm" ;;
+    h2h-xfs-warm) fs=xfs args="--suite plan --transports $h2h --backing-cache warm" ;;
     cold-ext4) fs=ext4 args="--suite plan --transports uring-entry,uring,uring-zc,libfuse-bufpool --backing-cache cold" ;;
     cold-xfs) fs=xfs args="--suite plan --transports uring-entry,uring,uring-zc,libfuse-bufpool --backing-cache cold" ;;
     cross-ext4-warm) fs=ext4 args="--suite crossover --transports uring,uring-zc --backing-cache warm" ;;
     cross-xfs-warm) fs=xfs args="--suite crossover --transports uring,uring-zc --backing-cache warm" ;;
     cross-ext4-cold) fs=ext4 args="--suite crossover --transports uring,uring-zc --backing-cache cold" ;;
     cross-xfs-cold) fs=xfs args="--suite crossover --transports uring,uring-zc --backing-cache cold" ;;
-    # P9: the backing file opened O_DIRECT, so every read goes to the disk
-    p9-ext4) fs=ext4 args="--suite plan --transports uring-entry,uring,uring-zc --backing-direct --backing-cache cold" ;;
+    # After a merge of master: a few rows of every fuser arm and libfuse, to compare with the
+    # runs taken before it
+    merge-check-ext4-warm) fs=ext4 args="--suite plan --transports uring-entry,uring,uring-reg,uring-zc,libfuse-bufpool --backing-cache warm" ;;
+    # P9: the backing file opened O_DIRECT, so every read goes to the disk; 5 s per row, and
+    # bench.sh measures the disk's own O_DIRECT read rate first (disk-rate.txt)
+    p9-ext4) fs=ext4 args="--suite plan --transports uring-entry,uring,uring-zc --backing-direct --backing-cache cold --time-based 5" ;;
     # P4: the servers' memory after a metadata-only run, on fresh mounts
-    meta) fs=tmpfs args="--suite meta --transports uring-entry,uring,uring-reg,uring-zc,libfuse-bufpool" ;;
-    # The GCP rerun's rows: P1, P2, P5, P6, P8, P10 (1M direct and buffered), P3, P4
-    decisive-ext4-warm) fs=ext4 args="--suite plan --transports $all6 --backing-cache warm" ;;
+    meta) fs=tmpfs args="--suite meta --transports uring-entry,uring,uring-reg,uring-zc,libfuse-bufpool,libfuse-zc" ;;
+    # The GCP rerun's rows: P1, P2, P5, P6, P8, P10 (1M direct and buffered), P3, P4; the
+    # O_DIRECT rows run 5 s each, so the 1M x4 rows move more than ~100 ms of I/O
+    decisive-ext4-warm) fs=ext4 args="--suite plan --transports $all7 --backing-cache warm --time-based 5" ;;
     e6c-618-ext4-warm) fs=ext4 kernel=v6.18.68 args="--suite plan --transports ${TRANSPORTS:-$pre73} --backing-cache warm" ;;
     e6c-739-ext4-warm) fs=ext4 args="--suite plan --transports ${TRANSPORTS:-$pre73,uring,uring-reg,libfuse-bufpool} --backing-cache warm" ;;
     *) echo "bench-matrix: unknown run $1" >&2; exit 2 ;;
@@ -65,6 +78,7 @@ spec() {
     p9-*) args="$args --workloads \"$p9_rows\"" ;;
     cross-*-cold) args="$args --workloads \"read \"" ;;
     decisive-*) args="$args --workloads \"$decisive_rows\"" ;;
+    merge-check-*) args="$args --workloads \"$merge_rows\"" ;;
   esac
 }
 
@@ -82,14 +96,16 @@ for run in $runs; do spec "$run"; done
 if [ ! -f "$root/$disk" ]; then
   touch "$root/$disk"
   chattr +C "$root/$disk" 2>/dev/null || true
-  truncate -s "${DISK_GIB:-3}G" "$root/$disk"
+  # Allocated, not sparse: a read of a hole never reaches the host's device
+  fallocate -l "${DISK_GIB:-3}G" "$root/$disk" 2>/dev/null || truncate -s "${DISK_GIB:-3}G" "$root/$disk"
 fi
 
 for run in $runs; do
   spec "$run"
   dir=$out/$run
   mkdir -p "$dir"
-  rm -f "$root/vm/out/bench.txt" "$root/vm/out/bench.tsv" "$root/vm/out/host-load.tsv"
+  rm -f "$root/vm/out/bench.txt" "$root/vm/out/bench.tsv" "$root/vm/out/host-load.tsv" \
+    "$root/vm/out/disk-rate.txt"
   guest="/work/vm/guest/bench.sh $common $args ${EXTRA_ARGS:-}"
   case $fs in
     tmpfs) env_guest="env ${EXTRA_ENV:-}" disks= ;;
@@ -117,7 +133,7 @@ for run in $runs; do
   rc=0
   ${lock:+flock "$lock"} env KERNEL="$kernel" MEM="${MEM:-5G}" DISKS="$disks" HOST_LOAD="$root/vm/out/host-load.tsv" \
     "$root/vm/vm.sh" /var/out/bench-run.sh > "$dir/guest.log" 2>&1 || rc=$?
-  for f in bench.txt bench.tsv host-load.tsv; do
+  for f in bench.txt bench.tsv host-load.tsv disk-rate.txt; do
     [ -f "$root/vm/out/$f" ] && mv "$root/vm/out/$f" "$dir/$f"
   done
   echo "exit: $rc" >> "$dir/meta.txt"
