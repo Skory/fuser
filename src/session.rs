@@ -6280,6 +6280,97 @@ pub(crate) mod uring_test {
         }
     }
 
+    /// The ring modes a session can be asked for, with the mode it must then report
+    fn ring_modes() -> [(IoUringMode, Config); 4] {
+        [
+            (
+                IoUringMode::PerEntry,
+                Config {
+                    io_uring_bufpool: false,
+                    ..ring_config()
+                },
+            ),
+            (IoUringMode::Bufpool, ring_config()),
+            (
+                IoUringMode::Bufpool,
+                Config {
+                    io_uring_register_bufpool: true,
+                    ..ring_config()
+                },
+            ),
+            (
+                IoUringMode::ZeroCopy,
+                Config {
+                    io_uring_zero_copy: true,
+                    ..ring_config()
+                },
+            ),
+        ]
+    }
+
+    /// Dropping a session while the filesystem holds requests, in every ring mode: the drop
+    /// detaches the mount, which the held clients keep alive, so it stops waiting for the
+    /// connection to end after `UNMOUNT_WAIT` and leaves the session serving them; once they
+    /// are answered the connection ends, and so must the session, with no ring thread left
+    #[test]
+    fn dropping_a_session_with_requests_in_flight_leaves_no_ring_thread() {
+        let _serial = serial();
+        if let Some(why) = uring_unavailable() {
+            eprintln!("skipping dropping_a_session_with_requests_in_flight: {why}");
+            return;
+        }
+        const CLIENTS: usize = 4;
+        for (want, config) in ring_modes() {
+            let m = Mounted::new();
+            let held = Arc::new(Mutex::new(Vec::new()));
+            let fs = RingFs {
+                hold_getattr: Some(held.clone()),
+                ..RingFs::default()
+            };
+            let session = m.session(fs, &config);
+            let mode = session.io_uring_mode();
+            let bg = session.spawn().unwrap();
+            if mode != want {
+                // Pools need Linux 7.3, zero-copy CAP_SYS_ADMIN as well
+                eprintln!("skipping {want:?}: the session got {mode:?}");
+                umount_and_join_within(bg, Duration::from_secs(5)).unwrap();
+                m.finish();
+                continue;
+            }
+            let stats: Vec<_> = (0..CLIENTS)
+                .map(|_| {
+                    let path = m.mountpoint.clone();
+                    thread::spawn(move || std::fs::metadata(path).map(drop))
+                })
+                .collect();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while held.lock().len() < CLIENTS {
+                assert!(
+                    Instant::now() < deadline,
+                    "{mode:?}: {} of {CLIENTS} requests arrived",
+                    held.lock().len()
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                drop(bg);
+                let _ = tx.send(());
+            });
+            rx.recv_timeout(UNMOUNT_WAIT + Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("{mode:?}: dropping the session blocked"));
+            for reply in held.lock().drain(..) {
+                reply.attr(&Duration::ZERO, &RingFs::attr(INodeNo::ROOT));
+            }
+            for stat in stats {
+                stat.join().unwrap().unwrap();
+            }
+            super::test::detach(&m.mountpoint);
+            m.finish();
+        }
+    }
+
     /// With depth 1 and a request held on every queue nothing of the ring's is in the kernel
     #[test]
     fn teardown_ends_a_ring_whose_entries_are_all_held() {

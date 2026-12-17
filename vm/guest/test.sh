@@ -1,7 +1,8 @@
 #!/bin/sh
 # Guest side of `make vm_test`: the io_uring smoke test, the library tests of
 # `cargo test --features io-uring`, `fuser-tests linux-io-uring` and `simple`, the zero-copy
-# read checks (zc.sh), and pjdfstest over io_uring, all as root. Prints a PASS/FAIL line per step and fails if any step did.
+# read checks (zc.sh), abort and teardown (teardown.sh), and pjdfstest over io_uring, all as
+# root. Prints a PASS/FAIL line per step and fails if any step did.
 set -u
 target=/work/target/vm
 export FUSER_TESTS_IN_DOCKER=true FUSER_TESTS_PREBUILT=$target
@@ -44,6 +45,10 @@ fi
 if [ "$pools" = Bufpool ]; then
   step "zero-copy reads and writes (zc_passthrough)" /work/vm/guest/zc.sh
 fi
+# Abort and teardown in every mode, which needs pools and zero-copy too
+if [ "$pools" = Bufpool ]; then
+  step "abort and teardown (teardown.sh)" /work/vm/guest/teardown.sh
+fi
 if [ "${PJDFS:-1}" != 0 ]; then
   step "pjdfstest over io_uring ($pools)" env PJDFS_MODE="$pools" /work/vm/guest/pjdfs.sh
   step "pjdfstest over io_uring (PerEntry)" env PJDFS_MODE=PerEntry \
@@ -53,7 +58,7 @@ if [ "${PJDFS:-1}" != 0 ]; then
       PJDFS_REGISTERED=1 PJDFS_ARGS=--io-uring-register-bufpool /work/vm/guest/pjdfs.sh
   fi
 fi
-dmesg | grep -E 'WARNING:|BUG:|Oops|Kernel panic|Call Trace' && failed="$failed
-  dmesg has a WARNING, BUG, Oops or panic"
+dmesg | grep -E 'WARNING:|BUG:|Oops|Kernel panic|Call Trace|INFO: task .* blocked|corruption' && failed="$failed
+  dmesg has a WARNING, BUG, Oops, panic, hung task or corruption"
 if [ -n "$failed" ]; then echo "vm_test FAILED:$failed"; exit 1; fi
 echo "vm_test passed on $(uname -r)"

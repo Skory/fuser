@@ -140,6 +140,11 @@ mod linux {
         /// Allow device files to work
         #[clap(long)]
         dev: bool,
+        /// Hold every read and write this many milliseconds on a thread of its own before
+        /// answering it, so that requests are in flight in the filesystem when the session is
+        /// torn down (`vm/guest/teardown.sh`)
+        #[clap(long)]
+        hold_ms: Option<u64>,
     }
 
     /// The backing directory changes only through the mount, so the kernel may cache a while.
@@ -167,6 +172,7 @@ mod linux {
         zero_copy_writes: bool,
         writeback: bool,
         max_write: Option<u32>,
+        hold: Option<Duration>,
         /// Reads and writes served, and how many arrived zero-copied; printed at unmount.
         reads: AtomicU64,
         zero_copied_reads: AtomicU64,
@@ -263,6 +269,7 @@ mod linux {
                 zero_copy_writes: !args.no_zero_copy_writes,
                 writeback: args.writeback,
                 max_write: args.max_write,
+                hold: args.hold_ms.map(Duration::from_millis),
                 reads: AtomicU64::new(0),
                 zero_copied_reads: AtomicU64::new(0),
                 writes: AtomicU64::new(0),
@@ -376,6 +383,55 @@ mod linux {
     /// A libc call's result: the value, or the errno it set.
     fn check(res: isize) -> Result<usize, Errno> {
         usize::try_from(res).map_err(|_| Errno::from(io::Error::last_os_error()))
+    }
+
+    impl ZcPassthrough {
+        /// Runs `answer` now, or after `--hold-ms` on a thread of its own.
+        fn answer(&self, answer: impl FnOnce() + Send + 'static) {
+            match self.hold {
+                None => answer(),
+                Some(hold) => {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(hold);
+                        answer();
+                    });
+                }
+            }
+        }
+    }
+
+    /// Answers a READ with `read_from`, or with `data` from a `pread` copy when `reply_data`.
+    fn answer_read(file: &Arc<File>, offset: u64, size: u32, reply_data: bool, reply: ReplyData) {
+        if !reply_data {
+            return reply.read_from(Arc::clone(file), offset, size);
+        }
+        let mut buf = vec![0; size as usize];
+        let mut done = 0;
+        while done < buf.len() {
+            match file.read_at(&mut buf[done..], offset + done as u64) {
+                Ok(0) => break,
+                Ok(n) => done += n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) => return reply.error(io_errno(err)),
+            }
+        }
+        reply.data(&buf[..done]);
+    }
+
+    /// Answers a copied WRITE as `pwrite` would: the bytes written before a failure, the error
+    /// only when none were.
+    fn answer_write(file: &File, offset: u64, data: &[u8], reply: ReplyWrite) {
+        let mut done = 0;
+        while done < data.len() {
+            match file.write_at(&data[done..], offset + done as u64) {
+                Ok(0) => break,
+                Ok(n) => done += n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) if done == 0 => return reply.error(io_errno(err)),
+                Err(_) => break,
+            }
+        }
+        reply.written(done as u32);
     }
 
     use std::os::unix::ffi::OsStringExt;
@@ -759,20 +815,8 @@ mod linux {
             if reply.is_zero_copy() {
                 self.zero_copied_reads.fetch_add(1, Ordering::Relaxed);
             }
-            if !self.reply_data {
-                return reply.read_from(file, offset, size);
-            }
-            let mut buf = vec![0; size as usize];
-            let mut done = 0;
-            while done < buf.len() {
-                match file.read_at(&mut buf[done..], offset + done as u64) {
-                    Ok(0) => break,
-                    Ok(n) => done += n,
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                    Err(err) => return reply.error(io_errno(err)),
-                }
-            }
-            reply.data(&buf[..done]);
+            let reply_data = self.reply_data;
+            self.answer(move || answer_read(&file, offset, size, reply_data, reply));
         }
 
         fn write(
@@ -792,18 +836,11 @@ mod linux {
                 Ok(file) => file,
                 Err(e) => return reply.error(e),
             };
-            // As pwrite answers: the bytes written before a failure, the error only when none
-            let mut done = 0;
-            while done < data.len() {
-                match file.write_at(&data[done..], offset + done as u64) {
-                    Ok(0) => break,
-                    Ok(n) => done += n,
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                    Err(err) if done == 0 => return reply.error(io_errno(err)),
-                    Err(_) => break,
-                }
+            if self.hold.is_none() {
+                return answer_write(&file, offset, data, reply);
             }
-            reply.written(done as u32);
+            let data = data.to_vec();
+            self.answer(move || answer_write(&file, offset, &data, reply));
         }
 
         fn write_zero_copy(
@@ -824,7 +861,7 @@ mod linux {
                 return data.copy_to_write(reply);
             }
             match self.file(fh) {
-                Ok(file) => data.write_to(file, offset, reply),
+                Ok(file) => self.answer(move || data.write_to(file, offset, reply)),
                 Err(e) => reply.error(e),
             }
         }
