@@ -2455,6 +2455,23 @@ impl Ring {
                 .all(|e| matches!(*e.state.lock(), EntryState::InKernel { .. }))
     }
 
+    /// Releases the payload buffers' pages after an idle wait of `serve` timed out, if the ring
+    /// is still idle; returns whether it released them.
+    fn release_if_idle(&self, io: &mut RingIo) -> bool {
+        // With DEFER_TASKRUN the kernel copies a request into a buffer only inside this
+        // thread's io_uring_enter, and posts its CQE there: an empty CQ now means no buffer
+        // holds an unread request until the next enter, and `idle` that userspace holds none
+        if !(io.io.completion().is_empty() && self.idle()) {
+            return false;
+        }
+        // SAFETY: as above, nothing reads or writes a payload buffer until this returns; the
+        // pools are not registered (`idle_release` is unset for this ring otherwise)
+        if let Err(err) = unsafe { self.mem.release_payloads() } {
+            warn!("io_uring: ring {} madvise failed: {err}", self.index);
+        }
+        true
+    }
+
     /// Returns `Ok` on a clean drain with `live.exited` set, `Err` when the ring is unusable.
     ///
     /// The ring leaves once nothing is pending in the kernel and either the connection ended
@@ -2484,30 +2501,25 @@ impl Ring {
                 .exit_checks
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // Once the eventfd poll is dead foreign commits cannot wake this thread, so the
-            // wait is bounded and flush_pending runs on every pass
-            let idle_wait = idle_release.filter(|_| !released && self.idle());
+            // wait is bounded and flush_pending runs on every pass; the idle wait is then off
+            let idle_wait = idle_release.filter(|_| !wake_dead && !released && self.idle());
             let timeout = if wake_dead {
                 Some(Duration::from_millis(10))
             } else {
                 idle_wait
             };
             match io.submit_and_wait(timeout) {
+                // An enter that submitted SQEs returns their count even when its wait then
+                // timed out, so an idle wait that ends with an empty CQ timed out too
+                Ok(_) if idle_wait.is_some() && io.io.completion().is_empty() => {
+                    released = self.release_if_idle(io);
+                    continue;
+                }
                 Ok(_) => {}
                 Err(e) if e.raw_os_error() == Some(libc::EINTR) => continue,
                 Err(e) if timeout.is_some() && e.raw_os_error() == Some(libc::ETIME) => {
                     if idle_wait.is_some() {
-                        // With DEFER_TASKRUN the kernel copies a request into a buffer only
-                        // inside this thread's io_uring_enter, and posts its CQE there: an
-                        // empty CQ now means no buffer holds an unread request until the next
-                        // enter, and `idle` that userspace holds none
-                        if io.io.completion().is_empty() && self.idle() {
-                            // SAFETY: as above, nothing reads or writes a payload buffer
-                            // until this returns; the pools are not registered (`idle`)
-                            if let Err(err) = unsafe { self.mem.release_payloads() } {
-                                warn!("io_uring: ring {} madvise failed: {err}", self.index);
-                            }
-                            released = true;
-                        }
+                        released = self.release_if_idle(io);
                     }
                     continue;
                 }
@@ -3222,13 +3234,15 @@ pub(crate) mod test {
     /// at byte 28, the result in `len` at byte 24. Older kernels ignore both fields
     /// A ring whose every entry waits in the kernel releases its payload buffers' pages once
     /// it waited `release_idle_after` with no CQE, and keeps them when the option is unset or
-    /// the buffers are registered. A timeout CQE on entry 0, long after, ends the ring.
+    /// the buffers are registered. Connection-ended CQEs on both entries, 600 ms on, end the
+    /// ring. The first wait also submits those SQEs, so the kernel reports the submission and
+    /// not its timeout: a release that waited for an ETIME would come only at 700 ms.
     #[test]
     fn an_idle_ring_releases_its_payloads_only_when_asked_and_unregistered() {
         for (case, after, registered, released) in [
-            ("asked", Some(Duration::from_millis(20)), false, true),
+            ("asked", Some(Duration::from_millis(350)), false, true),
             ("unset", None, false, false),
-            ("registered", Some(Duration::from_millis(20)), true, false),
+            ("registered", Some(Duration::from_millis(350)), true, false),
         ] {
             let Some(mut io) = try_ring_io(16, 32) else {
                 return;
@@ -3252,9 +3266,9 @@ pub(crate) mod test {
                 ring.release_idle_after(after);
             }
             ring.pools_registered.store(registered, Ordering::Relaxed);
-            // 300 ms on, both entries see the connection end: an expired timeout keeps its
+            // 600 ms on, both entries see the connection end: an expired timeout keeps its
             // link, and its own CQE names no entry
-            let ts = types::Timespec::new().nsec(300_000_000);
+            let ts = types::Timespec::new().nsec(600_000_000);
             let wait: squeue::Entry128 = opcode::Timeout::new(&ts)
                 .build()
                 .user_data(user_data(u16::MAX, 0))
