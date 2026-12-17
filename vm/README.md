@@ -49,8 +49,11 @@ gives the kernel cache and `vm/out` back to the caller after the guest, also whe
 is stopped. `make vm_bench BENCH_ARGS='...'` overrides the benchmark arguments;
 `PJDFS=0` is not passed through `make`, run `vm/vm.sh env PJDFS=0 /work/vm/guest/test.sh`
 to skip pjdfstest (about 3 minutes per io_uring mode; it runs with buffer pools where the
-kernel has them and with a payload buffer per entry). Each step of `test.sh` is stopped after
-`STEP_TIMEOUT` seconds (900) and counted as failed, so a hung test cannot hold the guest.
+kernel has them and with a payload buffer per entry; about 16 minutes per mode in a nested guest
+on an 8-vCPU cloud VM). Each step of `test.sh` has its own timeout, about three times its
+slowest measured time (60 s for the probe, 2700 s for each pjdfstest run). A step that runs past
+it is stopped and fails under its own name, so a hung test cannot hold the guest. `STEP_TIMEOUT`
+replaces every step's timeout.
 
 Two virtme-ng 1.35 quirks are handled in `vm.sh` and the image: it looks for modules under
 `lib/` while the Ubuntu debs unpack them under `usr/lib/` (a symlink in the cache), and the
