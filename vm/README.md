@@ -9,6 +9,7 @@ io_uring commands (FUSE 7.46). It boots in about 10 seconds.
 ```sh
 make vm_test                  # image, guest build, then the test suite in a 7.3.9 guest
 make vm_test KERNEL=v7.2.15   # any kernel.ubuntu.com/mainline version
+make vm_test KERNEL=7.3.9-debug   # 7.3.9 with KASAN and lockdep, built below
 make vm_bench                 # transport-bench, the plan suite, about 15 minutes
 vm/vm.sh /work/vm/guest/probe.sh   # one command in a guest, as root
 ```
@@ -42,6 +43,32 @@ this was written on; empty for no pinning), `VM_CACHE` (`vm/.cache`, about 380 M
 to skip pjdfstest (about 3 minutes per io_uring mode; it runs with buffer pools where the
 kernel has them and with a payload buffer per entry). Each step of `test.sh` is stopped after
 `STEP_TIMEOUT` seconds (900) and counted as failed, so a hung test cannot hold the guest.
+
+## The debug kernel
+
+`KERNEL=7.3.9-debug` boots linux 7.3.9 built with KASAN (generic, inline), lockdep through
+`PROVE_LOCKING`, `DEBUG_LIST`, `DEBUG_ATOMIC_SLEEP` and the hung task detector (60 s), for the
+abort and teardown tests: a use-after-free, a lock-order inversion, list corruption or a sleep in
+atomic context shows up in `dmesg`, which `test.sh` and `teardown.sh` check. FUSE, its io_uring
+transport, CUSE, io_uring, virtio and 9p are built in, so the guest needs no modules. It boots in
+about 25 seconds and runs the suite about twice as slowly as the release kernel.
+
+The kernel is not downloaded but built, once, in the image, as the calling user:
+
+```sh
+curl -O https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.9.tar.xz
+curl -O https://cdn.kernel.org/pub/linux/kernel/v7.x/sha256sums.asc
+gpg --auto-key-locate clear,wkd --locate-keys autosigner@kernel.org
+gpg --verify sha256sums.asc && grep linux-7.3.9.tar.xz sha256sums.asc | sha256sum -c -
+vm/kernel/build-debug.sh linux-7.3.9.tar.xz /tmp/linux-debug 16
+mkdir -p vm/.cache/7.3.9-debug && cp /tmp/linux-debug/out/bzImage vm/.cache/7.3.9-debug/
+```
+
+`build-debug.sh` merges `vm/kernel/debug.config` over `vng --kconfig`, fails if an option of the
+fragment did not survive `olddefconfig`, and fixes the build stamps, so the same tarball and
+image give the same bzImage: `vm.sh` boots it only if its sha256 is the one in
+`vm/kernel/7.3.9-debug.sha256`. `vm/kernel/7.3.9-debug.config` is the full config it was built
+with. The build tree takes about 3.3 GB and 6 minutes at `-j 16`.
 
 Two virtme-ng 1.35 quirks are handled in `vm.sh` and the image: it looks for modules under
 `lib/` while the Ubuntu debs unpack them under `usr/lib/` (a symlink in the cache), and the
