@@ -70,6 +70,8 @@ use log::debug;
 use log::error;
 use log::info;
 use log::warn;
+use parking_lot::Mutex;
+use parking_lot::MutexGuard;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -2768,8 +2770,18 @@ impl SimpleFS {
 const TTL: Duration = Duration::ZERO;
 
 /// Serves a [`SimpleFS`] through [`Filesystem`]. Each method has the operation of its name
-/// answer the request, and replies with what the operation answers
-struct SyncSimpleFS(SimpleFS);
+/// answer the request, and replies with what the operation answers.
+///
+/// The records of a `SimpleFS` are files it reads, changes and writes back, so one operation
+/// runs at a time, as in the async API: requests arrive on several threads at once with
+/// `--n-threads` above 1, over `/dev/fuse` and over io_uring alike
+struct SyncSimpleFS(Mutex<SimpleFS>);
+
+impl SyncSimpleFS {
+    fn fs(&self) -> MutexGuard<'_, SimpleFS> {
+        self.0.lock()
+    }
+}
 
 fn reply_entry(reply: ReplyEntry, result: Result<FileAttr, Errno>) {
     match result {
@@ -2852,17 +2864,17 @@ fn reply_xattr(reply: ReplyXattr, result: Result<Vec<u8>, Errno>, size: u32) {
 
 impl Filesystem for SyncSimpleFS {
     fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> io::Result<()> {
-        self.0.init(config)
+        self.0.get_mut().init(config)
     }
 
     fn lookup(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        reply_entry(reply, self.0.lookup(&req.into(), parent, name));
+        reply_entry(reply, self.fs().lookup(&req.into(), parent, name));
     }
 
     fn forget(&self, _req: &Request, _ino: INodeNo, _nlookup: u64) {}
 
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
-        reply_attr(reply, self.0.getattr(ino));
+        reply_attr(reply, self.fs().getattr(ino));
     }
 
     fn setattr(
@@ -2894,12 +2906,13 @@ impl Filesystem for SyncSimpleFS {
         };
         reply_attr(
             reply,
-            self.0.setattr(&req.into(), ino, changes, fh, kill_suid_gid),
+            self.fs()
+                .setattr(&req.into(), ino, changes, fh, kill_suid_gid),
         );
     }
 
     fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
-        reply_data(reply, self.0.readlink(ino));
+        reply_data(reply, self.fs().readlink(ino));
     }
 
     fn mknod(
@@ -2915,7 +2928,8 @@ impl Filesystem for SyncSimpleFS {
     ) {
         reply_entry(
             reply,
-            self.0.mknod(&req.into(), parent, name, mode, rdev, owner),
+            self.fs()
+                .mknod(&req.into(), parent, name, mode, rdev, owner),
         );
     }
 
@@ -2929,15 +2943,18 @@ impl Filesystem for SyncSimpleFS {
         owner: Owner,
         reply: ReplyEntry,
     ) {
-        reply_entry(reply, self.0.mkdir(&req.into(), parent, name, mode, owner));
+        reply_entry(
+            reply,
+            self.fs().mkdir(&req.into(), parent, name, mode, owner),
+        );
     }
 
     fn unlink(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        reply_empty(reply, self.0.unlink(&req.into(), parent, name));
+        reply_empty(reply, self.fs().unlink(&req.into(), parent, name));
     }
 
     fn rmdir(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        reply_empty(reply, self.0.rmdir(&req.into(), parent, name));
+        reply_empty(reply, self.fs().rmdir(&req.into(), parent, name));
     }
 
     fn symlink(
@@ -2951,7 +2968,7 @@ impl Filesystem for SyncSimpleFS {
     ) {
         reply_entry(
             reply,
-            self.0
+            self.fs()
                 .symlink(&req.into(), parent, link_name, target, owner),
         );
     }
@@ -2969,7 +2986,7 @@ impl Filesystem for SyncSimpleFS {
     ) {
         reply_empty(
             reply,
-            self.0
+            self.fs()
                 .rename(&req.into(), parent, name, newparent, newname, flags, owner),
         );
     }
@@ -2982,7 +2999,7 @@ impl Filesystem for SyncSimpleFS {
         newname: &OsStr,
         reply: ReplyEntry,
     ) {
-        reply_entry(reply, self.0.link(&req.into(), ino, newparent, newname));
+        reply_entry(reply, self.fs().link(&req.into(), ino, newparent, newname));
     }
 
     fn open(
@@ -2993,7 +3010,7 @@ impl Filesystem for SyncSimpleFS {
         _kill_suid_gid: bool,
         reply: ReplyOpen,
     ) {
-        reply_opened(reply, self.0.open(&req.into(), ino, flags));
+        reply_opened(reply, self.fs().open(&req.into(), ino, flags));
     }
 
     fn read(
@@ -3007,7 +3024,7 @@ impl Filesystem for SyncSimpleFS {
         _lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        match self.0.open_read(ino, fh, offset, size, flags) {
+        match self.fs().open_read(ino, fh, offset, size, flags) {
             Ok((file, read_size)) => reply.fill(read_size, |buf| read_up_to(&file, buf, offset)),
             Err(error) => reply.error(error),
         }
@@ -3027,7 +3044,7 @@ impl Filesystem for SyncSimpleFS {
     ) {
         reply_written(
             reply,
-            self.0
+            self.fs()
                 .write(&req.into(), ino, fh, offset, data, write_flags),
         );
     }
@@ -3042,12 +3059,12 @@ impl Filesystem for SyncSimpleFS {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
-        self.0.release(ino);
+        self.fs().release(ino);
         reply.ok();
     }
 
     fn opendir(&self, req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
-        reply_opened(reply, self.0.opendir(&req.into(), ino, flags));
+        reply_opened(reply, self.fs().opendir(&req.into(), ino, flags));
     }
 
     fn readdir(
@@ -3058,7 +3075,7 @@ impl Filesystem for SyncSimpleFS {
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
-        let read = self.0.readdir(ino, offset, |ino, offset, kind, name| {
+        let read = self.fs().readdir(ino, offset, |ino, offset, kind, name| {
             reply.add(ino, offset, kind, name)
         });
         match read {
@@ -3075,12 +3092,12 @@ impl Filesystem for SyncSimpleFS {
         _flags: OpenFlags,
         reply: ReplyEmpty,
     ) {
-        self.0.release(ino);
+        self.fs().release(ino);
         reply.ok();
     }
 
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
-        match self.0.statfs() {
+        match self.fs().statfs() {
             Ok(capacity) => reply.statfs(
                 capacity.blocks,
                 capacity.blocks_free,
@@ -3105,15 +3122,15 @@ impl Filesystem for SyncSimpleFS {
         _position: u32,
         reply: ReplyEmpty,
     ) {
-        reply_empty(reply, self.0.setxattr(&req.into(), ino, name, value));
+        reply_empty(reply, self.fs().setxattr(&req.into(), ino, name, value));
     }
 
     fn getxattr(&self, req: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
-        reply_xattr(reply, self.0.getxattr(&req.into(), ino, name), size);
+        reply_xattr(reply, self.fs().getxattr(&req.into(), ino, name), size);
     }
 
     fn listxattr(&self, _req: &Request, ino: INodeNo, size: u32, reply: ReplyXattr) {
-        let names = self.0.listxattr(ino).map(|names| {
+        let names = self.fs().listxattr(ino).map(|names| {
             // Convert to concatenated null-terminated strings
             let mut bytes = vec![];
             for name in names {
@@ -3126,11 +3143,11 @@ impl Filesystem for SyncSimpleFS {
     }
 
     fn removexattr(&self, req: &Request, ino: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        reply_empty(reply, self.0.removexattr(&req.into(), ino, name));
+        reply_empty(reply, self.fs().removexattr(&req.into(), ino, name));
     }
 
     fn access(&self, req: &Request, ino: INodeNo, mask: AccessFlags, reply: ReplyEmpty) {
-        reply_empty(reply, self.0.access(&req.into(), ino, mask));
+        reply_empty(reply, self.fs().access(&req.into(), ino, mask));
     }
 
     fn create(
@@ -3147,7 +3164,8 @@ impl Filesystem for SyncSimpleFS {
     ) {
         reply_created(
             reply,
-            self.0.create(&req.into(), parent, name, mode, flags, owner),
+            self.fs()
+                .create(&req.into(), parent, name, mode, flags, owner),
         );
     }
 
@@ -3161,7 +3179,7 @@ impl Filesystem for SyncSimpleFS {
         _mask: fuser::StatxMask,
         reply: fuser::ReplyStatx,
     ) {
-        match self.0.statx(ino) {
+        match self.fs().statx(ino) {
             Ok(attr) => reply.statx(&TTL, &attr),
             Err(error) => reply.error(error),
         }
@@ -3179,7 +3197,7 @@ impl Filesystem for SyncSimpleFS {
         _out_size: u32,
         reply: fuser::ReplyIoctl,
     ) {
-        match self.0.ioctl(ino, cmd, in_data) {
+        match self.fs().ioctl(ino, cmd, in_data) {
             Ok(data) => reply.ioctl(0, &data),
             Err(error) => reply.error(error),
         }
@@ -3198,7 +3216,7 @@ impl Filesystem for SyncSimpleFS {
     ) {
         reply_created(
             reply,
-            self.0.tmpfile(&req.into(), parent, mode, flags, owner),
+            self.fs().tmpfile(&req.into(), parent, mode, flags, owner),
         );
     }
 
@@ -3215,7 +3233,7 @@ impl Filesystem for SyncSimpleFS {
     ) {
         reply_empty(
             reply,
-            self.0.fallocate(&req.into(), ino, offset, length, mode),
+            self.fs().fallocate(&req.into(), ino, offset, length, mode),
         );
     }
 
@@ -3234,7 +3252,7 @@ impl Filesystem for SyncSimpleFS {
     ) {
         reply_written(
             reply,
-            self.0.copy_file_range(
+            self.fs().copy_file_range(
                 &req.into(),
                 src_inode,
                 src_fh,
@@ -4069,7 +4087,7 @@ fn main() {
         let fs = fuser::asynchronous::AsyncAdapter::new(async_api::AsyncSimpleFS::new(fs));
         fuser::mount(fs, &args.mount_point, &cfg)
     } else {
-        fuser::mount(SyncSimpleFS(fs), &args.mount_point, &cfg)
+        fuser::mount(SyncSimpleFS(Mutex::new(fs)), &args.mount_point, &cfg)
     };
     if let Err(e) = result {
         // Return a special error code for permission denied, which usually indicates that
