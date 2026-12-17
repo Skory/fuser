@@ -15,7 +15,7 @@ license.workspace = true
 repository.workspace = true
 documentation = "https://docs.rs/fuser"
 homepage = "https://github.com/cberner/fuser"
-version = "0.19.0"
+version = "0.20.0"
 edition.workspace = true
 rust-version.workspace = true
 readme = "README.md"
@@ -25,53 +25,54 @@ categories = ["external-ffi-bindings", "api-bindings", "filesystem", "os::unix-a
 build = "build.rs"
 
 [dependencies]
-bitflags = "2.9"
-libc = "0.2.51"
-log = "0.4.6"
-memchr = "2.7.2"
-num_enum = "0.7.5"
+bitflags = "2.13.2"
+libc = "0.2.191"
+log = "0.4.35"
+memchr = "2.8.3"
+num_enum = "0.7.6"
 page_size = "0.6.0"
-parking_lot = "0.12"
-ref-cast = "1.0.25"
-serde = { version = "1.0.102", features = ["std", "derive"], optional = true }
-smallvec = "1.6.1"
-async-trait = { version = "0.1", optional = true }
-tokio = { version = "1.48.0", features = ["rt", "rt-multi-thread"], optional = true }
-zerocopy = { version = "0.8", features = ["derive"] }
-nix = { version = "0.31.0", features = ["fs", "user", "poll", "socket", "uio", "mount", "process", "ioctl"] }
+parking_lot = "0.12.5"
+ref-cast = "1.0.27"
+serde = { version = "1.0.229", features = ["std", "derive"], optional = true }
+smallvec = "1.16.6"
+tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "sync"], optional = true }
+zerocopy = { version = "0.8.64", features = ["derive"] }
+nix = { version = "0.32.0", features = ["fs", "user", "poll", "socket", "uio", "mount", "process", "ioctl"] }
 
 # The io-uring crate does not compile on macOS, which builds with --all-features
 [target.'cfg(target_os = "linux")'.dependencies]
 io-uring = { version = "0.7.14", optional = true }
 
 [dev-dependencies]
-env_logger = "0.11.7"
-clap = { version = "4.4", features = ["cargo", "derive"] }
-rmp-serde = "1.3.0"
-serde = { version = "1.0.102", features = ["std", "derive"] }
-tempfile = "3.10.1"
-nix = { version = "0.31.0", features = ["poll", "fs", "ioctl", "mman"] }
+env_logger = "0.11.12"
+clap = { version = "4.6.9", features = ["cargo", "derive"] }
+rmp-serde = "1.3.1"
+serde = { version = "1.0.229", features = ["std", "derive"] }
+tempfile = "3.27.0"
+nix = { version = "0.32.0", features = ["poll", "fs", "ioctl", "mman"] }
+# The locks of the examples and of the tests of the async API, which need no runtime
+tokio = { version = "1.54.1", features = ["sync"] }
 
 [build-dependencies]
-pkg-config = "0.3.14"
+pkg-config = "0.3.34"
 
 [features]
 default = []
-experimental = ["async-trait", "tokio"]
+# Experimental, macOS only: mount through macOS's own NFS client instead of macFUSE, by serving
+# NFSv4.1 on a Unix-domain socket from within the process. Elsewhere it does nothing
+experimental-macos-nfs = []
 # FUSE-over-io_uring transport (Linux 6.14+); the module is compiled out elsewhere
 io-uring = ["dep:io-uring", "nix/mman", "nix/event", "nix/feature", "nix/resource", "nix/sched"]
 libfuse = []
 libfuse2 = ["libfuse"]
 libfuse3 = ["libfuse"]
 serializable = ["serde"]
-# Disable mount implementations. Code will compile but won't work.
-# Can be used like this on Linux to check macOS code compiles:
-# cargo check --target x86_64-apple-darwin --features=macos-no-mount
-macos-no-mount = []
+# Run the methods of an `AsyncFilesystem` as tasks of a tokio runtime. Without it, each runs on
+# the session thread that read its request
+tokio = ["dep:tokio"]
 
 [[example]]
 name = "async_hello"
-required-features = ["experimental"]
 
 [[example]]
 name = "poll"
@@ -97,3 +98,7 @@ required-features = ["io-uring"]
 
 [[example]]
 name = "passthrough_fork"
+
+[package.metadata.docs.rs]
+# For `AsyncAdapter::with_runtime()`, which only exists with it
+features = ["tokio"]

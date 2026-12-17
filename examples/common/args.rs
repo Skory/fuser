@@ -49,6 +49,9 @@ pub struct CommonArgs {
     /// Ask for zero-copy queues (Linux 7.3, CAP_SYS_ADMIN; buffer pools otherwise)
     #[clap(long)]
     pub io_uring_zero_copy: bool,
+    /// Extra mount option passed through verbatim, e.g. `-o noatime`
+    #[clap(short = 'o', long = "option")]
+    pub options: Vec<String>,
 }
 
 impl CommonArgs {
@@ -73,6 +76,9 @@ impl CommonArgs {
         config.io_uring_bufpool_buffers = self.io_uring_bufpool_buffers;
         config.io_uring_register_bufpool = self.io_uring_register_bufpool;
         config.io_uring_zero_copy = self.io_uring_zero_copy;
+        config
+            .mount_options
+            .extend(self.options.iter().cloned().map(MountOption::CUSTOM));
         config
     }
 }

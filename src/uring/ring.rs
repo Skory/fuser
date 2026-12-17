@@ -2868,7 +2868,7 @@ pub(crate) mod test {
     const NOT_FUSE: &str = "/dev/zero";
 
     fn not_fuse() -> Arc<DevFuse> {
-        Arc::new(DevFuse(File::open(NOT_FUSE).unwrap()))
+        Arc::new(DevFuse::new(File::open(NOT_FUSE).unwrap()))
     }
 
     /// A ring of `n` entries on a non-FUSE device, one queue per entry
@@ -6664,7 +6664,7 @@ pub(crate) mod test {
             let addr = payload_addr(e);
             let mut handler = |commit: RingCommit, request: SplitRequest<'_>| {
                 let reply: ReplyData =
-                    Reply::new(crate::ll::RequestId(52), ReplySender::Ring(commit.clone()));
+                    Reply::new(crate::ll::RequestId(52), ReplySender::ring(commit.clone()));
                 reply.fill(8, |buf| {
                     assert_eq!(buf, [0; 8]);
                     assert_ne!(buf.as_ptr() as usize, addr, "a heap buffer while borrowed");
@@ -6684,7 +6684,7 @@ pub(crate) mod test {
             ring.live.lock().pending.clear();
             let mut handler = |commit: RingCommit, request: SplitRequest<'_>| {
                 let reply: ReplyData =
-                    Reply::new(crate::ll::RequestId(53), ReplySender::Ring(commit.clone()));
+                    Reply::new(crate::ll::RequestId(53), ReplySender::ring(commit.clone()));
                 let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     reply.fill(8, |_| -> Result<usize, Errno> {
                         panic!("deliberate panic in a fill closure")

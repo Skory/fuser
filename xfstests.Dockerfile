@@ -28,6 +28,8 @@ ENV PATH=/root/.cargo/bin:$PATH
 RUN mkdir -p /code && cd /code && git clone https://github.com/fleetfs/fuse-xfstests && cd fuse-xfstests \
   && git checkout fleetfs-xfs-v2026.03.20 && make
 
+# Declared after fuse-xfstests is built, so that images built with different features share
+# the layers above
 ARG BUILD_FEATURES
 
 ADD . /code/fuser/

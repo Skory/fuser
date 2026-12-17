@@ -148,7 +148,7 @@ const PAGE: usize = 4096;
 /// Upper bound of one fio run, so a slow transport cannot stall the whole matrix; fio reports
 /// the rate over the bytes it moved.
 const FIO_RUNTIME_SECS: u32 = 15;
-/// Clock ticks per second of the utime and stime fields of /proc/<pid>/stat (USER_HZ, fixed
+/// Clock ticks per second of the utime and stime fields of `/proc/<pid>/stat` (USER_HZ, fixed
 /// by the procfs ABI on x86 and arm64).
 const USER_HZ: f64 = 100.0;
 const NAME_WIDTH: usize = 28;
@@ -615,7 +615,7 @@ impl CpuTimes {
 }
 
 /// CPU seconds process `pid` has run so far: the sum of its live threads' run time from
-/// /proc/<pid>/task/*/schedstat (nanoseconds), or utime plus stime from /proc/<pid>/stat
+/// `/proc/<pid>/task/*/schedstat` (nanoseconds), or utime plus stime from `/proc/<pid>/stat`
 /// (10 ms ticks, but counting exited threads) where schedstat is missing.
 fn process_cpu_secs(pid: u32) -> anyhow::Result<f64> {
     if let Some(secs) = schedstat_secs(pid) {
@@ -647,7 +647,7 @@ struct Rss {
     anon_kb: u64,
 }
 
-/// `VmRSS` and `RssAnon` of /proc/<pid>/status.
+/// `VmRSS` and `RssAnon` of `/proc/<pid>/status`.
 fn process_rss(pid: u32) -> anyhow::Result<Rss> {
     let path = format!("/proc/{pid}/status");
     let status = std::fs::read_to_string(&path).with_context(|| format!("reading {path}"))?;
