@@ -48,10 +48,10 @@ pub(crate) enum RequestError {
 /// distinguish between multiple concurrent requests. The unique id of a request may be
 /// reused in later requests after it has completed.
 ///
-/// This can be retrieve for any request using `Request::unique`.  The kernel
-/// will send an `Interrupt` request to cancel requests in progress.  It's
-/// important to handle this for any requests that may block indefinitely, like
-/// `SetLkW`.
+/// This can be retrieved for any request using `Request::unique`. When the process
+/// waiting on a request is signalled, the kernel interrupts it through
+/// [`Filesystem::interrupt`](crate::Filesystem::interrupt), which a filesystem should
+/// implement if its requests may block indefinitely, as a `setlk` that sleeps does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serializable", derive(Serialize, Deserialize))]
 pub struct RequestId(pub u64);
@@ -475,13 +475,10 @@ mod op {
                 // During certain operation, macOS use some helper that send request to the mountpoint with `crtime` set to 0xffffffff83da4f80.
                 // That value correspond to `-2_082_844_800u64` which is the difference between the date 1904-01-01 and 1970-01-01 because macOS epoch start at 1904 and not 1970.
                 // https://github.com/macfuse/macfuse/issues/1042
-                if self.arg.crtime == 0xffffffff83da4f80 {
+                if self.arg.crtime == -2_082_844_800 {
                     None
                 } else {
-                    Some(
-                        SystemTime::UNIX_EPOCH
-                            + std::time::Duration::new(self.arg.crtime, self.arg.crtimensec),
-                    )
+                    Some(system_time_from_time(self.arg.crtime, self.arg.crtimensec))
                 }
             } else {
                 None
@@ -492,10 +489,10 @@ mod op {
         pub(crate) fn chgtime(&self) -> Option<SystemTime> {
             #[cfg(target_os = "macos")]
             if self.valid().contains(FattrFlags::FATTR_CHGTIME) {
-                Some(
-                    SystemTime::UNIX_EPOCH
-                        + std::time::Duration::new(self.arg.chgtime, self.arg.chgtimensec),
-                )
+                Some(system_time_from_time(
+                    self.arg.chgtime,
+                    self.arg.chgtimensec,
+                ))
             } else {
                 None
             }
@@ -505,10 +502,10 @@ mod op {
         pub(crate) fn bkuptime(&self) -> Option<SystemTime> {
             #[cfg(target_os = "macos")]
             if self.valid().contains(FattrFlags::FATTR_BKUPTIME) {
-                Some(
-                    SystemTime::UNIX_EPOCH
-                        + std::time::Duration::new(self.arg.bkuptime, self.arg.bkuptimensec),
-                )
+                Some(system_time_from_time(
+                    self.arg.bkuptime,
+                    self.arg.bkuptimensec,
+                ))
             } else {
                 None
             }
@@ -657,6 +654,9 @@ mod op {
     pub(crate) struct Rename<'a> {
         header: &'a fuse_in_header,
         arg: &'a fuse_rename_in,
+        /// The `renamex_np` flags, carried only by macFUSE's extended layout
+        #[cfg(target_os = "macos")]
+        flags: u32,
         name: &'a Path,
         newname: &'a Path,
     }
@@ -678,7 +678,7 @@ mod op {
         /// reply with an EINVAL error.
         #[cfg(target_os = "macos")]
         pub(crate) fn flags(&self) -> crate::RenameFlags {
-            crate::RenameFlags::from_bits_retain(self.arg.flags)
+            crate::RenameFlags::from_bits_retain(self.flags)
         }
     }
 
@@ -1061,6 +1061,21 @@ mod op {
         }
     }
 
+    /// How much of `fuse_init_out` to send. The layout follows the protocol version both sides
+    /// speak, the lower of the two minors, not the peer's alone: a peer newer than fuser may
+    /// pick its protocol from the size of the reply, and would otherwise expect layouts fuser
+    /// does not send.
+    pub(crate) fn init_out_size(peer_minor: u32, our_minor: u32) -> usize {
+        let minor = peer_minor.min(our_minor);
+        if minor < 5 {
+            FUSE_COMPAT_INIT_OUT_SIZE
+        } else if minor < 23 {
+            FUSE_COMPAT_22_INIT_OUT_SIZE
+        } else {
+            size_of::<fuse_init_out>()
+        }
+    }
+
     #[derive(Debug)]
     pub(crate) struct Init<'a> {
         #[expect(dead_code)]
@@ -1072,6 +1087,8 @@ mod op {
     impl Init<'_> {
         pub(crate) fn capabilities(&self) -> InitFlags {
             let flags = InitFlags::from_bits_retain(u64::from(self.arg.flags));
+            // macFUSE has no flags2
+            #[cfg(not(target_os = "macos"))]
             if flags.contains(InitFlags::FUSE_INIT_EXT) {
                 return InitFlags::from_bits_retain(
                     u64::from(self.arg.flags) | (u64::from(self.arg.flags2) << 32),
@@ -1087,10 +1104,15 @@ mod op {
         }
 
         pub(crate) fn reply(&self, config: &crate::KernelConfig) -> ResponseData {
+            #[cfg(not(target_os = "macos"))]
             let flags = config.requested | InitFlags::FUSE_INIT_EXT;
+            #[cfg(target_os = "macos")]
+            let flags = config.requested;
             // use requested features and reported as capable
             let flags = flags & self.capabilities();
 
+            // The fields set below exist only in protocol versions macFUSE does not speak
+            #[cfg_attr(target_os = "macos", expect(unused_mut))]
             let mut init = fuse_init_out {
                 major: FUSE_KERNEL_VERSION,
                 minor: FUSE_KERNEL_MINOR_VERSION,
@@ -1104,22 +1126,23 @@ mod op {
                 unused2: 0,
                 flags2: flags.pair().1,
                 max_stack_depth: 0,
-                reserved: [0; 6],
+                request_timeout: 0,
+                unused: [0; 11],
             };
 
+            #[cfg(not(target_os = "macos"))]
             if flags.contains(InitFlags::FUSE_PASSTHROUGH) {
                 init.max_stack_depth = config.max_stack_depth;
             }
+            #[cfg(not(target_os = "macos"))]
+            if flags.contains(InitFlags::FUSE_REQUEST_TIMEOUT) {
+                init.request_timeout = config.request_timeout;
+            }
 
             let init = init.as_bytes();
-            let init = if self.arg.minor < 5 {
-                &init[..FUSE_COMPAT_INIT_OUT_SIZE]
-            } else if self.arg.minor < 23 {
-                &init[..FUSE_COMPAT_22_INIT_OUT_SIZE]
-            } else {
-                init
-            };
-            ResponseData::new_data(init)
+            ResponseData::new_data(
+                &init[..init_out_size(self.arg.minor, FUSE_KERNEL_MINOR_VERSION)],
+            )
         }
 
         /// Reply with only our version, used when kernel major version > our major version.
@@ -1138,7 +1161,8 @@ mod op {
                 unused2: 0,
                 flags2: 0,
                 max_stack_depth: 0,
-                reserved: [0; 6],
+                request_timeout: 0,
+                unused: [0; 11],
             };
             ResponseData::new_data(init.as_bytes())
         }
@@ -1296,6 +1320,11 @@ mod op {
         pub(crate) fn sleep(&self) -> bool {
             self.wait
         }
+        /// Whether this is a BSD `flock(2)` lock rather than a POSIX one. The kernel sends
+        /// these only once `FUSE_FLOCK_LOCKS` is negotiated
+        pub(crate) fn flock(&self) -> bool {
+            self.arg.lk_flags & crate::ll::fuse_abi::consts::FUSE_LK_FLOCK != 0
+        }
     }
 
     /// Check file access permissions.
@@ -1433,6 +1462,9 @@ mod op {
     /// should reply to the [`Interrupt`] request with an [`Errno::EAGAIN`] error.
     /// In case (1) the [`Interrupt`] request will be requeued.  In case (2) the
     /// [`Interrupt`] reply will be ignored.
+    ///
+    /// The session never answers `EAGAIN`: it holds the interrupt itself, as
+    /// `crate::interrupt` describes.
     #[derive(Debug)]
     pub(crate) struct Interrupt<'a> {
         #[expect(dead_code)]
@@ -1607,7 +1639,7 @@ mod op {
 
     /// Rename a file.
     ///
-    /// TODO: Document the differences to [`Rename`] and [`Exchange`]
+    /// TODO: Document the differences to [`Rename`]
     #[derive(Debug)]
     pub(crate) struct Rename2<'a> {
         #[expect(dead_code)]
@@ -1735,48 +1767,6 @@ mod op {
         }
     }
 
-    /// `MacOS` only: Query extended times (`bkuptime` and `crtime`). Set `fuse_init_out.flags`
-    /// during init to `FUSE_XTIMES` to enable
-    #[cfg(target_os = "macos")]
-    #[derive(Debug)]
-    pub(crate) struct GetXTimes<'a> {
-        header: &'a fuse_in_header,
-    }
-    #[cfg(target_os = "macos")]
-    impl GetXTimes<'_> {
-        pub(crate) fn nodeid(&self) -> INodeNo {
-            INodeNo(self.header.nodeid)
-        }
-    }
-    // API TODO: Consider `rename2(RENAME_EXCHANGE)`
-    /// `MacOS` only (undocumented)
-    #[cfg(target_os = "macos")]
-    #[derive(Debug)]
-    pub(crate) struct Exchange<'a> {
-        #[expect(dead_code)]
-        header: &'a fuse_in_header,
-        arg: &'a fuse_exchange_in,
-        oldname: &'a Path,
-        newname: &'a Path,
-    }
-    #[cfg(target_os = "macos")]
-    impl<'a> Exchange<'a> {
-        pub(crate) fn from(&self) -> FilenameInDir<'a> {
-            FilenameInDir::<'a> {
-                dir: INodeNo(self.arg.olddir),
-                name: self.oldname,
-            }
-        }
-        pub(crate) fn to(&self) -> FilenameInDir<'a> {
-            FilenameInDir::<'a> {
-                dir: INodeNo(self.arg.newdir),
-                name: self.newname,
-            }
-        }
-        pub(crate) fn options(&self) -> u64 {
-            self.arg.options
-        }
-    }
     /// TODO: Document
     #[derive(Debug)]
     pub(crate) struct CuseInit<'a> {
@@ -1838,6 +1828,16 @@ mod op {
             fuse_opcode::FUSE_RENAME => Operation::Rename(Rename {
                 header,
                 arg: data.fetch()?,
+                // macFUSE adds the renamex_np flags only when it offers FUSE_RENAME_SWAP, which
+                // fuser always requests: as in its libfuse, the layout follows that capability.
+                // The NFS backend, which does not offer it, sends the plain layout
+                #[cfg(target_os = "macos")]
+                flags: if negotiated.contains(InitFlags::FUSE_RENAME_SWAP) {
+                    let ext: &fuse_rename_in_macos_ext = data.fetch()?;
+                    ext.flags
+                } else {
+                    0
+                },
                 name: data.fetch_str()?.as_ref(),
                 newname: data.fetch_str()?.as_ref(),
             }),
@@ -2050,15 +2050,6 @@ mod op {
                 header,
                 name: data.fetch_str()?,
             }),
-            #[cfg(target_os = "macos")]
-            fuse_opcode::FUSE_GETXTIMES => Operation::GetXTimes(GetXTimes { header }),
-            #[cfg(target_os = "macos")]
-            fuse_opcode::FUSE_EXCHANGE => Operation::Exchange(Exchange {
-                header,
-                arg: data.fetch()?,
-                oldname: data.fetch_str()?.as_ref(),
-                newname: data.fetch_str()?.as_ref(),
-            }),
 
             fuse_opcode::CUSE_INIT => Operation::CuseInit(CuseInit {
                 header,
@@ -2124,10 +2115,6 @@ pub(crate) enum Operation<'a> {
 
     #[cfg(target_os = "macos")]
     SetVolName(SetVolName<'a>),
-    #[cfg(target_os = "macos")]
-    GetXTimes(GetXTimes<'a>),
-    #[cfg(target_os = "macos")]
-    Exchange(Exchange<'a>),
 
     #[allow(dead_code)]
     CuseInit(CuseInit<'a>),
@@ -2314,16 +2301,6 @@ impl fmt::Display for Operation<'_> {
 
             #[cfg(target_os = "macos")]
             Operation::SetVolName(x) => write!(f, "SETVOLNAME name {:?}", x.name()),
-            #[cfg(target_os = "macos")]
-            Operation::GetXTimes(_) => write!(f, "GETXTIMES"),
-            #[cfg(target_os = "macos")]
-            Operation::Exchange(x) => write!(
-                f,
-                "EXCHANGE from {:?}, to {:?}, options {:#x}",
-                x.from(),
-                x.to(),
-                x.options()
-            ),
 
             Operation::CuseInit(_) => write!(f, "CUSE_INIT"),
         }
@@ -2566,6 +2543,7 @@ mod tests {
     use crate::ll::request::*;
     use crate::ll::test::AlignedBuf;
     use crate::ll::test::AlignedData;
+    #[cfg(target_os = "linux")]
     use crate::ll::test::Rng;
 
     #[cfg(target_endian = "big")]
@@ -2625,9 +2603,33 @@ mod tests {
         0x66, 0x6f, 0x6f, 0x2e, 0x74, 0x78, 0x74, 0x00, // name
     ]);
 
-    // macFUSE sends the extended fuse_rename_in layout, which carries the renamex_np flags
+    #[cfg(target_endian = "big")]
+    const RENAME_REQUEST: AlignedData<[u8; 64]> = AlignedData([
+        0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x0c, // len, opcode
+        0xde, 0xad, 0xbe, 0xef, 0xba, 0xad, 0xd0, 0x0d, // unique
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, // nodeid
+        0xc0, 0x01, 0xd0, 0x0d, 0xc0, 0x01, 0xca, 0xfe, // uid, gid
+        0xc0, 0xde, 0xba, 0x5e, 0x00, 0x00, 0x00, 0x00, // pid, padding
+        0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, // newdir
+        0x6f, 0x6c, 0x64, 0x2e, 0x74, 0x78, 0x74, 0x00, // name
+        0x6e, 0x65, 0x77, 0x2e, 0x74, 0x78, 0x74, 0x00, // newname
+    ]);
+
+    #[cfg(target_endian = "little")]
+    const RENAME_REQUEST: AlignedData<[u8; 64]> = AlignedData([
+        0x40, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, // len, opcode
+        0x0d, 0xf0, 0xad, 0xba, 0xef, 0xbe, 0xad, 0xde, // unique
+        0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, // nodeid
+        0x0d, 0xd0, 0x01, 0xc0, 0xfe, 0xca, 0x01, 0xc0, // uid, gid
+        0x5e, 0xba, 0xde, 0xc0, 0x00, 0x00, 0x00, 0x00, // pid, padding
+        0x00, 0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99, // newdir
+        0x6f, 0x6c, 0x64, 0x2e, 0x74, 0x78, 0x74, 0x00, // name
+        0x6e, 0x65, 0x77, 0x2e, 0x74, 0x78, 0x74, 0x00, // newname
+    ]);
+
+    // macFUSE's extended fuse_rename_in layout, which carries the renamex_np flags
     #[cfg(all(target_endian = "big", target_os = "macos"))]
-    const RENAME_REQUEST: AlignedData<[u8; 72]> = AlignedData([
+    const RENAME_EXT_REQUEST: AlignedData<[u8; 72]> = AlignedData([
         0x00, 0x00, 0x00, 0x48, 0x00, 0x00, 0x00, 0x0c, // len, opcode
         0xde, 0xad, 0xbe, 0xef, 0xba, 0xad, 0xd0, 0x0d, // unique
         0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, // nodeid
@@ -2640,7 +2642,7 @@ mod tests {
     ]);
 
     #[cfg(all(target_endian = "little", target_os = "macos"))]
-    const RENAME_REQUEST: AlignedData<[u8; 72]> = AlignedData([
+    const RENAME_EXT_REQUEST: AlignedData<[u8; 72]> = AlignedData([
         0x48, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, // len, opcode
         0x0d, 0xf0, 0xad, 0xba, 0xef, 0xbe, 0xad, 0xde, // unique
         0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, // nodeid
@@ -2648,30 +2650,6 @@ mod tests {
         0x5e, 0xba, 0xde, 0xc0, 0x00, 0x00, 0x00, 0x00, // pid, padding
         0x00, 0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99, // newdir
         0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // flags (RENAME_SWAP), padding
-        0x6f, 0x6c, 0x64, 0x2e, 0x74, 0x78, 0x74, 0x00, // name
-        0x6e, 0x65, 0x77, 0x2e, 0x74, 0x78, 0x74, 0x00, // newname
-    ]);
-
-    #[cfg(all(target_endian = "big", not(target_os = "macos")))]
-    const RENAME_REQUEST: AlignedData<[u8; 64]> = AlignedData([
-        0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x0c, // len, opcode
-        0xde, 0xad, 0xbe, 0xef, 0xba, 0xad, 0xd0, 0x0d, // unique
-        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, // nodeid
-        0xc0, 0x01, 0xd0, 0x0d, 0xc0, 0x01, 0xca, 0xfe, // uid, gid
-        0xc0, 0xde, 0xba, 0x5e, 0x00, 0x00, 0x00, 0x00, // pid, padding
-        0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, // newdir
-        0x6f, 0x6c, 0x64, 0x2e, 0x74, 0x78, 0x74, 0x00, // name
-        0x6e, 0x65, 0x77, 0x2e, 0x74, 0x78, 0x74, 0x00, // newname
-    ]);
-
-    #[cfg(all(target_endian = "little", not(target_os = "macos")))]
-    const RENAME_REQUEST: AlignedData<[u8; 64]> = AlignedData([
-        0x40, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, // len, opcode
-        0x0d, 0xf0, 0xad, 0xba, 0xef, 0xbe, 0xad, 0xde, // unique
-        0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, // nodeid
-        0x0d, 0xd0, 0x01, 0xc0, 0xfe, 0xca, 0x01, 0xc0, // uid, gid
-        0x5e, 0xba, 0xde, 0xc0, 0x00, 0x00, 0x00, 0x00, // pid, padding
-        0x00, 0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99, // newdir
         0x6f, 0x6c, 0x64, 0x2e, 0x74, 0x78, 0x74, 0x00, // name
         0x6e, 0x65, 0x77, 0x2e, 0x74, 0x78, 0x74, 0x00, // newname
     ]);
@@ -2711,6 +2689,41 @@ mod tests {
         }
     }
 
+    #[cfg(target_endian = "big")]
+    const INTERRUPT_REQUEST: AlignedData<[u8; 48]> = AlignedData([
+        0x00, 0x00, 0x00, 0x30, 0x00, 0x00, 0x00, 0x24, // len, opcode
+        0xde, 0xad, 0xbe, 0xef, 0xba, 0xad, 0xd0, 0x0d, // unique
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // nodeid
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // uid, gid
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // pid, padding
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, // unique to interrupt
+    ]);
+
+    #[cfg(target_endian = "little")]
+    const INTERRUPT_REQUEST: AlignedData<[u8; 48]> = AlignedData([
+        0x30, 0x00, 0x00, 0x00, 0x24, 0x00, 0x00, 0x00, // len, opcode
+        0x0d, 0xf0, 0xad, 0xba, 0xef, 0xbe, 0xad, 0xde, // unique
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // nodeid
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // uid, gid
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // pid, padding
+        0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, // unique to interrupt
+    ]);
+
+    #[test]
+    fn interrupt() {
+        let req = AnyRequest::try_from(&INTERRUPT_REQUEST[..]).unwrap();
+        assert_eq!(req.header.opcode, 36);
+        assert_eq!(req.unique(), RequestId(0xdead_beef_baad_f00d));
+        // The kernel sends no caller for an interrupt
+        assert!(req.uid().is_root());
+        match req.operation().unwrap() {
+            Operation::Interrupt(x) => assert_eq!(x.unique(), RequestId(0x1122_3344_5566_7788)),
+            _ => panic!("Unexpected request operation"),
+        }
+    }
+
+    /// The plain layout: Linux, and macOS peers that do not offer FUSE_RENAME_SWAP, such as
+    /// the NFS backend
     #[test]
     fn rename() {
         let req = AnyRequest::try_from(&RENAME_REQUEST[..]).unwrap();
@@ -2722,10 +2735,42 @@ mod tests {
                 assert_eq!(x.dest().dir, INodeNo(0x99aa_bbcc_ddee_ff00));
                 assert_eq!(x.dest().name, Path::new("new.txt"));
                 #[cfg(target_os = "macos")]
+                assert_eq!(x.flags(), crate::RenameFlags::empty());
+            }
+            _ => panic!("Unexpected request operation"),
+        }
+    }
+
+    /// macFUSE's extended layout, sent once it offers FUSE_RENAME_SWAP
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn rename_macfuse_extended() {
+        let mut req = AnyRequest::try_from(&RENAME_EXT_REQUEST[..]).unwrap();
+        req.set_negotiated(InitFlags::FUSE_RENAME_SWAP | InitFlags::FUSE_RENAME_EXCL);
+        match req.operation().unwrap() {
+            Operation::Rename(x) => {
+                assert_eq!(x.src().name, Path::new("old.txt"));
+                assert_eq!(x.dest().dir, INodeNo(0x99aa_bbcc_ddee_ff00));
+                assert_eq!(x.dest().name, Path::new("new.txt"));
                 assert_eq!(x.flags(), crate::RenameFlags::RENAME_SWAP);
             }
             _ => panic!("Unexpected request operation"),
         }
+    }
+
+    /// The INIT reply is sized for the protocol both sides speak, so a peer newer than
+    /// fuser gets the layout of fuser's own minor
+    #[test]
+    fn init_reply_size_follows_the_lower_minor() {
+        use crate::ll::fuse_abi::fuse_init_out;
+        let full = size_of::<fuse_init_out>();
+        // A peer offering 7.23 to fuser's 7.19 on macOS gets a 7.19 reply, not the 7.23 one
+        assert_eq!(op::init_out_size(23, 19), 24);
+        assert_eq!(op::init_out_size(19, 19), 24);
+        assert_eq!(op::init_out_size(19, 44), 24);
+        assert_eq!(op::init_out_size(4, 44), 8);
+        assert_eq!(op::init_out_size(23, 44), full);
+        assert_eq!(op::init_out_size(50, 44), full);
     }
 
     #[test]
@@ -2942,6 +2987,64 @@ mod tests {
         }
     }
 
+    /// macFUSE sends these times as unsigned numbers, of which one before 1970 is too large
+    /// to add to the epoch
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn setattr_times_before_1970_are_decoded() {
+        use std::time::Duration;
+        use std::time::SystemTime;
+
+        use zerocopy::FromZeros;
+        use zerocopy::IntoBytes;
+
+        use crate::ll::flags::fattr_flags::FattrFlags;
+        use crate::ll::fuse_abi::fuse_setattr_in;
+
+        let valid =
+            FattrFlags::FATTR_CRTIME | FattrFlags::FATTR_CHGTIME | FattrFlags::FATTR_BKUPTIME;
+        let arg = fuse_setattr_in {
+            valid: valid.bits(),
+            // 1960
+            crtime: -315_619_200,
+            chgtime: -1,
+            chgtimensec: 500_000_000,
+            // 1904, where the times of HFS begin
+            bkuptime: -2_082_844_800,
+            ..fuse_setattr_in::new_zeroed()
+        };
+        let header = fuse_in_header {
+            len: (size_of::<fuse_in_header>() + size_of::<fuse_setattr_in>()) as u32,
+            opcode: fuse_opcode::FUSE_SETATTR as u32,
+            unique: 2,
+            nodeid: 1,
+            uid: 0,
+            gid: 0,
+            pid: 0,
+            padding: 0,
+        };
+        const { assert!(size_of::<fuse_in_header>() + size_of::<fuse_setattr_in>() == 168) };
+        let mut request = AlignedData([0u8; 168]);
+        request.0[..40].copy_from_slice(header.as_bytes());
+        request.0[40..].copy_from_slice(arg.as_bytes());
+        let request = AnyRequest::try_from(&request[..]).unwrap();
+        let Ok(Operation::SetAttr(setattr)) = request.operation() else {
+            panic!("Unexpected request operation");
+        };
+        let before_1970 = |duration| Some(SystemTime::UNIX_EPOCH - duration);
+        assert_eq!(
+            setattr.crtime(),
+            before_1970(Duration::from_secs(315_619_200))
+        );
+        assert_eq!(setattr.chgtime(), before_1970(Duration::from_millis(500)));
+        assert_eq!(
+            setattr.bkuptime(),
+            before_1970(Duration::from_secs(2_082_844_800))
+        );
+        // As logging the request does
+        assert!(setattr.to_string().starts_with("SETATTR"));
+    }
+
     // 40 byte header + 8 byte fuse_syncfs_in, addressed to the root inode
     #[cfg(target_endian = "little")]
     const SYNCFS_REQUEST: AlignedData<[u8; 48]> = AlignedData([
@@ -3109,6 +3212,7 @@ mod tests {
     /// fetches them. A split between two arguments parses to the same operation, one
     /// inside an argument is rejected, and one that is not a multiple of 8 is refused
     /// before parsing.
+    #[cfg(target_os = "linux")]
     fn check_split_parse(request: &[u8], units: &[usize], negotiated: InitFlags, rng: &mut Rng) {
         let header_sz = size_of::<fuse_in_header>();
         let args = &request[header_sz..];
@@ -3157,7 +3261,7 @@ mod tests {
 
     /// Every fixed request vector above, split at every point of its `op_in` area.
     #[test]
-    #[cfg(all(target_endian = "little", not(target_os = "macos")))]
+    #[cfg(all(target_endian = "little", target_os = "linux"))]
     fn split_parse_matches_vectors() {
         let mut rng = Rng::new(0x5eed_0003);
         let vectors: [(&[u8], &[usize], InitFlags); 11] = [

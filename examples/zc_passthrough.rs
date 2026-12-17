@@ -19,6 +19,7 @@
 //!
 //!   cargo run --features io-uring --example zc_passthrough -- --zero-copy --backing /b /mnt
 
+#[cfg(target_os = "linux")]
 mod common;
 
 #[cfg(target_os = "linux")]
@@ -398,7 +399,7 @@ mod linux {
             Ok(())
         }
 
-        fn destroy(&mut self) {
+        fn destroy(&self) {
             eprintln!(
                 "zc_passthrough: {} reads, {} zero-copied; {} writes, {} zero-copied",
                 self.reads.load(Ordering::Relaxed),
