@@ -97,6 +97,9 @@ name = "zc_passthrough"
 required-features = ["io-uring"]
 
 [[example]]
+name = "extents"
+
+[[example]]
 name = "passthrough_fork"
 
 [package.metadata.docs.rs]

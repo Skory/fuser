@@ -153,6 +153,13 @@ New features:
   `EIO`. Add `fuser::uring::buffered_writes_stay_inline(dir)`, which tells whether io_uring
   does buffered writes to a backing directory inline (xfs, btrfs) or through a worker thread
   (ext4, tmpfs), where zero-copied writes gain only when large
+* Add `ReplyData::read_from_extents(extents)` and `Extent`, which answer a read with the bytes of
+  several file ranges, one after another, such as a file stored as chunks. On a zero-copied read
+  the ring reads each range straight into the reader's pages; elsewhere they are read with
+  `pread` into the reply buffer. The reply ends at the first range that comes back short. Add
+  the `extents` example. An empty range is skipped wherever its offset is, so a zero-copied
+  `read_from(file, offset, 0)` with an offset past `i64::MAX` now gets an empty reply, as a copied
+  one always did, instead of `EINVAL`
 
 Bug fixes:
 * Export the argument type of `Filesystem::batch_forget()`, so that it can be implemented outside

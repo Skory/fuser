@@ -443,6 +443,7 @@ mod splice_test {
     use super::Spliced;
     use crate::dev_fuse::DevFuse;
     use crate::ll::RequestId;
+    use crate::reply::Extent;
     use crate::reply::ReplySender;
 
     /// A sender whose "device" is a pipe, and the pipe's other end to read the replies from.
@@ -556,12 +557,47 @@ mod splice_test {
         let (sender, mut device) = pipe_sender();
         on_fresh_thread(move || {
             ReplySender::Channel(sender)
-                .read_from(RequestId(2), File::open(SOURCE).unwrap(), 0, len as u32)
+                .read_from(
+                    RequestId(2),
+                    vec![Extent::new(File::open(SOURCE).unwrap(), 0, len as u32)],
+                )
                 .unwrap();
         });
         let (header, payload) = read_reply(&mut device);
         assert_eq!(header, (16 + len as u32, 0, 2));
         assert_eq!(payload, want[..len]);
+    }
+
+    /// Over /dev/fuse a reply of one extent is spliced, and one of several is read into a
+    /// buffer: either way the device gets the extents' bytes one after another, whole
+    #[test]
+    fn extents_reach_the_device_whole() {
+        let (a, a_bytes) = file_of(3 * 4096);
+        let (b, b_bytes) = file_of(2 * 4096 + 7);
+        let (a, b) = (Arc::new(a), Arc::new(b));
+        let (sender, mut device) = pipe_sender();
+        let reply = ReplySender::Channel(sender);
+        reply
+            .read_from(RequestId(1), vec![Extent::new(Arc::clone(&a), 100, 8192)])
+            .unwrap();
+        assert_eq!(
+            read_reply(&mut device),
+            ((16 + 8192, 0, 1), a_bytes[100..][..8192].to_vec())
+        );
+        reply
+            .read_from(
+                RequestId(2),
+                vec![
+                    Extent::new(Arc::clone(&a), 4096, 4096),
+                    Extent::new(Arc::clone(&b), 5, 10_000),
+                ],
+            )
+            .unwrap();
+        let want = [&a_bytes[4096..8192], &b_bytes[5..]].concat();
+        assert_eq!(
+            read_reply(&mut device),
+            ((16 + want.len() as u32, 0, 2), want)
+        );
     }
 
     /// Nothing reaches the device for a file splice cannot read, or an offset pread would
