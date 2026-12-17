@@ -1,0 +1,7 @@
+registered buffers: 0
+ok: small buffered read
+ok: 64M buffered read
+ok: 64M O_DIRECT read
+ok: 16M O_DIRECT write
+server alive before unmount: yes
+server exit status: 0
