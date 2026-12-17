@@ -13,6 +13,7 @@ use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -62,6 +63,11 @@ struct Args {
     /// is then ignored
     #[clap(long)]
     backing: Option<PathBuf>,
+    /// Open `--backing` with O_DIRECT, so reads and writes of it bypass its page cache. The
+    /// server's buffers must then be aligned: the io_uring transports' are, but /dev/fuse's
+    /// and `--reply-data`'s are not, and those fail with EINVAL
+    #[clap(long, requires = "backing")]
+    backing_direct: bool,
     /// Largest write request the kernel may send, in bytes
     #[clap(long)]
     max_write: Option<u32>,
@@ -341,7 +347,12 @@ fn main() -> io::Result<()> {
     let cfg = args.common_args.config();
     let (backing, size) = match &args.backing {
         Some(path) => {
-            let file = File::options().read(true).write(true).open(path)?;
+            let mut options = File::options();
+            options.read(true).write(true);
+            if args.backing_direct {
+                options.custom_flags(libc::O_DIRECT);
+            }
+            let file = options.open(path)?;
             let size = file.metadata()?.len();
             (Some(Arc::new(file)), size)
         }

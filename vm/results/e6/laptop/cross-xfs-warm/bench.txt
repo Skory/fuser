@@ -1,0 +1,93 @@
+
+workload (rate)                                 io_uring                 io_uring zc
+read 4k direct x1                     734 (711-858) MB/s          702 (668-795) MB/s
+read 8k direct x1                  1300 (1287-1415) MB/s       1344 (1287-1541) MB/s
+read 16k direct x1                 2209 (2160-2289) MB/s       2429 (2205-2463) MB/s
+read 32k direct x1                 3430 (3224-3498) MB/s       3948 (3677-4083) MB/s
+read 64k direct x1                 4531 (4083-4668) MB/s       6316 (5804-6508) MB/s
+read 128k direct x1                5622 (4730-5742) MB/s       8389 (8013-8948) MB/s
+read 256k direct x1                6066 (5535-6508) MB/s     10130 (9761-10527) MB/s
+read 512k direct x1                5622 (4903-6066) MB/s     10324 (8874-10631) MB/s
+read 1M direct x1                  5342 (4903-5592) MB/s     10324 (8948-10631) MB/s
+write 4k direct x1                    649 (619-705) MB/s          599 (524-672) MB/s
+write 8k direct x1                 1206 (1186-1238) MB/s       1141 (1106-1167) MB/s
+write 16k direct x1                2061 (1942-2118) MB/s       1981 (1890-2000) MB/s
+write 32k direct x1                3234 (3186-3345) MB/s       3304 (3244-3532) MB/s
+write 64k direct x1                4668 (4589-4793) MB/s       5089 (4837-5263) MB/s
+write 128k direct x1               5932 (5592-6066) MB/s       6391 (6171-6883) MB/s
+write 256k direct x1               6753 (6547-6927) MB/s       7562 (7255-7781) MB/s
+write 512k direct x1               6136 (5932-6354) MB/s       7670 (6927-7725) MB/s
+write 1M direct x1                 5804 (4994-6101) MB/s       7206 (5773-7781) MB/s
+median (min-max) of 5 runs
+
+workload (server CPU)                           io_uring                 io_uring zc
+read 4k direct x1              0.840 (0.720-0.870) s/GiB   0.910 (0.800-0.950) s/GiB
+read 8k direct x1              0.500 (0.460-0.500) s/GiB   0.480 (0.430-0.510) s/GiB
+read 16k direct x1             0.320 (0.300-0.320) s/GiB   0.270 (0.270-0.300) s/GiB
+read 32k direct x1             0.230 (0.220-0.230) s/GiB   0.180 (0.170-0.190) s/GiB
+read 64k direct x1             0.180 (0.180-0.200) s/GiB   0.120 (0.110-0.130) s/GiB
+read 128k direct x1            0.160 (0.160-0.190) s/GiB   0.090 (0.090-0.100) s/GiB
+read 256k direct x1            0.150 (0.140-0.160) s/GiB   0.080 (0.080-0.090) s/GiB
+read 512k direct x1            0.160 (0.150-0.190) s/GiB   0.080 (0.070-0.100) s/GiB
+read 1M direct x1              0.190 (0.170-0.190) s/GiB   0.080 (0.080-0.110) s/GiB
+write 4k direct x1             1.000 (0.930-1.050) s/GiB   1.100 (1.000-1.240) s/GiB
+write 8k direct x1             0.570 (0.530-0.570) s/GiB   0.600 (0.590-0.620) s/GiB
+write 16k direct x1            0.340 (0.330-0.360) s/GiB   0.360 (0.350-0.370) s/GiB
+write 32k direct x1            0.230 (0.230-0.250) s/GiB   0.220 (0.200-0.230) s/GiB
+write 64k direct x1            0.180 (0.170-0.180) s/GiB   0.160 (0.150-0.170) s/GiB
+write 128k direct x1           0.150 (0.140-0.160) s/GiB   0.120 (0.120-0.130) s/GiB
+write 256k direct x1           0.130 (0.120-0.140) s/GiB   0.110 (0.110-0.120) s/GiB
+write 512k direct x1           0.140 (0.140-0.150) s/GiB   0.120 (0.100-0.120) s/GiB
+write 1M direct x1             0.160 (0.150-0.180) s/GiB   0.110 (0.100-0.140) s/GiB
+median (min-max) of 5 runs
+
+workload (server RSS after)                     io_uring                 io_uring zc
+read 4k direct x1                      5.0 (1.9-5.5) MiB           2.3 (2.3-2.3) MiB
+read 8k direct x1                      5.0 (1.9-5.5) MiB           2.3 (2.3-2.3) MiB
+read 16k direct x1                     5.0 (1.9-5.5) MiB           2.3 (2.3-2.3) MiB
+read 32k direct x1                     5.0 (2.0-5.5) MiB           2.3 (2.3-2.3) MiB
+read 64k direct x1                     5.0 (2.0-5.5) MiB           2.3 (2.3-2.3) MiB
+read 128k direct x1                    5.1 (2.2-5.5) MiB           2.3 (2.3-2.3) MiB
+read 256k direct x1                    5.1 (2.5-5.5) MiB           2.3 (2.3-2.3) MiB
+read 512k direct x1                    5.5 (3.1-5.5) MiB           2.3 (2.3-2.3) MiB
+read 1M direct x1                      5.5 (4.4-5.5) MiB           2.3 (2.3-2.3) MiB
+write 4k direct x1                     5.5 (4.4-5.5) MiB           2.3 (2.3-2.3) MiB
+write 8k direct x1                     5.5 (4.4-5.5) MiB           2.3 (2.3-2.3) MiB
+write 16k direct x1                    5.5 (4.4-5.5) MiB           2.3 (2.3-2.3) MiB
+write 32k direct x1                    5.5 (4.5-5.5) MiB           2.3 (2.3-2.3) MiB
+write 64k direct x1                    5.5 (4.5-5.5) MiB           2.3 (2.3-2.3) MiB
+write 128k direct x1                   5.5 (4.5-5.5) MiB           2.3 (2.3-2.3) MiB
+write 256k direct x1                   5.5 (4.5-5.5) MiB           2.3 (2.3-2.3) MiB
+write 512k direct x1                   5.5 (4.5-5.5) MiB           2.3 (2.3-2.3) MiB
+write 1M direct x1                     5.5 (4.5-5.5) MiB           2.3 (2.3-2.3) MiB
+median (min-max) of 5 runs
+
+workload (server anon RSS after)                    io_uring                 io_uring zc
+read 4k direct x1                      3.6 (0.5-4.1) MiB           0.5 (0.5-0.6) MiB
+read 8k direct x1                      3.6 (0.6-4.1) MiB           0.5 (0.5-0.6) MiB
+read 16k direct x1                     3.6 (0.6-4.1) MiB           0.5 (0.5-0.6) MiB
+read 32k direct x1                     3.6 (0.6-4.1) MiB           0.5 (0.5-0.6) MiB
+read 64k direct x1                     3.6 (0.7-4.1) MiB           0.5 (0.5-0.6) MiB
+read 128k direct x1                    3.7 (0.9-4.1) MiB           0.5 (0.5-0.6) MiB
+read 256k direct x1                    3.7 (1.2-4.1) MiB           0.5 (0.5-0.6) MiB
+read 512k direct x1                    4.1 (1.8-4.1) MiB           0.5 (0.5-0.6) MiB
+read 1M direct x1                      4.1 (3.0-4.1) MiB           0.5 (0.5-0.6) MiB
+write 4k direct x1                     4.1 (3.0-4.1) MiB           0.6 (0.5-0.6) MiB
+write 8k direct x1                     4.1 (3.0-4.1) MiB           0.6 (0.5-0.6) MiB
+write 16k direct x1                    4.1 (3.0-4.1) MiB           0.6 (0.5-0.6) MiB
+write 32k direct x1                    4.1 (3.1-4.1) MiB           0.6 (0.5-0.6) MiB
+write 64k direct x1                    4.1 (3.1-4.1) MiB           0.6 (0.5-0.6) MiB
+write 128k direct x1                   4.1 (3.1-4.1) MiB           0.6 (0.5-0.6) MiB
+write 256k direct x1                   4.1 (3.1-4.1) MiB           0.6 (0.5-0.6) MiB
+write 512k direct x1                   4.1 (3.1-4.1) MiB           0.6 (0.5-0.6) MiB
+write 1M direct x1                     4.1 (3.1-4.1) MiB           0.6 (0.5-0.6) MiB
+median (min-max) of 5 runs
+
+load per repetition, mean (max) over its runs: guest busy % and steal % of all vCPUs during each run, guest load1 at each run's start; host busy % of all CPUs and 'other', host busy minus this VM's container
+ rep   seconds      guest busy     guest steal   guest load1    host load1       host busy      host other
+   1        30     14.6 (22.4)       0.0 (0.6)     0.5 (0.6)    8.7 (10.5)      8.3 (13.8)       3.1 (8.2)
+   2        30     14.6 (22.1)       0.0 (0.4)     0.6 (0.7)     5.6 (6.9)       6.7 (8.0)       1.5 (3.3)
+   3        31     14.9 (22.0)       0.0 (0.4)     0.7 (0.8)     4.0 (4.7)      7.8 (12.7)       2.4 (8.3)
+   4        31     14.5 (22.3)       0.0 (0.2)     0.9 (1.0)     3.1 (3.6)      6.8 (10.5)       1.6 (5.0)
+   5        30     14.8 (22.4)       0.0 (0.1)     1.1 (1.3)     2.2 (2.6)      7.2 (10.1)       1.8 (4.2)
+

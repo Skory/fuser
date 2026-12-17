@@ -1,0 +1,10 @@
+run: meta
+date: 2026-12-17T09:53:22Z
+commit: 0e6fbdaede447f738fd35b6587ec273182d0fbed (dirty)
+image: sha256:bd61fab94979fd85452f698b17c9798cf2667e61040d6bd18cf2c622777dccab
+kernel: v7.3.9 (2 debs pinned)
+host: Linux 7.2.15-1-omarchy, 16 CPUs, 12th Gen Intel(R) Core(TM) i7-1260P
+cpuset: 2-7, guest: 4 vCPUs, 5G
+backing: tmpfs
+guest command: env /work/vm/guest/bench.sh --n-threads 4 --max-write 1048576 --reps 2 --suite meta --transports uring-entry,uring,uring-reg,uring-zc,libfuse-bufpool
+exit: 0

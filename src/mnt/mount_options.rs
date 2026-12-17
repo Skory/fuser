@@ -85,8 +85,11 @@ pub struct Config {
     /// A pool's buffers must be exactly the kernel's payload size, which it does not report,
     /// so with pools `max_write` is rounded down to whole pages and `max_pages` is capped at
     /// `max_write`, making the size `max(8192, max_write)`. Read requests are then at most
-    /// `max_write` bytes, even with a larger `max_readahead`. Kernels without pools, and this
-    /// option off, keep a buffer per entry and the configured sizes;
+    /// `max_write` bytes, even with a larger `max_readahead`: the default `max_write` of
+    /// 16 MiB is above any readahead window, but a filesystem that lowers it to 128 KiB gets
+    /// 128 KiB reads where a 1 MiB readahead would otherwise ask for 1 MiB at a time, so it
+    /// should raise `max_write` with pools rather than lower it. Kernels without pools, and
+    /// this option off, keep a buffer per entry and the configured sizes;
     /// [`Session::io_uring_mode`](crate::Session::io_uring_mode) says which the session got.
     pub io_uring_bufpool: bool,
     /// Payload buffers per queue pool, at least 1. Default (`None`) and values above

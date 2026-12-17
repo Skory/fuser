@@ -27,7 +27,13 @@ vm/vm.sh /work/vm/guest/probe.sh   # one command in a guest, as root
 | `guest/zc_write_ab.sh` | zero-copy writes against plain pools on ext4 and xfs loop devices (`vm/out/ext4.img`, `MEM=5G`), with `WRITE_FIXED` punts counted; `ARMS=pool,before,after,zc` adds a write-only filesystem with and without the opt-in (`vm/results/e5/write-optin-ext4-xfs.txt`) |
 | `guest/zc_backing_ab.sh` | zero-copy against plain pools on a tmpfs and an ext4 backing file (`vm/out/e4.img`, made on the host with `mke2fs -d`), CPU from `/proc/<pid>/stat`, io-wq punts counted with bpftrace |
 | `results/tsv2md.py` | markdown tables from `transport-bench --raw` TSVs; `--max-host-other 5` keeps only quiet runs |
-| `guest/bench.sh` | `make vm_bench`: `transport-bench` on a 1 GiB file in guest tmpfs, or with `BENCH_EXT4=/var/out/ext4.img` on ext4 on a loop device (`MEM=5G`) |
+| `guest/bench.sh` | `make vm_bench`: `transport-bench` on a 1 GiB file in guest tmpfs, with `BENCH_EXT4=/var/out/ext4.img` on ext4 on a loop device (`MEM=5G`), or with `BENCH_DISK=/dev/vda BENCH_FS=ext4\|xfs` on a fresh filesystem on a virtio disk (`vm.sh DISKS`), its dirty pages kept in memory so write rows measure the transport |
+| `bench-matrix.sh` | the E6 runs by name (`laptop`, `decisive`, or single runs): one guest each, output per run under `OUT/<run>/` with `meta.txt` (commit, image, layers, kernel, CPU set, command); `vm/results/e6/README.md` |
+| `gcp-decisive.sh` | the decisive rows on a GCP host with nested KVM: preconditions, image and guest builds, a quiet-host wait, `bench-matrix.sh OUT decisive` pinned to `CPUSET` (2-7), a tarball |
+| `kernels.sha256` | the sha256 of each prebuilt kernel's debs (Ubuntu's published checksums); `vm.sh` refuses a mismatch |
+| `libfuse/patch_passthrough_hp.py` | adds `--backing-buffered` (and, on the zero-copy draft, `--max-write`) to libfuse's `passthrough_hp` at image build |
+| `guest/disk_probe.sh` | lists the guest's virtio disks and makes ext4 and xfs on each |
+| `guest/libfuse_zc_probe.sh` | runs the libfuse zero-copy draft (`/opt/libfuse-zc`) once with debug output; on 7.3.9 it aborts |
 
 The guest sees the repository read-only at `/work` and `vm/out` read-write at `/var/out`; its
 root is the image's filesystem with tmpfs over `/tmp`, `/var` and `/etc`, so mounts and
@@ -37,7 +43,10 @@ The tree is read-only in the guest, so `fuser-tests` takes its examples from `ta
 
 `vm.sh` reads `KERNEL`, `CPUS` (4), `MEM` (4G), `CPUSET` (`0-7`, the P-cores of the i7-1260P
 this was written on; empty for no pinning), `VM_CACHE` (`vm/.cache`, about 380 MB per kernel),
-`VM_NAME` and `HOST_LOAD`. `make vm_bench BENCH_ARGS='...'` overrides the benchmark arguments;
+`VM_NAME`, `HOST_LOAD` and `DISKS` (images under the repository, attached as virtio-blk disks
+`/dev/vda`... with `cache=none`, so a guest that drops its caches reads the host's device). It
+gives the kernel cache and `vm/out` back to the caller after the guest, also when the container
+is stopped. `make vm_bench BENCH_ARGS='...'` overrides the benchmark arguments;
 `PJDFS=0` is not passed through `make`, run `vm/vm.sh env PJDFS=0 /work/vm/guest/test.sh`
 to skip pjdfstest (about 3 minutes per io_uring mode; it runs with buffer pools where the
 kernel has them and with a payload buffer per entry). Each step of `test.sh` is stopped after
@@ -50,8 +59,9 @@ guest needs `udev` to load `virtio_console`.
 ## Benchmark noise
 
 The guest shares the host's CPUs with everything else on it. `transport-bench` therefore
-mounts all transports at once and runs each workload on every transport back to back in a
-rotating order, and records per run the guest's busy and steal percentages and load, and
+mounts all transports at once and runs each workload on every transport back to back, in the
+orders of a balanced Latin square (each transport in every position, and after every other
+transport, equally often), and records per run the guest's busy and steal percentages and load, and
 from `host-load.sh` the host's load, busy percentage and busy percentage outside the VM's
 container. The last table of its output summarizes them per repetition; `vm/out/bench.tsv`
 has every run. Count a difference only where the min-max spreads are disjoint, and rerun

@@ -9,8 +9,10 @@ name=$1 out=$2
 ncpu=$(nproc)
 # The container and then its cgroup appear a moment after docker run starts
 i=0
+# systemd's cgroup driver puts it at system.slice/docker-<id>.scope, cgroupfs at docker/<id>
 until id=$(docker inspect -f '{{.Id}}' "$name" 2>/dev/null) &&
-    cg=/sys/fs/cgroup/system.slice/docker-$id.scope/cpu.stat && [ -r "$cg" ]; do
+    cg=$(for d in "/sys/fs/cgroup/system.slice/docker-$id.scope" "/sys/fs/cgroup/docker/$id"; do
+      [ -r "$d/cpu.stat" ] && echo "$d/cpu.stat" && break; done) && [ -n "$cg" ]; do
   i=$((i + 1)); [ $i -lt 600 ] || { echo "host-load: no cgroup for $name" >&2; exit 1; }
   sleep 0.1
 done
