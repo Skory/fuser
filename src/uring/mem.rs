@@ -182,17 +182,31 @@ pub(crate) mod test {
         mapping_of(addr).is_some()
     }
 
+    /// The `VmFlags` of the mapping covering `addr`, from one read of smaps: a concurrent
+    /// test's mapping may merge with it and move its start between two reads.
     fn vm_flags(addr: usize) -> String {
-        let range = mapping_of(addr).unwrap();
-        let range = range.split(' ').next().unwrap().to_owned();
         let smaps = fs::read_to_string("/proc/self/smaps").unwrap();
-        let mut lines = smaps.lines().skip_while(|l| !l.starts_with(&range));
-        lines.next().unwrap();
+        let mut lines = smaps.lines().skip_while(|line| !covers(line, addr));
+        lines.next().expect("a mapping covers addr");
         lines
             .find_map(|l| l.strip_prefix("VmFlags:"))
             .unwrap()
             .trim()
             .to_owned()
+    }
+
+    /// Whether `line` is a maps header line whose range holds `addr`.
+    fn covers(line: &str, addr: usize) -> bool {
+        let Some((start, end)) = line.split(' ').next().and_then(|r| r.split_once('-')) else {
+            return false;
+        };
+        match (
+            usize::from_str_radix(start, 16),
+            usize::from_str_radix(end, 16),
+        ) {
+            (Ok(start), Ok(end)) => (start..end).contains(&addr),
+            _ => false,
+        }
     }
 
     #[test]

@@ -127,6 +127,10 @@ struct Args {
     #[clap(long)]
     io_uring_bufpool_buffers: Option<u32>,
 
+    /// Register the buffer pools as io_uring fixed buffers (pins them; RLIMIT_MEMLOCK)
+    #[clap(long)]
+    io_uring_register_bufpool: bool,
+
     /// Sets the level of verbosity
     #[clap(short, action = clap::ArgAction::Count)]
     v: u8,
@@ -3312,6 +3316,7 @@ fn main() {
     cfg.io_uring_queue_depth = args.io_uring_queue_depth;
     cfg.io_uring_bufpool = !args.no_io_uring_bufpool;
     cfg.io_uring_bufpool_buffers = args.io_uring_bufpool_buffers;
+    cfg.io_uring_register_bufpool = args.io_uring_register_bufpool;
     let result = fuser::mount(
         SimpleFS::new(args.data_dir, args.direct_io, args.suid, args.idmap),
         &args.mount_point,

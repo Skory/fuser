@@ -29,6 +29,10 @@
   and `max_pages` capped at `max_write`, since a pool's buffers must match the kernel's
   payload size exactly. Older kernels, and the option off, keep a buffer per entry. Add
   `Session::io_uring_mode()` and `IoUringMode`, which say which the session got
+* Add `Config::io_uring_register_bufpool` (default false): the buffer pools are registered as
+  io_uring fixed buffers, so the kernel copies payloads through their pinned pages. The pools
+  are then pinned in full, against `RLIMIT_MEMLOCK` without `CAP_IPC_LOCK`; if registration
+  is refused the session does not start, and the error names the limit
 
 ## 0.19.0 - 2026-11-20
 

@@ -90,6 +90,9 @@ pub(crate) enum Transport {
     Uring,
     /// bench_fs over FUSE-over-io_uring with a payload buffer per entry (--no-io-uring-bufpool)
     UringEntry,
+    /// bench_fs over FUSE-over-io_uring with buffer pools registered as io_uring fixed buffers
+    /// (--io-uring-register-bufpool; Linux 7.3+)
+    UringReg,
     /// libfuse passthrough_hp over io_uring, a payload buffer per ring entry
     LibfuseUring,
     /// libfuse passthrough_hp over io_uring with kernel buffer pools (Linux 7.3+)
@@ -102,6 +105,7 @@ impl Transport {
             Transport::Dev => "/dev/fuse",
             Transport::Uring => "io_uring",
             Transport::UringEntry => "io_uring entry",
+            Transport::UringReg => "io_uring reg",
             Transport::LibfuseUring => "libfuse io_uring",
             Transport::LibfuseBufpool => "libfuse bufpool",
         }
@@ -872,6 +876,9 @@ impl Servers<'_> {
             Transport::UringEntry => {
                 command.args(["--io-uring", "--no-io-uring-bufpool"]);
             }
+            Transport::UringReg => {
+                command.args(["--io-uring", "--io-uring-register-bufpool"]);
+            }
             _ => {
                 command.arg("--io-uring");
             }
@@ -917,18 +924,26 @@ impl Mount {
         let log = self.log();
         match self.transport {
             Transport::Dev => Ok(()),
-            Transport::Uring | Transport::UringEntry if log.contains(FALLBACK) => {
+            Transport::Uring | Transport::UringEntry | Transport::UringReg
+                if log.contains(FALLBACK) =>
+            {
                 bail!("bench_fs fell back to /dev/fuse:\n{log}")
             }
-            Transport::Uring | Transport::UringEntry => {
+            Transport::Uring | Transport::UringEntry | Transport::UringReg => {
                 let expected = match self.transport {
-                    Transport::Uring if kernel_has_bufpool()? => "Bufpool",
+                    Transport::Uring | Transport::UringReg if kernel_has_bufpool()? => "Bufpool",
                     _ => "PerEntry",
                 };
                 match logged_mode(&log) {
-                    Some(mode) if mode == expected => Ok(()),
+                    Some(mode) if mode == expected => {}
                     mode => bail!("bench_fs runs in mode {mode:?}, not {expected}:\n{log}"),
                 }
+                let registered = log.contains("registered: true");
+                let wanted = self.transport == Transport::UringReg && expected == "Bufpool";
+                if registered != wanted {
+                    bail!("bench_fs has registered pools {registered}, not {wanted}:\n{log}");
+                }
+                Ok(())
             }
             _ if !log.contains("io_uring=on") => {
                 bail!("passthrough_hp is not on io_uring:\n{log}")

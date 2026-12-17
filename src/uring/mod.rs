@@ -20,6 +20,7 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 
 use log::debug;
+use log::info;
 use log::warn;
 use nix::sched::CpuSet;
 use nix::sched::sched_getaffinity;
@@ -56,6 +57,8 @@ pub(crate) struct RingSet {
     handler_tx: Vec<mpsc::Sender<Box<dyn FetchHandler>>>,
     /// Buffers per queue pool when the queues are to get pools, else `None`.
     pool_bufs: Option<u32>,
+    /// The pools are registered as io_uring fixed buffers.
+    pools_registered: bool,
     /// What the queues got, once `start` registered them.
     payloads: Option<Payloads>,
 }
@@ -69,6 +72,44 @@ impl fmt::Debug for RingSet {
     }
 }
 
+/// Why `RingSet::new` made no rings.
+#[derive(Debug)]
+pub(crate) enum NewError {
+    /// io_uring cannot serve this session here; `/dev/fuse` can.
+    Unavailable(io::Error),
+    /// The configuration asked for what the system refuses, so the session must not start;
+    /// `errno` answers the INIT request.
+    Refused { errno: i32, err: io::Error },
+}
+
+impl NewError {
+    /// A refusal with `err`'s errno, `EIO` when it has none.
+    pub(crate) fn refused(err: io::Error) -> Self {
+        NewError::Refused {
+            errno: err.raw_os_error().unwrap_or(libc::EIO),
+            err,
+        }
+    }
+
+    /// `err` before any pool is registered may fall back to `/dev/fuse`; after, the
+    /// registration the configuration asked for would be lost, so it is a refusal.
+    fn after_registration(registered: bool, err: io::Error) -> Self {
+        if registered {
+            NewError::refused(err)
+        } else {
+            NewError::Unavailable(err)
+        }
+    }
+}
+
+impl fmt::Display for NewError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            NewError::Unavailable(err) | NewError::Refused { err, .. } => err.fmt(f),
+        }
+    }
+}
+
 impl RingSet {
     /// Opens the io_urings of `min(n_threads, queues)` rings over every possible CPU's queue,
     /// reserves their buffers and spawns their parked threads. The error text names what
@@ -77,6 +118,8 @@ impl RingSet {
     /// Each entry gets a payload buffer of `buf` bytes, which must be at least the kernel's
     /// payload size, and with `pool_bufs` exactly that size: the queues then try buffer pools
     /// of that many buffers (at most `depth`, and fewer if a pool would reach 4 GiB) instead.
+    /// With `register` too, each ring registers its pools as fixed buffers here, before the
+    /// INIT reply; a refusal is `NewError::Refused`, since the pinned pools were asked for.
     pub(crate) fn new(
         device: Arc<DevFuse>,
         mounted: bool,
@@ -84,19 +127,20 @@ impl RingSet {
         depth: u32,
         buf: usize,
         pool_bufs: Option<u32>,
-    ) -> io::Result<Self> {
-        let n_queues = possible_cpus().map_err(|err| {
-            io::Error::other(format!("the possible CPU count is unknown ({err})"))
-        })?;
+        register: bool,
+    ) -> Result<Self, NewError> {
+        let n_queues = possible_cpus()
+            .map_err(|err| io::Error::other(format!("the possible CPU count is unknown ({err})")))
+            .map_err(NewError::Unavailable)?;
         let rings = partition(n_queues, n_threads);
         // Beyond the largest ring the completion queue overflows and fetches can be lost
         let largest = rings.iter().map(Vec::len).max().unwrap_or(0);
         let entries = largest.checked_mul(depth as usize).unwrap_or(usize::MAX);
         if entries > IORING_MAX_ENTRIES {
-            return Err(io::Error::other(format!(
+            return Err(NewError::Unavailable(io::Error::other(format!(
                 "{largest} queues x depth {depth} exceed the {IORING_MAX_ENTRIES} entries an \
                  io_uring holds (lower io_uring_queue_depth or raise io_uring_rings)"
-            )));
+            ))));
         }
         let mut set = Self {
             rings: Vec::new(),
@@ -105,8 +149,11 @@ impl RingSet {
             registered: Vec::new(),
             handler_tx: Vec::new(),
             pool_bufs: pool_bufs.map(|n| pool_size(n, depth, buf)),
+            pools_registered: false,
             payloads: None,
         };
+        let register_bufs = set.pool_bufs.filter(|_| register);
+        let mut pinned_bytes = 0;
         // With a ring for every queue, each ring serves the requests of one CPU, which the
         // kernel queues there: run its thread on that CPU, so a request is served where it was
         // made instead of waking another CPU (and, in a VM, another vCPU) twice a request
@@ -116,9 +163,16 @@ impl RingSet {
             let cpu = pinned.then(|| qids[0]);
             // The cheapest and likeliest refusal (a sandbox without io_uring) comes first
             let (sq, cq) = ring_sizes(qids.len() * depth as usize);
-            let io = RingIo::open(sq, cq)
-                .map_err(|err| io::Error::other(format!("io_uring_setup failed ({err})")))?;
-            let ring = Ring::new(index, mounted, device.clone(), &qids, depth, buf)?;
+            // Once a ring pinned its pools, falling back would drop what was asked for
+            let fail = |err| NewError::after_registration(set.pools_registered, err);
+            let mut io = RingIo::open(sq, cq)
+                .map_err(|err| fail(io::Error::other(format!("io_uring_setup failed ({err})"))))?;
+            let ring =
+                Ring::new(index, mounted, device.clone(), &qids, depth, buf).map_err(fail)?;
+            if let Some(nr_bufs) = register_bufs {
+                pinned_bytes += ring.register_pools(&mut io, nr_bufs)?;
+                set.pools_registered = true;
+            }
             let (go_tx, go_rx) = mpsc::channel();
             let (registered_tx, registered_rx) = mpsc::channel();
             let (handler_tx, handler_rx) = mpsc::channel();
@@ -136,15 +190,27 @@ impl RingSet {
             set.registered.push(registered_rx);
             set.handler_tx.push(handler_tx);
         }
-        set.threads = spawn_named(bodies)
-            .map_err(|err| io::Error::other(format!("creating the ring threads failed ({err})")))?;
+        set.threads = spawn_named(bodies).map_err(|err| {
+            NewError::after_registration(
+                set.pools_registered,
+                io::Error::other(format!("creating the ring threads failed ({err})")),
+            )
+        })?;
+        if let (true, Some(bufs)) = (set.pools_registered, set.pool_bufs) {
+            info!(
+                "io_uring: {pinned_bytes} bytes of buffer pools pinned as io_uring fixed \
+                 buffers ({n_queues} queues x {bufs} buffers x {} bytes)",
+                set.rings.first().map_or(0, |r| r.buf_size()),
+            );
+        }
         debug!(
             "io_uring: {n_queues} queues over {} rings, depth {depth}, payload {} bytes per \
-             entry, {} bytes reserved, pools of {:?} buffers",
+             entry, {} bytes reserved, pools of {:?} buffers, registered={}",
             set.rings.len(),
             set.rings.first().map_or(0, |r| r.buf_size()),
             set.rings.iter().map(|r| r.reserved_bytes()).sum::<usize>(),
             set.pool_bufs,
+            set.pools_registered,
         );
         Ok(set)
     }
@@ -427,10 +493,16 @@ mod test {
     /// thread ends without serving
     #[test]
     fn a_failed_probe_releases_no_other_ring() {
+        for register in [false, true] {
+            a_failed_probe_releases_no_other_ring_with(register);
+        }
+    }
+
+    fn a_failed_probe_releases_no_other_ring_with(register: bool) {
         // Its ring threads and log lines would otherwise show in the session tests' counts
         let _serial = crate::session::uring_test::serial();
         let device = Arc::new(DevFuse(fs::File::open("/dev/zero").unwrap()));
-        let mut set = match RingSet::new(device, false, 2, 1, 8192, Some(1)) {
+        let mut set = match RingSet::new(device, false, 2, 1, 8192, Some(1), register) {
             Ok(set) => set,
             Err(err) if err.to_string().starts_with("io_uring_setup failed") => {
                 eprintln!("skipping: {err}");
@@ -438,6 +510,7 @@ mod test {
             }
             Err(err) => panic!("RingSet::new: {err}"),
         };
+        assert_eq!(set.pools_registered, register);
         // /dev/zero has no uring_cmd: ADD_QUEUE fails with something other than EINVAL
         let err = set.start().unwrap_err();
         assert!(
@@ -452,18 +525,42 @@ mod test {
         }
     }
 
+    /// Before any pool is pinned a failure may fall back to `/dev/fuse`; after, it refuses
+    #[test]
+    fn failures_after_registration_refuse() {
+        let err = || io::Error::other("io_uring_setup failed (EPERM)");
+        assert!(matches!(
+            NewError::after_registration(false, err()),
+            NewError::Unavailable(_)
+        ));
+        match NewError::after_registration(true, err()) {
+            NewError::Refused { errno, err } => {
+                assert_eq!(errno, libc::EIO);
+                assert_eq!(err.to_string(), "io_uring_setup failed (EPERM)");
+            }
+            other => panic!("{other}"),
+        }
+        let NewError::Refused { errno, .. } =
+            NewError::refused(io::Error::from_raw_os_error(libc::ENOMEM))
+        else {
+            panic!("refused");
+        };
+        assert_eq!(errno, libc::ENOMEM);
+    }
+
     #[test]
     fn oversized_depth_is_refused_up_front() {
         let device = Arc::new(DevFuse(fs::File::open("/dev/zero").unwrap()));
         let queues = usize::from(possible_cpus().unwrap());
         let depth = (IORING_MAX_ENTRIES / queues + 1) as u32;
-        let err = RingSet::new(device.clone(), true, 1, depth, 8192, None).unwrap_err();
+        let err = RingSet::new(device.clone(), true, 1, depth, 8192, None, false).unwrap_err();
+        assert!(matches!(err, NewError::Unavailable(_)), "{err}");
         assert!(
             err.to_string()
                 .starts_with(&format!("{queues} queues x depth {depth} exceed")),
             "{err}"
         );
-        assert!(RingSet::new(device, true, 1, u32::MAX, 8192, None).is_err());
+        assert!(RingSet::new(device, true, 1, u32::MAX, 8192, None, false).is_err());
     }
 
     #[test]

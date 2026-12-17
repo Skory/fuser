@@ -42,6 +42,10 @@ pub struct CommonArgs {
     /// Payload buffers per queue pool; one per entry if unset
     #[clap(long)]
     pub io_uring_bufpool_buffers: Option<u32>,
+
+    /// Register the buffer pools as io_uring fixed buffers (pins them; RLIMIT_MEMLOCK)
+    #[clap(long)]
+    pub io_uring_register_bufpool: bool,
 }
 
 impl CommonArgs {
@@ -64,6 +68,7 @@ impl CommonArgs {
         config.io_uring_queue_depth = self.io_uring_queue_depth;
         config.io_uring_bufpool = !self.no_io_uring_bufpool;
         config.io_uring_bufpool_buffers = self.io_uring_bufpool_buffers;
+        config.io_uring_register_bufpool = self.io_uring_register_bufpool;
         config
     }
 }

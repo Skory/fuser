@@ -54,6 +54,8 @@ use crate::reply::ReplyRaw;
 use crate::reply::ReplySender;
 use crate::request::RequestWithSender;
 #[cfg(all(feature = "io-uring", target_os = "linux"))]
+use crate::uring::NewError;
+#[cfg(all(feature = "io-uring", target_os = "linux"))]
 use crate::uring::RingSet;
 #[cfg(all(feature = "io-uring", target_os = "linux"))]
 use crate::uring::fetch::SplitRequest;
@@ -475,7 +477,19 @@ impl<FS: Filesystem> Session<FS> {
                             config.enable_io_uring();
                             self.ring = Some(ring);
                         }
-                        Err(err) => warn!("io_uring requested but {err}; using /dev/fuse"),
+                        Err(NewError::Unavailable(err)) => {
+                            warn!("io_uring requested but {err}; using /dev/fuse");
+                        }
+                        Err(NewError::Refused { errno, err }) => {
+                            error!("{err}");
+                            let errno = Errno::from_i32(errno);
+                            <ReplyRaw as Reply>::new(
+                                request.unique(),
+                                ReplySender::Channel(self.ch.sender()),
+                            )
+                            .send_ll(&ResponseErrno(errno));
+                            return Err(err);
+                        }
                     }
                 } else {
                     warn!(
@@ -556,7 +570,7 @@ impl<FS: Filesystem> Session<FS> {
     /// requires a payload buffer of at least its payload size per entry, and a pool buffers
     /// of exactly that size, which `fit_io_uring_pools` made computable when `pools`.
     #[cfg(all(feature = "io-uring", target_os = "linux"))]
-    fn create_rings(&self, config: &KernelConfig, pools: bool) -> io::Result<RingSet> {
+    fn create_rings(&self, config: &KernelConfig, pools: bool) -> Result<RingSet, NewError> {
         let n_rings = self
             .config
             .io_uring_rings
@@ -570,6 +584,7 @@ impl<FS: Filesystem> Session<FS> {
             depth,
             config.io_uring_payload_size(),
             pools.then(|| self.config.io_uring_bufpool_buffers.unwrap_or(depth)),
+            self.config.io_uring_register_bufpool || register_bufpool_override(),
         )
     }
 
@@ -618,6 +633,18 @@ impl<FS: Filesystem> Session<FS> {
             self.proto_version,
         )
     }
+}
+
+/// `FUSER_TEST_REGISTER_BUFPOOL=1` registers the pools of every session the library tests
+/// start, so `make vm_test` can run the whole session suite with registered pools.
+#[cfg(all(test, feature = "io-uring", target_os = "linux"))]
+fn register_bufpool_override() -> bool {
+    std::env::var_os("FUSER_TEST_REGISTER_BUFPOOL").is_some_and(|v| v == "1")
+}
+
+#[cfg(all(not(test), feature = "io-uring", target_os = "linux"))]
+const fn register_bufpool_override() -> bool {
+    false
 }
 
 /// Rejects a thread count or transport choice this build or target cannot honor, before
@@ -3479,7 +3506,13 @@ pub(crate) mod uring_test {
             assert_eq!(session.io_uring_mode(), mode);
             if mode == IoUringMode::Bufpool {
                 let line = logged(log::Level::Debug, "io_uring: mode ");
-                assert_eq!(line, ["io_uring: mode Bufpool, Pool { nr_bufs: 1 }"]);
+                assert_eq!(
+                    line,
+                    [format!(
+                        "io_uring: mode Bufpool, Pool {{ nr_bufs: 1, registered: {} }}",
+                        super::register_bufpool_override()
+                    )]
+                );
             }
             let bg = session.spawn().unwrap();
             assert_eq!(std::fs::read(m.path("hello.txt")).unwrap(), HELLO);
@@ -3527,8 +3560,11 @@ pub(crate) mod uring_test {
         let mode_line = logged(log::Level::Debug, "io_uring: mode ");
         assert_eq!(mode_line.len(), 1, "{mode_line:?}");
         let payloads = match mode {
-            IoUringMode::Bufpool => "Pool { nr_bufs: 8 }",
-            _ => "PerEntry",
+            IoUringMode::Bufpool => format!(
+                "Pool {{ nr_bufs: 8, registered: {} }}",
+                super::register_bufpool_override()
+            ),
+            _ => "PerEntry".to_owned(),
         };
         assert_eq!(mode_line[0], format!("io_uring: mode {mode:?}, {payloads}"));
         let bg = session.spawn().unwrap();
