@@ -249,13 +249,46 @@ impl ReplySender {
         // syscalls cost more than the copy they save
         #[cfg(target_os = "linux")]
         if let Some(sender) = self.device_sender() {
-            if len as usize >= 2 * page_size::get()
-                && sender.send_spliced(unique.0, file.as_fd(), offset, len as usize)?
-            {
-                return Ok(());
+            if len as usize >= 2 * page_size::get() {
+                match sender.send_spliced(unique.0, file.as_fd(), offset, len as usize)? {
+                    crate::channel::Spliced::Sent => return Ok(()),
+                    crate::channel::Spliced::Declined => {}
+                    crate::channel::Spliced::Partial(bytes) => {
+                        return self.pread_rest(unique, file.as_fd(), offset, len as usize, bytes);
+                    }
+                }
             }
         }
         self.pread_reply(unique, file.as_fd(), offset, len as usize)
+    }
+
+    /// `read_from` after a splice that moved only `have`, the first bytes: the rest is read
+    /// after them, up to `len` in all, and the reply sent. Exactly one reply is sent.
+    #[cfg(target_os = "linux")]
+    fn pread_rest(
+        &self,
+        unique: ll::RequestId,
+        fd: BorrowedFd<'_>,
+        offset: u64,
+        len: usize,
+        mut have: Vec<u8>,
+    ) -> std::io::Result<()> {
+        let done = have.len();
+        have.reserve_exact(len - done);
+        let at = offset + done as u64;
+        let rest = pread_full_uninit(fd, &mut have.spare_capacity_mut()[..len - done], at);
+        match rest {
+            Ok(n) => {
+                // SAFETY: `pread_full_uninit` initialized the `n` bytes after the first `done`.
+                unsafe { have.set_len(done + n) };
+            }
+            // An error after some bytes ends the read with those, as `pread_full` does
+            Err(_) if done > 0 => {}
+            Err(errno) => {
+                return ll::ResponseErrno(errno).with_iovec(unique, |iov| self.send(iov));
+            }
+        }
+        ll::ResponseSlice(&have).with_iovec(unique, |iov| self.send(iov))
     }
 
     /// The `/dev/fuse` sender a reply goes out through, if this is one.

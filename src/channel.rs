@@ -157,9 +157,11 @@ impl ChannelSender {
     /// Answers READ `unique` with up to `len` bytes of `file` from `offset`, fewer only where
     /// it ends, spliced through this thread's pipe to the device: the kernel then copies the
     /// file's pages once, into the reader's request, where `pread` and `writev` copy twice.
-    /// `Ok(false)` when nothing was sent and the reply needs a buffer instead: the file cannot
-    /// be spliced, or the pipe cannot grow to hold the reply (`/proc/sys/fs/pipe-max-size`
-    /// for a process without `CAP_SYS_RESOURCE`).
+    /// `Declined` when the reply needs a buffer instead: the connection has no device to
+    /// splice to (an in-process transport, which `send` uses), the file cannot be spliced, or
+    /// the pipe cannot grow to hold the reply (past `/proc/sys/fs/pipe-max-size` without
+    /// `CAP_SYS_RESOURCE`: a 1 MiB reply needs 257 or 258 pages, one more than the default
+    /// 1 MiB limit). `Partial` with the first bytes when the pipe filled first.
     #[cfg(target_os = "linux")]
     pub(crate) fn send_spliced(
         &self,
@@ -167,11 +169,10 @@ impl ChannelSender {
         file: BorrowedFd<'_>,
         offset: u64,
         len: usize,
-    ) -> io::Result<bool> {
-        // A connection within the process has no device to splice to
+    ) -> io::Result<Spliced> {
         #[cfg(any(fuser_mount_impl = "nfs", test))]
         if self.0.transport.is_some() {
-            return Ok(false);
+            return Ok(Spliced::Declined);
         }
         splice::send(self.0.as_fd(), unique, file, offset, len)
     }
@@ -250,11 +251,12 @@ mod test {
 /// The pages go to the device without `SPLICE_F_MOVE`, which could steal them from the
 /// file's page cache.
 #[cfg(target_os = "linux")]
+pub(crate) use splice::Spliced;
+
+#[cfg(target_os = "linux")]
 mod splice {
     use std::cell::Cell;
     use std::io;
-    use std::io::IoSlice;
-    use std::os::fd::AsFd;
     use std::os::fd::BorrowedFd;
     use std::os::fd::OwnedFd;
 
@@ -267,6 +269,19 @@ mod splice {
     use crate::ll::fuse_abi::fuse_out_header;
 
     const HEADER: usize = size_of::<fuse_out_header>();
+
+    /// What `ChannelSender::send_spliced` did.
+    #[derive(Debug, PartialEq, Eq)]
+    pub(crate) enum Spliced {
+        /// The whole reply went to the device.
+        Sent,
+        /// Nothing was sent; the reply needs a buffer instead.
+        Declined,
+        /// Nothing was sent, and these are the reply's first bytes: the pipe filled before
+        /// the read did, or the file ended or failed after them. The caller reads the rest
+        /// and sends the reply.
+        Partial(Vec<u8>),
+    }
 
     /// One pipe per replying thread, kept between replies; `None` while one is in use, so
     /// a reply on a thread that is already splicing gets a fresh pipe.
@@ -325,20 +340,20 @@ mod splice {
         file: BorrowedFd<'_>,
         offset: u64,
         len: usize,
-    ) -> io::Result<bool> {
+    ) -> io::Result<Spliced> {
         let page = page_size::get();
         let (Ok(mut at), Ok(total)) = (i64::try_from(offset), u32::try_from(HEADER + len)) else {
-            return Ok(false);
+            return Ok(Spliced::Declined);
         };
         // The header's page, then every page the range touches
         let slots = 1 + ((offset as usize % page) + len).div_ceil(page);
         // Without a pipe (out of descriptors, say) nothing is sent yet, so a buffer still can
         let Some(mut pipe) = PIPE.take().or_else(|| Pipe::new().ok()) else {
-            return Ok(false);
+            return Ok(Spliced::Declined);
         };
         if !pipe.reserve(slots * page) {
             PIPE.set(Some(pipe));
-            return Ok(false);
+            return Ok(Spliced::Declined);
         }
         let header = fuse_out_header {
             len: total,
@@ -348,8 +363,11 @@ mod splice {
         // A pipe with this much room takes the header whole; anything else leaves the pipe
         // in an unknown state, so it is dropped
         if nix::unistd::write(&pipe.write, header.as_bytes()) != Ok(HEADER) {
-            return Ok(false);
+            return Ok(Spliced::Declined);
         }
+        // Nonblocking on the pipe's side, as libfuse splices: a file that splices in short
+        // chunks (a seq_file such as /proc/cpuinfo, about 2.9 KB a call) fills the pipe's
+        // slots before `len` bytes, and a blocking splice would wait on it forever
         let mut done = 0;
         while done < len {
             match nix::fcntl::splice(
@@ -358,22 +376,23 @@ mod splice {
                 &pipe.write,
                 None,
                 len - done,
-                SpliceFFlags::empty(),
+                SpliceFFlags::SPLICE_F_NONBLOCK,
             ) {
                 Ok(0) => break,
                 Ok(n) => done += n,
                 Err(Errno::EINTR) => {}
                 // Not a file splice can read; the pipe holds the header and is dropped
-                Err(_) if done == 0 => return Ok(false),
+                Err(_) if done == 0 => return Ok(Spliced::Declined),
+                // The pipe is full, the file ended, or an error ended the read with what it had
                 Err(_) => break,
             }
         }
         if done < len {
-            let sent = short_reply(device, &pipe, unique, done);
-            if sent.is_ok() {
+            let read = read_back(&pipe, done);
+            if read.is_ok() {
                 PIPE.set(Some(pipe));
             }
-            return sent.map(|()| true);
+            return read.map(Spliced::Partial);
         }
         let moved = nix::fcntl::splice(
             &pipe.read,
@@ -390,17 +409,12 @@ mod splice {
             )));
         }
         PIPE.set(Some(pipe));
-        Ok(true)
+        Ok(Spliced::Sent)
     }
 
-    /// The file ended after `done` bytes: the pipe's header names more, so the reply is
-    /// read back out of the pipe and sent with the right length.
-    fn short_reply(
-        device: BorrowedFd<'_>,
-        pipe: &Pipe,
-        unique: u64,
-        done: usize,
-    ) -> io::Result<()> {
+    /// Empties the pipe, which holds the header and then `done` bytes of the file, and
+    /// returns those bytes.
+    fn read_back(pipe: &Pipe, done: usize) -> io::Result<Vec<u8>> {
         let mut bytes = vec![0; HEADER + done];
         let mut got = 0;
         while got < bytes.len() {
@@ -411,17 +425,8 @@ mod splice {
                 Err(err) => return Err(err.into()),
             }
         }
-        let header = fuse_out_header {
-            len: (HEADER + done) as u32,
-            error: 0,
-            unique,
-        };
-        let iov = [
-            IoSlice::new(header.as_bytes()),
-            IoSlice::new(&bytes[HEADER..]),
-        ];
-        nix::sys::uio::writev(device.as_fd(), &iov)?;
-        Ok(())
+        bytes.drain(..HEADER);
+        Ok(bytes)
     }
 }
 
@@ -432,13 +437,19 @@ mod splice_test {
     use std::io::Write;
     use std::os::fd::AsFd;
     use std::sync::Arc;
+    use std::time::Duration;
 
     use super::ChannelSender;
+    use super::Spliced;
     use crate::dev_fuse::DevFuse;
+    use crate::ll::RequestId;
+    use crate::reply::ReplySender;
 
     /// A sender whose "device" is a pipe, and the pipe's other end to read the replies from.
+    /// The pipe holds 1 MiB: unlike `/dev/fuse` it takes a splice only as far as it has room.
     fn pipe_sender() -> (ChannelSender, File) {
         let (read, write) = nix::unistd::pipe().unwrap();
+        nix::fcntl::fcntl(&read, nix::fcntl::FcntlArg::F_SETPIPE_SZ(1 << 20)).unwrap();
         let sender = ChannelSender(Arc::new(DevFuse::new(File::from(write))));
         (sender, File::from(read))
     }
@@ -462,17 +473,27 @@ mod splice_test {
         (file, bytes)
     }
 
+    /// Runs `f` on a thread of its own, whose splice pipe starts at the default 16 pages,
+    /// failing after 10 s instead of hanging the test run.
+    fn on_fresh_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(f()).unwrap());
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("the splice did not return")
+    }
+
     /// A spliced reply carries exactly the file's bytes, at any offset, again and again on one
-    /// thread's pipe, and fewer where the file ends
+    /// thread's pipe; where the file ends first, nothing is sent and the bytes there are
     #[test]
     fn spliced_replies_carry_the_file_bytes() {
         let (sender, mut device) = pipe_sender();
         let (file, bytes) = file_of(5 * 4096 + 123);
         for (unique, offset, len) in [(1, 0, 8192), (2, 100, 8192), (3, 4096, 12288)] {
-            assert!(
+            assert_eq!(
                 sender
                     .send_spliced(unique, file.as_fd(), offset, len)
-                    .unwrap()
+                    .unwrap(),
+                Spliced::Sent
             );
             let (header, payload) = read_reply(&mut device);
             assert_eq!(header, (16 + len as u32, 0, unique), "offset {offset}");
@@ -480,19 +501,67 @@ mod splice_test {
         }
         // 4219 bytes are left from here
         let offset = 4 * 4096;
-        assert!(sender.send_spliced(4, file.as_fd(), offset, 8192).unwrap());
-        let (header, payload) = read_reply(&mut device);
-        assert_eq!(header, (16 + 4219, 0, 4));
-        assert_eq!(payload, bytes[offset as usize..]);
-        // At the end, an empty reply; and the pipe still works after it
-        assert!(
+        assert_eq!(
+            sender.send_spliced(4, file.as_fd(), offset, 8192).unwrap(),
+            Spliced::Partial(bytes[offset as usize..].to_vec())
+        );
+        assert_eq!(
             sender
                 .send_spliced(5, file.as_fd(), bytes.len() as u64, 8192)
-                .unwrap()
+                .unwrap(),
+            Spliced::Partial(Vec::new())
         );
-        assert_eq!(read_reply(&mut device), ((16, 0, 5), vec![]));
-        assert!(sender.send_spliced(6, file.as_fd(), 0, 8192).unwrap());
+        // The pipe still works after them
+        assert_eq!(
+            sender.send_spliced(6, file.as_fd(), 0, 8192).unwrap(),
+            Spliced::Sent
+        );
         assert_eq!(read_reply(&mut device).1, bytes[..8192]);
+    }
+
+    /// At an unaligned offset the range touches one page more than its length: a fresh
+    /// pipe grows to 17 slots for 15 pages at offset 100, and the reply goes out whole
+    #[test]
+    fn an_unaligned_range_gets_its_extra_slot() {
+        let (sender, mut device) = pipe_sender();
+        let (file, bytes) = file_of(20 * 4096);
+        let len = 15 * 4096;
+        let sent = on_fresh_thread(move || sender.send_spliced(1, file.as_fd(), 100, len).unwrap());
+        assert_eq!(sent, Spliced::Sent);
+        assert_eq!(read_reply(&mut device).1, bytes[100..][..len]);
+    }
+
+    /// A file that splices in short chunks (a seq_file) fills the pipe's slots before the
+    /// read is done: the splice returns what it has instead of waiting on the full pipe, and
+    /// `read_from` reads the rest, so the reply is never short
+    #[test]
+    fn short_chunks_neither_hang_nor_shorten_the_reply() {
+        // About 2.9 KB a splice: 21 chunks for 15 pages, in a pipe of 16 slots
+        const SOURCE: &str = "/proc/cpuinfo";
+        let want = std::fs::read(SOURCE).unwrap();
+        let len = 15 * 4096;
+        if want.len() <= len {
+            eprintln!("skipping: {SOURCE} has only {} bytes here", want.len());
+            return;
+        }
+        let (sender, _device) = pipe_sender();
+        let first = on_fresh_thread(move || {
+            let file = File::open(SOURCE).unwrap();
+            sender.send_spliced(1, file.as_fd(), 0, len).unwrap()
+        });
+        match first {
+            Spliced::Partial(bytes) => assert_eq!(bytes, want[..bytes.len()]),
+            other => panic!("{other:?}, not a partial splice"),
+        }
+        let (sender, mut device) = pipe_sender();
+        on_fresh_thread(move || {
+            ReplySender::Channel(sender)
+                .read_from(RequestId(2), File::open(SOURCE).unwrap(), 0, len as u32)
+                .unwrap();
+        });
+        let (header, payload) = read_reply(&mut device);
+        assert_eq!(header, (16 + len as u32, 0, 2));
+        assert_eq!(payload, want[..len]);
     }
 
     /// Nothing reaches the device for a file splice cannot read, or an offset pread would
@@ -501,16 +570,39 @@ mod splice_test {
     fn unspliceable_reads_send_nothing() {
         let (sender, device) = pipe_sender();
         let dir = File::open(std::env::temp_dir()).unwrap();
-        assert!(!sender.send_spliced(1, dir.as_fd(), 0, 8192).unwrap());
+        assert_eq!(
+            sender.send_spliced(1, dir.as_fd(), 0, 8192).unwrap(),
+            Spliced::Declined
+        );
         let (file, _) = file_of(8192);
-        assert!(
-            !sender
+        assert_eq!(
+            sender
                 .send_spliced(2, file.as_fd(), u64::MAX, 8192)
-                .unwrap()
+                .unwrap(),
+            Spliced::Declined
         );
         drop(sender);
         let mut rest = Vec::new();
         (&device).read_to_end(&mut rest).unwrap();
         assert_eq!(rest, b"", "nothing was sent");
+    }
+
+    /// A splice to the device that fails leaves the pipe holding the reply, so the pipe is
+    /// dropped: the thread's next reply carries only its own bytes
+    #[test]
+    fn a_failed_reply_leaves_nothing_for_the_next() {
+        let (file, bytes) = file_of(4 * 4096);
+        let next = on_fresh_thread(move || {
+            let (broken, device) = pipe_sender();
+            drop(device);
+            assert!(broken.send_spliced(1, file.as_fd(), 0, 8192).is_err());
+            let (sender, mut device) = pipe_sender();
+            assert_eq!(
+                sender.send_spliced(2, file.as_fd(), 4096, 8192).unwrap(),
+                Spliced::Sent
+            );
+            read_reply(&mut device)
+        });
+        assert_eq!(next, ((16 + 8192, 0, 2), bytes[4096..][..8192].to_vec()));
     }
 }

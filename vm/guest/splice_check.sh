@@ -3,7 +3,8 @@
 # read of the mounted file, direct and buffered, at block sizes from 4k (pread) to 1M
 # (spliced), must return the backing file's bytes, including its last partial page. Backing
 # files on tmpfs and on ext4; bench_fs as root (pipes may grow past pipe-max-size) and with
-# a pipe-max-size too small for 1M replies (the pread fallback).
+# a pipe-max-size too small for 1M replies (the pread fallback); and on a cached mount the
+# backing file keeps its page cache, which SPLICE_F_MOVE could take.
 set -eu
 bench_fs=/work/target/vm/release/examples/bench_fs
 fail=0
@@ -25,6 +26,21 @@ check() {
       fi
     done
   done
+  # Spliced pages are copied to the reader, never moved (SPLICE_F_MOVE would let the kernel
+  # take them out of the backing file's page cache): after a buffered read of the whole
+  # file through a cached mount, the backing file is still in memory
+  case $label in
+    *cached*)
+      echo 3 > /proc/sys/vm/drop_caches
+      dd if="$mnt/data" of=/dev/null bs=1M status=none
+      resident=$(fincore --bytes --noheadings --output RES "$backing")
+      size=$(stat -c %s "$backing")
+      if [ "$resident" -ge $((size * 9 / 10)) ]; then
+        echo "ok   $label: backing file still cached after a buffered read ($resident of $size)"
+      else
+        echo "FAIL $label: backing file lost its pages ($resident of $size bytes resident)"; fail=1
+      fi ;;
+  esac
   strace -f -c -e trace=splice,pread64 -o /tmp/splice-strace -p $pid 2>/dev/null &
   tracer=$!
   sleep 1
@@ -45,6 +61,7 @@ dd if=/dev/zero of=/dev/shm/ext4.img bs=1M count=200 status=none
 mkfs.ext4 -q -F /dev/shm/ext4.img && mkdir -p /tmp/ext4 && mount -o loop /dev/shm/ext4.img /tmp/ext4
 cp /dev/shm/splice-backing /tmp/ext4/backing
 check /tmp/ext4/backing ext4 yes
+check /tmp/ext4/backing "ext4 cached" yes --cached
 # Without CAP_SYS_RESOURCE a pipe grows only to pipe-max-size: 64k holds no 1M reply, so those
 # fall back to pread, while 8k ones still splice
 old=$(cat /proc/sys/fs/pipe-max-size)
