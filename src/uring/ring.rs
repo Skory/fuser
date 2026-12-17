@@ -30,6 +30,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
 use std::thread::ThreadId;
+use std::time::Duration;
 
 use io_uring::IoUring;
 use io_uring::cqueue;
@@ -235,10 +236,10 @@ impl RingIo {
         self.io.submitter().unregister_buffers()
     }
 
-    /// Submits the queue and waits for one CQE; `timed` bounds the wait to 10 ms.
-    fn submit_and_wait(&mut self, timed: bool) -> io::Result<usize> {
-        if timed {
-            let ts = types::Timespec::new().nsec(10_000_000);
+    /// Submits the queue and waits for one CQE, for at most `timeout` when given (`ETIME`).
+    fn submit_and_wait(&mut self, timeout: Option<Duration>) -> io::Result<usize> {
+        if let Some(timeout) = timeout {
+            let ts = types::Timespec::from(timeout);
             let args = types::SubmitArgs::new().timespec(&ts);
             self.io.submitter().submit_with_args(1, &args)
         } else {
@@ -287,6 +288,9 @@ pub(crate) struct Ring {
     pools_registered: AtomicBool,
     /// The ring's buffer table has an empty zero-copy slot per entry after the pools' slots.
     zero_copy_slots: AtomicBool,
+    /// How long the ring waits idle before it releases its payload buffers' pages
+    /// (`Config::io_uring_idle_release`); unset, it never does.
+    idle_release: OnceLock<Duration>,
     /// Set by the ring thread before its first REGISTER when its queues are zero-copy.
     zero_copy: OnceLock<ZeroCopyRing>,
     /// Queues this ring serves; slots `[0, queues)` of its buffer table are the pools'.
@@ -1496,6 +1500,7 @@ impl Ring {
             payloads: OnceLock::new(),
             pools_registered: AtomicBool::new(false),
             zero_copy_slots: AtomicBool::new(false),
+            idle_release: OnceLock::new(),
             zero_copy: OnceLock::new(),
             queues: qids.len(),
             mem: ManuallyDrop::new(mem),
@@ -2423,6 +2428,33 @@ impl Ring {
         }
     }
 
+    /// Releases the payload buffers' pages once the ring has waited `after` with nothing to
+    /// do; set before the ring serves.
+    pub(crate) fn release_idle_after(&self, after: Duration) {
+        let _ = self.idle_release.set(after);
+    }
+
+    /// The idle time after which `serve` releases the payload buffers' pages, `None` when
+    /// unset or the buffers are in the ring's buffer table: a registered buffer's pages are
+    /// pinned, and a release would only part the mapping from the pages the kernel writes.
+    fn idle_release(&self) -> Option<Duration> {
+        let registered = self.pools_registered.load(Ordering::Relaxed)
+            || self.zero_copy_slots.load(Ordering::Relaxed);
+        self.idle_release.get().copied().filter(|_| !registered)
+    }
+
+    /// Whether every entry waits in the kernel for a request: none is held by userspace, has
+    /// a reply or a fixed operation queued, or is in a fixed operation.
+    fn idle(&self) -> bool {
+        let live = self.live.lock();
+        live.outstanding == 0
+            && live.pending.is_empty()
+            && self
+                .entries
+                .iter()
+                .all(|e| matches!(*e.state.lock(), EntryState::InKernel { .. }))
+    }
+
     /// Returns `Ok` on a clean drain with `live.exited` set, `Err` when the ring is unusable.
     ///
     /// The ring leaves once nothing is pending in the kernel and either the connection ended
@@ -2432,6 +2464,9 @@ impl Ring {
     /// behind them.
     fn serve(self: &Arc<Self>, io: &mut RingIo, handler: &mut dyn FetchHandler) -> io::Result<()> {
         let (mut wake_retried, mut wake_dead) = (false, false);
+        let idle_release = self.idle_release();
+        // Whether the payloads were released since the last CQE
+        let mut released = false;
         loop {
             self.flush_pending(io)?;
             {
@@ -2450,10 +2485,32 @@ impl Ring {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // Once the eventfd poll is dead foreign commits cannot wake this thread, so the
             // wait is bounded and flush_pending runs on every pass
-            match io.submit_and_wait(wake_dead) {
+            let idle_wait = idle_release.filter(|_| !released && self.idle());
+            let timeout = if wake_dead {
+                Some(Duration::from_millis(10))
+            } else {
+                idle_wait
+            };
+            match io.submit_and_wait(timeout) {
                 Ok(_) => {}
                 Err(e) if e.raw_os_error() == Some(libc::EINTR) => continue,
-                Err(e) if wake_dead && e.raw_os_error() == Some(libc::ETIME) => continue,
+                Err(e) if timeout.is_some() && e.raw_os_error() == Some(libc::ETIME) => {
+                    if idle_wait.is_some() {
+                        // With DEFER_TASKRUN the kernel copies a request into a buffer only
+                        // inside this thread's io_uring_enter, and posts its CQE there: an
+                        // empty CQ now means no buffer holds an unread request until the next
+                        // enter, and `idle` that userspace holds none
+                        if io.io.completion().is_empty() && self.idle() {
+                            // SAFETY: as above, nothing reads or writes a payload buffer
+                            // until this returns; the pools are not registered (`idle`)
+                            if let Err(err) = unsafe { self.mem.release_payloads() } {
+                                warn!("io_uring: ring {} madvise failed: {err}", self.index);
+                            }
+                            released = true;
+                        }
+                    }
+                    continue;
+                }
                 // The SQ was not consumed; reap what the CQ holds so it can be retried, and
                 // give the kernel a moment since the CQ is usually empty on EAGAIN
                 Err(e) if matches!(e.raw_os_error(), Some(libc::EBUSY | libc::EAGAIN)) => {
@@ -2467,6 +2524,7 @@ impl Ring {
                 .completion()
                 .map(|c| (c.user_data(), c.result(), c.flags()))
                 .collect();
+            released &= cqes.is_empty();
             for (ud, res, flags) in cqes {
                 if ud == WAKE {
                     let failed = if res < 0 {
@@ -3162,6 +3220,61 @@ pub(crate) mod test {
 
     /// A `Nop` whose CQE carries `res` (`IORING_NOP_INJECT_RESULT`, Linux 6.10+): `nop_flags`
     /// at byte 28, the result in `len` at byte 24. Older kernels ignore both fields
+    /// A ring whose every entry waits in the kernel releases its payload buffers' pages once
+    /// it waited `release_idle_after` with no CQE, and keeps them when the option is unset or
+    /// the buffers are registered. A timeout CQE on entry 0, long after, ends the ring.
+    #[test]
+    fn an_idle_ring_releases_its_payloads_only_when_asked_and_unregistered() {
+        for (case, after, registered, released) in [
+            ("asked", Some(Duration::from_millis(20)), false, true),
+            ("unset", None, false, false),
+            ("registered", Some(Duration::from_millis(20)), true, false),
+        ] {
+            let Some(mut io) = try_ring_io(16, 32) else {
+                return;
+            };
+            io.enable().unwrap();
+            if !nop_results_supported(&mut io) {
+                return;
+            }
+            let ring = fake_ring(2, true);
+            for idx in 0..2 {
+                set_in_kernel(&ring, idx, 0);
+                // SAFETY: test-owned buffer of `buf_size` bytes, no command pending on it.
+                unsafe {
+                    ring.mem
+                        .payload(idx)
+                        .as_ptr()
+                        .write_bytes(0xcd, ring.buf_size())
+                };
+            }
+            if let Some(after) = after {
+                ring.release_idle_after(after);
+            }
+            ring.pools_registered.store(registered, Ordering::Relaxed);
+            // 300 ms on, both entries see the connection end: an expired timeout keeps its
+            // link, and its own CQE names no entry
+            let ts = types::Timespec::new().nsec(300_000_000);
+            let wait: squeue::Entry128 = opcode::Timeout::new(&ts)
+                .build()
+                .user_data(user_data(u16::MAX, 0))
+                .flags(squeue::Flags::IO_LINK)
+                .into();
+            io.push_or_submit(&wait).unwrap();
+            let mut abort = sqe_bytes(nop_with_result(user_data(0, 0), -libc::ECONNABORTED));
+            abort[1] |= squeue::Flags::IO_LINK.bits();
+            io.push_or_submit(&sqe_from_bytes(abort)).unwrap();
+            io.push_or_submit(&nop_with_result(user_data(1, 1), -libc::ECONNABORTED))
+                .unwrap();
+            let mut handler = |_: RingCommit, _: SplitRequest<'_>| panic!("nothing was fetched");
+            ring.ring_thread.set(thread::current().id()).ok();
+            ring.serve(&mut io, &mut handler).unwrap();
+            // SAFETY: the ring has exited; nothing else touches entry 1's buffer.
+            let byte = unsafe { ring.mem.payload(1).as_ptr().read() };
+            assert_eq!(byte == 0, released, "{case}: payload byte {byte:#x}");
+        }
+    }
+
     fn nop_with_result(user_data: u64, res: i32) -> squeue::Entry128 {
         let nop: squeue::Entry128 = opcode::Nop::new().build().user_data(user_data).into();
         let mut raw = sqe_bytes(nop);

@@ -152,6 +152,11 @@ New features:
   new `AsyncFilesystem::write_zero_copy`, whose `ZeroCopyWriteData` responds with `write_to(file,
   offset)` (a fixed write, no copy in userspace) or `copy_to_write()` (to `write`, the
   default). Add the `async_zc_passthrough` example
+* An io_uring ring that has stayed idle for `Config::io_uring_idle_release` (10 s by default)
+  gives the pages of its payload buffers back to the system with `MADV_DONTNEED`, so that a
+  server's memory falls back after a burst of large requests; the next request faults them in
+  again. `None` keeps them. Rings whose buffers are registered with the kernel (registered
+  buffer pools, zero-copy queues) keep theirs. The examples take `--io-uring-idle-release-ms`
 
 Bug fixes:
 * Export the argument type of `Filesystem::batch_forget()`, so that it can be implemented outside

@@ -728,7 +728,7 @@ impl<FS: Filesystem> Session<FS> {
             .or(self.config.n_threads)
             .unwrap_or(1);
         let depth = self.config.io_uring_queue_depth;
-        RingSet::new(
+        let rings = RingSet::new(
             self.ch.device(),
             self.mount.mount.lock().is_some(),
             n_rings,
@@ -739,7 +739,11 @@ impl<FS: Filesystem> Session<FS> {
                 register: self.config.io_uring_register_bufpool || register_bufpool_override(),
                 zero_copy: self.config.io_uring_zero_copy,
             }),
-        )
+        )?;
+        if let Some(after) = self.config.io_uring_idle_release {
+            rings.release_idle_after(after);
+        }
+        Ok(rings)
     }
 
     /// Unmount the filesystem
