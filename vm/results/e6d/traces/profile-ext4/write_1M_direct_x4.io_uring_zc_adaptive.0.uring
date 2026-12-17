@@ -1,0 +1,78 @@
+stdin:8:36-45: WARNING: File exists
+Additional Info - helper: map_update_elem, retcode: -17
+      @latency_us[@op[args.req]] = hist($us); @latency_sum_us[@op[args.req]] = sum($us);
+                                   ~~~~~~~~~
+stdin:8:36-45: WARNING: File exists
+Additional Info - helper: map_update_elem, retcode: -17
+      @latency_us[@op[args.req]] = hist($us); @latency_sum_us[@op[args.req]] = sum($us);
+                                   ~~~~~~~~~
+stdin:3:33-40: WARNING: File exists
+Additional Info - helper: map_update_elem, retcode: -17
+      @submitted[args.opcode] = count(); @at[args.req] = nsecs; @op[args.req] = args.opcode;
+                                ~~~~~~~
+
+@latency_sum_us[5]: 148281
+@latency_sum_us[46]: 857341
+@latency_us[5]:
+[32, 64)              60 |@@@@@                                               |
+[64, 128)            582 |@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@|
+[128, 256)           206 |@@@@@@@@@@@@@@@@@@                                  |
+[256, 512)           167 |@@@@@@@@@@@@@@                                      |
+[512, 1K)              6 |                                                    |
+[1K, 2K)               3 |                                                    |
+
+@latency_us[46]:
+[2, 4)                 4 |                                                    |
+[4, 8)                 9 |                                                    |
+[8, 16)                8 |                                                    |
+[16, 32)             242 |@@@@@@@@@@@@@@@@@@@                                 |
+[32, 64)             661 |@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@|
+[64, 128)             65 |@@@@@                                               |
+[128, 256)            33 |@@                                                  |
+[256, 512)            19 |@                                                   |
+[512, 1K)             10 |                                                    |
+[1K, 2K)               5 |                                                    |
+[2K, 4K)               3 |                                                    |
+[4K, 8K)               0 |                                                    |
+[8K, 16K)              1 |                                                    |
+[16K, 32K)             3 |                                                    |
+[32K, 64K)             1 |                                                    |
+[64K, 128K)            3 |                                                    |
+[128K, 256K)           0 |                                                    |
+[256K, 512K)           1 |                                                    |
+
+
+
+
+@punted[5]: 291
+@submitted[5]: 1023
+@submitted[46]: 1078
+@worker_wait_us[
+        perf_trace_sched_switch+21
+        __schedule+1091
+        preempt_schedule+75
+        preempt_schedule_thunk+22
+        try_to_wake_up+862
+        wake_up_state+16
+        io_req_local_work_add+192
+        io_req_complete_post+410
+]: 80
+@worker_wait_us[
+        perf_trace_sched_switch+21
+        __schedule+1091
+        schedule+40
+        schedule_preempt_disabled+22
+        rwsem_down_write_slowpath+691
+        down_write+93
+        ext4_buffered_write_iter+54
+        ext4_file_write_iter+139
+]: 3544
+@worker_wait_us[
+        perf_trace_sched_switch+21
+        __schedule+1091
+        schedule+40
+        schedule_timeout+136
+        io_wq_worker+591
+        ret_from_fork+407
+        ret_from_fork_asm+26
+]: 3284226

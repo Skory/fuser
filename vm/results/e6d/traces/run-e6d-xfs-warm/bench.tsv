@@ -1,0 +1,10 @@
+rep	workload	transport	rate	unit	server_cpu	cpu_unit	start_unix_ms	end_unix_ms	guest_load1	guest_busy_pct	guest_steal_pct	host_load1	host_busy_pct	host_other_pct	server_rss_kb	server_anon_kb	server_cpu_live
+1	write 4k direct x1	io_uring	572.4	MB/s	1.1400	s/GiB	1797515187883	1797515190907	0.26	18.8	0.07	17.58	20.2	17.6	1684	556	1.1475
+1	write 4k direct x1	io_uring zc	457.9	MB/s	1.4700	s/GiB	1797515194780	1797515197945	0.40	12.0	0.13	16.97	17.2	15.5	1736	580	1.4690
+1	write 4k direct x1	io_uring zc adaptive	42.7	MB/s	18.7705	s/GiB	1797515202287	1797515217964	0.42	19.1	0.04	15.24	21.6	17.8	2212	584	18.7787
+1	write 1M direct x1	io_uring zc	9673.3	MB/s	0.0800	s/GiB	1797515222012	1797515222671	0.71	5.6	0.05	14.51	16.8	16.8	1736	580	0.0835
+1	write 1M direct x1	io_uring zc adaptive	5965.2	MB/s	0.1400	s/GiB	1797515226723	1797515227627	0.73	5.7	0.10	14.15	18.2	18.2	2212	584	0.1393
+1	write 1M direct x1	io_uring	9336.9	MB/s	0.0900	s/GiB	1797515231694	1797515232364	0.83	5.4	0.06	13.73	19.1	19.0	3732	2604	0.0939
+1	write 1M direct x4	io_uring zc adaptive	15339.2	MB/s	0.2300	s/GiB	1797515236226	1797515236894	0.77	6.6	0.05	13.43	19.3	19.2	2220	592	0.2301
+1	write 1M direct x4	io_uring	22369.6	MB/s	0.1500	s/GiB	1797515240997	1797515241656	0.77	5.9	0.11	13.32	19.5	19.5	5772	4644	0.1472
+1	write 1M direct x4	io_uring zc	17895.7	MB/s	0.2100	s/GiB	1797515245498	1797515246178	0.70	6.7	0.11	12.97	19.0	19.0	1740	584	0.2092

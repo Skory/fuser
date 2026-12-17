@@ -34,8 +34,9 @@ vm/vm.sh /work/vm/guest/probe.sh   # one command in a guest, as root
 | `kernels.sha256` | the sha256 of each prebuilt kernel's debs (Ubuntu's published checksums); `vm.sh` refuses a mismatch |
 | `libfuse/patch_passthrough_hp.py` | adds `--backing-buffered` (and, on the zero-copy draft, `--max-write`) to libfuse's `passthrough_hp` at image build |
 | `guest/splice_check.sh` | spliced READ replies over `/dev/fuse` (`make vm_test`): every read of a bench_fs mount, direct and buffered, 4k to 1M, on tmpfs and ext4 backing files, against the backing file, with the splices counted; and the pread fallback when the pipe cannot grow |
-| `guest/profile.sh` | a `transport-bench --around` hook that profiles each run's filesystem: `PROFILE_MODE=stat` (perf stat), `record` (perf record of the guest, folded for FlameGraph), `bpf` (bpftrace counts of syscalls, allocations, faults, switches, io-wq work) or `lat` (exact syscall, off-CPU and user time per thread); `vm/results/e6c/README.md` |
+| `guest/profile.sh` | a `transport-bench --around` hook that profiles each run's filesystem: `PROFILE_MODE=stat` (perf stat), `record` (perf record of the guest, folded for FlameGraph), `bpf` (bpftrace counts of syscalls, allocations, faults, switches, io-wq work), `lat` (exact syscall, off-CPU and user time per thread) or `uring` (fixed operations punted to io-wq, their completion times, the workers' waits); `vm/results/e6c/README.md` |
 | `guest/wait-quiet.sh` | a `transport-bench --around` hook that holds each run until the host outside the VM has been quiet for a few seconds (`QUIET_OTHER`, `QUIET_SECS`, `QUIET_MAX`) |
+| `guest/nowait_probe.sh`, `guest/probe/nowait_probe.c` | which fixed reads and writes io_uring completes inline or hands to io-wq, with and without `RWF_NOWAIT`, on tmpfs, ext4, xfs and a pipe (`vm/results/e6d/nowait-probe-739.txt`) |
 | `guest/disk_probe.sh` | lists the guest's virtio disks and makes ext4 and xfs on each |
 | `guest/libfuse_zc_probe.sh` | runs the libfuse zero-copy draft (`/opt/libfuse-zc`) once with debug output; on 7.3.9 it aborts |
 

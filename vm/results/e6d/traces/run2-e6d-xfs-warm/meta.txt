@@ -1,0 +1,11 @@
+run: e6d-xfs-warm
+date: 2026-12-17T13:56:48Z
+commit: d9da331d569621ac30a7cff1224d61e46ff2ba2e (dirty)
+image: sha256:959e7254cf418c03cd5569e1cfb308d70f59edb9f7102c62513c1db29e0344dd
+layers: sha256:e5932f8c41ebdc159e15742c1983d661c732fd0f1bd0338296671e505f21e219
+kernel: v7.3.9 (2 debs pinned)
+host: Linux 7.0.0-1021-gcp, 48 CPUs, AMD EPYC 9B45
+cpuset: 1,25,0,24,16,40, guest: 4 vCPUs, 5G
+backing: xfs on vm/out/bench-disk.img (virtio-blk, cache=none)
+guest command: env PROFILE_MODE=uring PROFILE_OUT=/var/out/profile-xfs2 BENCH_DISK=/dev/vda BENCH_FS=xfs /work/vm/guest/bench.sh --n-threads 4 --max-write 1048576 --reps 1 --suite plan --transports uring,uring-zc,uring-zc-adaptive --backing-cache warm --workloads "write 4k direct x1,write 1M direct x1,write 1M direct x4" --around /work/vm/guest/profile.sh
+exit: 0
