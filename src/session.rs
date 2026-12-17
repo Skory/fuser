@@ -1504,13 +1504,7 @@ mod test {
 
         // Teardown intentionally leaves the dead mount in the mount table (the
         // same as libfuse); detach it so the tempdir can be removed
-        let _ = nix::mount::umount2(&mountpoint, nix::mount::MntFlags::MNT_DETACH);
-        for fusermount in ["fusermount3", "fusermount"] {
-            let _ = std::process::Command::new(fusermount)
-                .args(["-u", "-q", "-z", "--"])
-                .arg(&mountpoint)
-                .status();
-        }
+        detach(&mountpoint);
         ManuallyDrop::into_inner(tmp);
     }
 
@@ -3800,6 +3794,18 @@ mod test {
         ManuallyDrop::into_inner(tmp);
     }
 
+    /// Lazily detaches the mount at `mountpoint`: `umount2` as root, `fusermount -u -z` for the
+    /// `fusermount3` mount of a user who may not call `umount2`
+    pub(super) fn detach(mountpoint: &Path) {
+        let _ = nix::mount::umount2(mountpoint, nix::mount::MntFlags::MNT_DETACH);
+        for fusermount in ["fusermount3", "fusermount"] {
+            let _ = std::process::Command::new(fusermount)
+                .args(["-u", "-q", "-z", "--"])
+                .arg(mountpoint)
+                .status();
+        }
+    }
+
     /// The fusectl abort file for the FUSE mount at `mountpoint`: the connection
     /// directory is named after the mount's anonymous device number.
     pub(super) fn fusectl_abort_path(mountpoint: &Path) -> Option<std::path::PathBuf> {
@@ -4620,7 +4626,7 @@ pub(crate) mod uring_test {
                 if let Some(abort) = super::test::fusectl_abort_path(&self.mountpoint) {
                     let _ = std::fs::write(abort, b"1");
                 }
-                let _ = nix::mount::umount2(&self.mountpoint, nix::mount::MntFlags::MNT_DETACH);
+                super::test::detach(&self.mountpoint);
                 std::mem::forget(tmp);
             }
         }
@@ -6394,7 +6400,7 @@ pub(crate) mod uring_test {
         assert!(logged(log::Level::Error, &format!("leaking {}", reserved_bytes(1))).is_empty());
 
         // The dead mount stays in the table after an abort, as after any abort
-        let _ = nix::mount::umount2(&m.mountpoint, nix::mount::MntFlags::MNT_DETACH);
+        super::test::detach(&m.mountpoint);
         m.finish();
     }
 
@@ -6599,7 +6605,7 @@ pub(crate) mod uring_test {
         );
         assert!(logged(log::Level::Error, "ring 0").is_empty());
         // The dead mount stays in the table after an abort, as after any abort
-        let _ = nix::mount::umount2(&m.mountpoint, nix::mount::MntFlags::MNT_DETACH);
+        super::test::detach(&m.mountpoint);
         m.finish();
     }
 
