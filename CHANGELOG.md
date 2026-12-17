@@ -1,6 +1,11 @@
 # FUSE for Rust - Changelog
 
 ## Unreleased
+* Add `Config::io_uring_zero_copy_adaptive` (off by default): on zero-copy queues, a
+  zero-copied READ or WRITE whose file io_uring would hand to a worker thread (buffered writes
+  on ext4 and tmpfs, reads on tmpfs, a buffered write to a file that has another
+  in flight) moves its pages through a per-entry pipe and `splice`, inline, instead. The bytes
+  moved are the same
 * Over `/dev/fuse` on Linux, `ReplyData::read_from()` of two pages or more splices the file
   through a per-thread pipe to the device, as libfuse does, so the kernel copies the data once
   instead of `pread` and `writev` copying it twice. Replies that do not fit the pipe

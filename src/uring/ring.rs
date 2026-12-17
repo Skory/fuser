@@ -19,6 +19,8 @@ use std::mem::ManuallyDrop;
 use std::num::NonZeroUsize;
 use std::os::fd::AsFd;
 use std::os::fd::AsRawFd;
+use std::os::fd::BorrowedFd;
+use std::os::fd::OwnedFd;
 use std::os::fd::RawFd;
 use std::ptr;
 use std::ptr::NonNull;
@@ -39,6 +41,7 @@ use io_uring::types;
 use log::debug;
 use log::error;
 use log::warn;
+use nix::fcntl::OFlag;
 use nix::sys::eventfd::EfdFlags;
 use nix::sys::eventfd::EventFd;
 use nix::sys::mman::MapFlags;
@@ -64,6 +67,9 @@ use crate::uring::mem::FLAGS_OFFSET;
 use crate::uring::mem::HEADER_SZ;
 use crate::uring::mem::PAYLOAD_SZ_OFFSET;
 use crate::uring::mem::RingMemory;
+use crate::uring::policy::Pending;
+use crate::uring::policy::Policy;
+use crate::uring::policy::Route;
 
 /// `user_data` of the eventfd poll. Entry `user_data` is `qid << 32 | idx`, so it never gets here.
 pub(crate) const WAKE: u64 = u64::MAX;
@@ -289,6 +295,9 @@ pub(crate) struct Ring {
     zero_copy_slots: AtomicBool,
     /// Set by the ring thread before its first REGISTER when its queues are zero-copy.
     zero_copy: OnceLock<ZeroCopyRing>,
+    /// `Config::io_uring_zero_copy_adaptive`: the session's route policy, set by `RingSet::new`
+    /// before the ring thread sets up its queues, which then use it if they are zero-copy.
+    pub(crate) policy_for_zero_copy: OnceLock<Arc<Policy>>,
     /// Queues this ring serves; slots `[0, queues)` of its buffer table are the pools'.
     queues: usize,
     /// Dropped only when `live.in_kernel` is zero; otherwise leaked, see `Drop`.
@@ -308,6 +317,101 @@ struct ZeroCopyRing {
     /// A zero-copied write was copied through the bounce file to `Filesystem::write`; warned
     /// once.
     bounced_writes: AtomicBool,
+    /// `Config::io_uring_zero_copy_adaptive`: the route policy and a pipe per entry.
+    adaptive: Option<Adaptive>,
+}
+
+/// The pipe route of a zero-copy ring (`uring::policy`).
+#[derive(Debug)]
+struct Adaptive {
+    policy: Arc<Policy>,
+    /// Entry `idx`'s pipe, made on its first use; `None` once making it failed, when the entry
+    /// keeps the direct route.
+    pipes: Box<[OnceLock<Option<EntryPipe>>]>,
+}
+
+/// A pipe that holds one request's bytes, `O_NONBLOCK` at both ends: it is only ever written
+/// with what it has room for and read when it holds data, so a would-block is a bug answered
+/// with `EIO`, never a wait.
+#[derive(Debug)]
+struct EntryPipe {
+    read: OwnedFd,
+    write: OwnedFd,
+}
+
+impl EntryPipe {
+    /// A pipe for `bytes`, plus a page: a splice from a file at an unaligned offset spans one
+    /// more page than its length.
+    fn new(bytes: usize) -> io::Result<Self> {
+        let (read, write) = nix::unistd::pipe2(OFlag::O_CLOEXEC | OFlag::O_NONBLOCK)?;
+        let size = bytes
+            .checked_add(page_size::get())
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+        nix::fcntl::fcntl(&read, nix::fcntl::FcntlArg::F_SETPIPE_SZ(size))?;
+        Ok(Self { read, write })
+    }
+
+    /// Splices up to `len` bytes of `file` at `offset` into the empty pipe; fewer at its end,
+    /// and an error only when nothing moved.
+    fn fill_from(&self, file: BorrowedFd<'_>, offset: u64, len: u32) -> Result<u32, Errno> {
+        let mut at = i64::try_from(offset).map_err(|_| Errno::EINVAL)?;
+        let mut done = 0u32;
+        while done < len {
+            let n = nix::fcntl::splice(
+                file,
+                Some(&mut at),
+                &self.write,
+                None,
+                (len - done) as usize,
+                nix::fcntl::SpliceFFlags::SPLICE_F_NONBLOCK,
+            );
+            match n {
+                Ok(0) => break,
+                Ok(n) => done += n as u32,
+                Err(nix::errno::Errno::EINTR) => {}
+                Err(_) if done > 0 => break,
+                Err(err) => return Err(Errno::from_i32(err as i32)),
+            }
+        }
+        Ok(done)
+    }
+
+    /// Splices the `len` bytes the pipe holds into `file` at `offset`. On an error the bytes
+    /// that reached the file are the error's count, and the pipe is drained.
+    fn drain_to(&self, file: BorrowedFd<'_>, offset: u64, len: u32) -> Result<(), (u32, Errno)> {
+        let mut at = i64::try_from(offset).map_err(|_| (0, Errno::EINVAL))?;
+        let mut done = 0u32;
+        while done < len {
+            match nix::fcntl::splice(
+                &self.read,
+                None,
+                file,
+                Some(&mut at),
+                (len - done) as usize,
+                nix::fcntl::SpliceFFlags::empty(),
+            ) {
+                Ok(0) => break,
+                Ok(n) => done += n as u32,
+                Err(nix::errno::Errno::EINTR) => {}
+                Err(err) => {
+                    self.discard();
+                    return Err((done, Errno::from_i32(err as i32)));
+                }
+            }
+        }
+        if done < len {
+            self.discard();
+            return Err((done, Errno::EIO));
+        }
+        Ok(())
+    }
+
+    /// Empties the pipe after an operation that left bytes in it.
+    fn discard(&self) {
+        let mut sink = [0u8; 4096];
+        while matches!(nix::unistd::read(&self.read, &mut sink), Ok(n) if n > 0) {}
+    }
 }
 
 /// A memfd of one payload-sized region per entry, mapped once. A zero-copied read answered
@@ -530,15 +634,38 @@ struct FixedOp {
 enum OpFile {
     /// The filesystem's file.
     File(Box<dyn AsFd + Send>),
+    /// The filesystem's file, read with `RWF_NOWAIT` (`policy::Policy::read_route`): a read
+    /// io_uring cannot do inline fails instead of going to a worker, and is moved another way.
+    TryInline(Box<dyn AsFd + Send>),
     /// The entry's region of the ring's bounce file.
     Bounce,
+    /// The entry's pipe, then spliced into this file: a zero-copied WRITE on the pipe route.
+    PipeTo(Box<dyn AsFd + Send>),
+    /// The entry's pipe, already holding the bytes: a zero-copied READ on the pipe route.
+    PipeFrom,
+}
+
+/// A file with what its write's route leaves to do when it is done (`policy::Pending`), done
+/// when the operation holding it is dropped.
+struct Tracked {
+    file: Box<dyn AsFd + Send>,
+    _pending: Pending,
+}
+
+impl AsFd for Tracked {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.file.as_fd()
+    }
 }
 
 impl fmt::Debug for OpFile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::File(file) => write!(f, "File({})", file.as_fd().as_raw_fd()),
+            Self::TryInline(file) => write!(f, "TryInline({})", file.as_fd().as_raw_fd()),
             Self::Bounce => f.write_str("Bounce"),
+            Self::PipeTo(file) => write!(f, "PipeTo({})", file.as_fd().as_raw_fd()),
+            Self::PipeFrom => f.write_str("PipeFrom"),
         }
     }
 }
@@ -851,12 +978,26 @@ impl RingCommit {
             self.commit_errno(Errno::EINVAL);
             return Ok(());
         }
-        self.queue_write(
-            OpFile::File(file),
-            offset,
-            len,
-            Then::WriteOut(self.payload),
-        )
+        let file = match self.ring.policy() {
+            None => OpFile::File(file),
+            Some(policy) => {
+                let (route, pending) = policy.write_route(file.as_fd(), len);
+                let file: Box<dyn AsFd + Send> = match pending {
+                    Some(pending) => Box::new(Tracked {
+                        file,
+                        _pending: pending,
+                    }),
+                    None => file,
+                };
+                match route {
+                    Route::Pipe if self.ring.entry_pipe(self.entry()).is_some() => {
+                        OpFile::PipeTo(file)
+                    }
+                    _ => OpFile::File(file),
+                }
+            }
+        };
+        self.queue_write(file, offset, len, Then::WriteOut(self.payload))
     }
 
     /// Answers a zero-copied WRITE by copying its pages into the entry's bounce region with
@@ -983,18 +1124,43 @@ impl RingCommit {
                 );
                 self.commit_errno(Errno::EIO);
             }
-            Begun::Direct => self.ring.hand_off_io(
-                self.entry(),
-                self.commit_id,
-                FixedOp {
-                    file: OpFile::File(file),
-                    offset,
-                    len,
-                    done: 0,
-                    retries: 0,
-                    then: Then::ReadReply,
-                },
-            ),
+            Begun::Direct => {
+                let route = self
+                    .ring
+                    .policy()
+                    .map(|policy| policy.read_route(file.as_fd()));
+                let pipe = (route == Some(Route::Pipe))
+                    .then(|| self.ring.entry_pipe(self.entry()))
+                    .flatten();
+                let (file, len) = match pipe.map(|pipe| pipe.fill_from(file.as_fd(), offset, len)) {
+                    None if route.is_some() => (OpFile::TryInline(file), len),
+                    None => (OpFile::File(file), len),
+                    Some(Ok(0)) => {
+                        let header = success_header(self.commit_id, 0);
+                        // SAFETY: `Committing`; an empty reply writes no payload.
+                        unsafe { self.entry().write_header(header.as_bytes(), 0) };
+                        self.ring.hand_off(self.entry(), self.commit_id);
+                        return Ok(());
+                    }
+                    Some(Ok(n)) => (OpFile::PipeFrom, n),
+                    Some(Err(errno)) => {
+                        self.write_errno_and_hand_off(errno);
+                        return Ok(());
+                    }
+                };
+                self.ring.hand_off_io(
+                    self.entry(),
+                    self.commit_id,
+                    FixedOp {
+                        file,
+                        offset,
+                        len,
+                        done: 0,
+                        retries: 0,
+                        then: Then::ReadReply,
+                    },
+                )
+            }
         }
         Ok(())
     }
@@ -1527,6 +1693,7 @@ impl Ring {
             pools_registered: AtomicBool::new(false),
             zero_copy_slots: AtomicBool::new(false),
             zero_copy: OnceLock::new(),
+            policy_for_zero_copy: OnceLock::new(),
             queues: qids.len(),
             mem: ManuallyDrop::new(mem),
             #[cfg(test)]
@@ -1595,6 +1762,32 @@ impl Ring {
     /// which `RingSet::new` checked.
     fn zero_copy_slot(&self, e: &RingEntry) -> u16 {
         (self.queues + e.idx as usize) as u16
+    }
+
+    /// The route policy, on an adaptive zero-copy ring.
+    fn policy(&self) -> Option<&Arc<Policy>> {
+        Some(&self.zero_copy.get()?.adaptive.as_ref()?.policy)
+    }
+
+    /// Entry `e`'s pipe on an adaptive zero-copy ring, made on first use; `None` when it
+    /// cannot be (the pipe size is refused without `CAP_SYS_RESOURCE`, say), logged once.
+    fn entry_pipe(&self, e: &RingEntry) -> Option<&EntryPipe> {
+        let adaptive = self.zero_copy.get()?.adaptive.as_ref()?;
+        adaptive
+            .pipes
+            .get(e.idx as usize)?
+            .get_or_init(|| match EntryPipe::new(self.mem.buf_size()) {
+                Ok(pipe) => Some(pipe),
+                Err(err) => {
+                    warn!(
+                        "io_uring: no pipe for ring {} entry {} ({err}); its zero-copied \
+                         requests take the direct route",
+                        self.index, e.idx
+                    );
+                    None
+                }
+            })
+            .as_ref()
     }
 
     /// Slots of a zero-copy ring's buffer table: one per queue for its pool, registered or
@@ -1668,8 +1861,12 @@ impl Ring {
     /// The `READ_FIXED` or `WRITE_FIXED` of what is left of `op` on entry `e`'s slot. A kernel
     /// buffer's addresses are byte offsets into the registered pages (`io_import_kbuf`).
     fn op_sqe(&self, e: &RingEntry, op: &FixedOp) -> io::Result<squeue::Entry128> {
+        let pipe = || {
+            self.entry_pipe(e)
+                .ok_or_else(|| io::Error::other("a pipe route without the entry's pipe"))
+        };
         let fd: RawFd = match &op.file {
-            OpFile::File(file) => file.as_fd().as_raw_fd(),
+            OpFile::File(file) | OpFile::TryInline(file) => file.as_fd().as_raw_fd(),
             OpFile::Bounce => self
                 .zero_copy
                 .get()
@@ -1677,22 +1874,34 @@ impl Ring {
                 .bounce
                 .file
                 .as_raw_fd(),
+            OpFile::PipeTo(_) => pipe()?.write.as_raw_fd(),
+            OpFile::PipeFrom => pipe()?.read.as_raw_fd(),
         };
-        let offset = op
-            .offset
-            .checked_add(u64::from(op.done))
-            .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+        // A pipe has no offset; the file's is the splice's
+        let offset = match op.file {
+            OpFile::PipeTo(_) | OpFile::PipeFrom => 0,
+            _ => op
+                .offset
+                .checked_add(u64::from(op.done))
+                .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?,
+        };
         let addr = u64::from(op.done);
         #[cfg(test)]
         let addr = addr + self.hooks.slot_base.load(Ordering::SeqCst);
         let (len, slot) = (op.len - op.done, self.zero_copy_slot(e));
+        let rw_flags = match op.file {
+            OpFile::TryInline(_) => libc::RWF_NOWAIT,
+            _ => 0,
+        };
         let sqe = if op.writes() {
             opcode::WriteFixed::new(types::Fd(fd), addr as *const u8, len, slot)
                 .offset(offset)
+                .rw_flags(rw_flags)
                 .build()
         } else {
             opcode::ReadFixed::new(types::Fd(fd), addr as *mut u8, len, slot)
                 .offset(offset)
+                .rw_flags(rw_flags)
                 .build()
         };
         Ok(sqe.user_data(user_data(e.qid, e.idx) | FIXED_OP).into())
@@ -1981,11 +2190,16 @@ impl Ring {
             check_setup(res, "ADD_BUFPOOL", e.qid)?;
         }
         if let Some(bounce) = bounce {
+            let adaptive = self.policy_for_zero_copy.get().map(|policy| Adaptive {
+                policy: Arc::clone(policy),
+                pipes: (0..self.entries.len()).map(|_| OnceLock::new()).collect(),
+            });
             self.zero_copy
                 .set(ZeroCopyRing {
                     bounce,
                     bounced: AtomicBool::new(false),
                     bounced_writes: AtomicBool::new(false),
+                    adaptive,
                 })
                 .map_err(|_| io::Error::other("io_uring: zero-copy set up twice"))?;
         }
@@ -2181,7 +2395,25 @@ impl Ring {
             };
             let commit_id = *commit_id;
             let reply = |outcome| OpStep::Reply { commit_id, outcome };
+            let spliced = match res {
+                n if n > 0 => self.splice_out(e, op, n as u32),
+                _ => Ok(()),
+            };
+            let refused = self.refused_inline(e, op, res);
             let step = match res {
+                _ if refused.is_some() => match refused {
+                    Some(Ok(())) => match self.op_sqe(e, op) {
+                        Ok(sqe) => OpStep::Again(sqe),
+                        Err(_) => reply(partial_or(op.done, Errno::EIO)),
+                    },
+                    Some(Err(outcome)) => reply(outcome),
+                    None => reply(Err(Errno::EIO)),
+                },
+                _ if spliced == Err(None) => match self.op_sqe(e, op) {
+                    Ok(sqe) => OpStep::Again(sqe),
+                    Err(_) => reply(partial_or(op.done, Errno::EIO)),
+                },
+                _ if spliced.is_err() => reply(spliced.err().flatten().unwrap_or(Err(Errno::EIO))),
                 n if n > 0 => {
                     op.retries = 0;
                     // The kernel never moves more than asked; a larger count is clamped
@@ -2273,6 +2505,85 @@ impl Ring {
         }
     }
 
+    /// A `TryInline` read that io_uring would not do inline: `EAGAIN` (pages not cached)
+    /// goes again as a plain read, which io_uring waits for without a worker where the file
+    /// can; `EOPNOTSUPP` (no nonblocking reads at all, as on tmpfs) marks the descriptor and
+    /// splices the rest into the entry's pipe, read from there, or without a pipe goes again
+    /// plain. `None` for any other result; `Some(Ok)` to push the operation again, `Some(Err)`
+    /// with the reply.
+    fn refused_inline(
+        &self,
+        e: &RingEntry,
+        op: &mut FixedOp,
+        res: i32,
+    ) -> Option<Result<(), Result<u32, Errno>>> {
+        if !matches!(op.file, OpFile::TryInline(_))
+            || (res != -libc::EAGAIN && res != -libc::EOPNOTSUPP)
+        {
+            return None;
+        }
+        let OpFile::TryInline(file) = std::mem::replace(&mut op.file, OpFile::PipeFrom) else {
+            return None;
+        };
+        let pipe = (res == -libc::EOPNOTSUPP)
+            .then(|| {
+                if let Some(policy) = self.policy() {
+                    policy.reads_block(file.as_fd());
+                }
+                self.entry_pipe(e)
+            })
+            .flatten();
+        let Some(pipe) = pipe else {
+            op.file = OpFile::File(file);
+            return Some(Ok(()));
+        };
+        let at = op.offset + u64::from(op.done);
+        match pipe.fill_from(file.as_fd(), at, op.len - op.done) {
+            Ok(0) => Some(Err(Ok(op.done))),
+            Ok(n) => {
+                // The pipe holds the rest of the read, up to where the file ends
+                op.len = op.done + n;
+                Some(Ok(()))
+            }
+            Err(errno) => Some(Err(partial_or(op.done, errno))),
+        }
+    }
+
+    /// On the pipe route of a WRITE, splices the `n` bytes its fixed write just put into the
+    /// entry's pipe on into the file, before they count as done; nothing for other operations.
+    /// `Err(Some)` is the reply: the bytes that reached the file, or the error when none did.
+    /// `Err(None)` when the file took none of them (it cannot be spliced into, say): the pipe is
+    /// emptied and the operation becomes a fixed write of the same pages to the file.
+    fn splice_out(
+        &self,
+        e: &RingEntry,
+        op: &mut FixedOp,
+        n: u32,
+    ) -> Result<(), Option<Result<u32, Errno>>> {
+        let OpFile::PipeTo(file) = &op.file else {
+            return Ok(());
+        };
+        let n = n.min(op.len - op.done);
+        let Some(pipe) = self.entry_pipe(e) else {
+            return Err(Some(partial_or(op.done, Errno::EIO)));
+        };
+        let at = op.offset + u64::from(op.done);
+        match pipe.drain_to(file.as_fd(), at, n) {
+            Ok(()) => Ok(()),
+            Err((0, errno)) => {
+                debug!("io_uring: splicing a zero-copied write failed ({errno:?}); writing direct");
+                if let OpFile::PipeTo(file) = std::mem::replace(&mut op.file, OpFile::PipeFrom) {
+                    op.file = OpFile::File(file);
+                }
+                Err(None)
+            }
+            Err((moved, errno)) => {
+                op.done += moved;
+                Err(Some(partial_or(op.done, errno)))
+            }
+        }
+    }
+
     /// Writes the reply of entry `e`'s finished fixed operation and queues its commit; the
     /// operation's file is closed here. Only the ring thread writes an `Io` entry.
     fn answer_op(&self, e: &RingEntry, commit_id: u64, then: &Then, outcome: Result<u32, Errno>) {
@@ -2308,6 +2619,16 @@ impl Ring {
             self.live.lock().pending.push(e.idx);
             op
         };
+        // A pipe route that ended early may have left bytes in the pipe, which the entry's
+        // next request must not find
+        if let EntryState::Io { op: fixed, .. } = &op {
+            let whole = matches!(outcome, Ok(n) if n == fixed.len);
+            if !whole && matches!(fixed.file, OpFile::PipeTo(_) | OpFile::PipeFrom) {
+                if let Some(pipe) = self.entry_pipe(e) {
+                    pipe.discard();
+                }
+            }
+        }
         #[cfg(test)]
         self.hooks.queued(e);
         drop(op);
@@ -5354,6 +5675,7 @@ pub(crate) mod test {
                 bounce,
                 bounced: AtomicBool::new(false),
                 bounced_writes: AtomicBool::new(false),
+                adaptive: None,
             })
             .unwrap();
         ring
@@ -5752,6 +6074,264 @@ pub(crate) mod test {
     /// in the pages and in the file, the reply is a `fuse_write_out` of the count in the
     /// fetch's buffer, an error after some bytes reports those bytes, and a bounce that does not
     /// move every byte is answered `EIO` instead of being dispatched
+    /// A zero-copy ring like `zero_copy_ring`'s whose zero-copied requests are routed
+    /// (`Config::io_uring_zero_copy_adaptive`).
+    fn adaptive_zero_copy_ring() -> Arc<Ring> {
+        let ring = Ring::new(7, true, not_fuse(), &[0], 2, 8192).unwrap();
+        ring.fix_payloads(Payloads::Pool {
+            nr_bufs: 2,
+            registered: false,
+            zero_copy: true,
+        });
+        ring.ring_thread.set(thread::current().id()).ok();
+        let bounce = Bounce::new(ring.entries.len(), ring.buf_size()).unwrap();
+        let adaptive = Adaptive {
+            policy: Arc::new(Policy::default()),
+            pipes: (0..ring.entries.len()).map(|_| OnceLock::new()).collect(),
+        };
+        ring.zero_copy
+            .set(ZeroCopyRing {
+                bounce,
+                bounced: AtomicBool::new(false),
+                bounced_writes: AtomicBool::new(false),
+                adaptive: Some(adaptive),
+            })
+            .unwrap();
+        ring
+    }
+
+    /// The pipe route of a WRITE: each fixed write into the entry's pipe (done here by hand, as
+    /// the kernel would from the writer's pages) is spliced on into the file at the right
+    /// offset, the continuation picks up the pages where it left off, and the reply counts
+    /// every byte; a splice that fails replies with what reached the file and empties the pipe
+    #[test]
+    fn the_pipe_route_writes_the_same_bytes() {
+        let Some(mut io) = try_ring_io(64, 128) else {
+            return;
+        };
+        let ring = adaptive_zero_copy_ring();
+        let e = &ring.entries[1];
+        let pipe = ring.entry_pipe(e).expect("a pipe");
+        let reply_buf = PayloadBuf::new(e.own.ptr(), ring.buf_size());
+        let file = Arc::new(tempfile::tempfile().unwrap());
+        file.set_len(2000).unwrap();
+        let in_io = |commit_id: u64, file: Box<dyn AsFd + Send>, len: u32| {
+            std::mem::take(&mut *ring.hooks.op_sqes.lock());
+            std::mem::take(&mut ring.live.lock().pending);
+            ring.live.lock().in_kernel = 1;
+            *e.state.lock() = EntryState::Io {
+                commit_id,
+                op: FixedOp {
+                    file: OpFile::PipeTo(file),
+                    offset: 1000,
+                    len,
+                    done: 0,
+                    retries: 0,
+                    then: Then::WriteOut(reply_buf),
+                },
+                pushed: true,
+            };
+        };
+        let reply = || {
+            let bytes = header_bytes(e);
+            let error = u32_at(&bytes, 4) as i32;
+            let count = u32_at(bytes_at(addr(reply_buf.ptr()), 4).as_slice(), 0);
+            (error, if error == 0 { count } else { 0 })
+        };
+        const WRITE_FIXED: u8 = 5;
+        let ud = user_data(e.qid, e.idx) | FIXED_OP;
+
+        in_io(95, Box::new(Arc::clone(&file)), 300);
+        nix::unistd::write(&pipe.write, &[b'a'; 100]).unwrap();
+        ring.op_done(&mut io, e, 100, &mut no_dispatch()).unwrap();
+        assert_eq!(state_name(e), "Io");
+        let (opcode, offset, page_offset, len, user, _) =
+            op_sqe_fields(ring.hooks.op_sqes.lock().last().expect("the rest"));
+        assert_eq!(
+            (opcode, offset, page_offset, len, user),
+            (WRITE_FIXED, 0, 100, 200, ud),
+            "the rest of the pages, into the pipe"
+        );
+        nix::unistd::write(&pipe.write, &[b'b'; 200]).unwrap();
+        ring.op_done(&mut io, e, 200, &mut no_dispatch()).unwrap();
+        assert_eq!(state_name(e), "Pending");
+        assert_eq!(reply(), (0, 300));
+        let mut written = vec![0; 302];
+        std::os::unix::fs::FileExt::read_exact_at(&*file, &mut written, 999).unwrap();
+        assert_eq!(written[0], 0);
+        assert_eq!(&written[1..101], [b'a'; 100]);
+        assert_eq!(&written[101..301], [b'b'; 200]);
+        assert_eq!(written[301], 0);
+
+        // A file the splice cannot write: the pipe is emptied and the same pages go to the file
+        // with a fixed write, whose result is the reply
+        let read_only = File::open(format!("/proc/self/fd/{}", file.as_raw_fd())).unwrap();
+        let read_only_fd = read_only.as_raw_fd();
+        in_io(96, Box::new(read_only), 300);
+        nix::unistd::write(&pipe.write, &[b'c'; 50]).unwrap();
+        ring.op_done(&mut io, e, 50, &mut no_dispatch()).unwrap();
+        let mut left = [0u8; 1];
+        assert_eq!(
+            nix::unistd::read(&pipe.read, &mut left),
+            Err(nix::errno::Errno::EAGAIN),
+            "the pipe was emptied"
+        );
+        let sqe = *ring.hooks.op_sqes.lock().last().expect("a direct write");
+        let (opcode, offset, page_offset, len, _, _) = op_sqe_fields(&sqe);
+        assert_eq!(
+            (opcode, offset, page_offset, len),
+            (WRITE_FIXED, 1000, 0, 300)
+        );
+        assert_eq!(
+            i32::from_ne_bytes(sqe[4..8].try_into().unwrap()),
+            read_only_fd
+        );
+        ring.op_done(&mut io, e, -libc::EBADF, &mut no_dispatch())
+            .unwrap();
+        assert_eq!(reply(), (-libc::EBADF, 0));
+        *e.state.lock() = EntryState::Dead;
+        ring.live.lock().in_kernel = 0;
+    }
+
+    /// A direct READ of an adaptive ring goes with `RWF_NOWAIT`. Refused with `EAGAIN` (pages
+    /// not cached) it goes again plain; with `EOPNOTSUPP` (no nonblocking reads) the rest of it
+    /// is spliced into the entry's pipe and read from there, and the descriptor's next reads
+    /// start there
+    #[test]
+    fn refused_inline_reads_go_another_way() {
+        let Some(mut io) = try_ring_io(64, 128) else {
+            return;
+        };
+        let ring = adaptive_zero_copy_ring();
+        let e = &ring.entries[0];
+        let mut file = tempfile::tempfile().unwrap();
+        let bytes: Vec<u8> = (0..5000u32).map(|i| (i % 253) as u8).collect();
+        std::io::Write::write_all(&mut file, &bytes).unwrap();
+        let file = Arc::new(file);
+        let in_io = || {
+            std::mem::take(&mut *ring.hooks.op_sqes.lock());
+            std::mem::take(&mut ring.live.lock().pending);
+            ring.live.lock().in_kernel = 1;
+            *e.state.lock() = EntryState::Io {
+                commit_id: 98,
+                op: FixedOp {
+                    file: OpFile::TryInline(Box::new(Arc::clone(&file))),
+                    offset: 1000,
+                    len: 3000,
+                    done: 0,
+                    retries: 0,
+                    then: Then::ReadReply,
+                },
+                pushed: true,
+            };
+        };
+        let last = || *ring.hooks.op_sqes.lock().last().expect("pushed again");
+        const READ_FIXED: u8 = 4;
+        let rw_flags = |sqe: &[u8; 128]| u32_at(sqe, 28) as i32;
+
+        in_io();
+        let sqe = ring.op_sqe(
+            e,
+            match &*e.state.lock() {
+                EntryState::Io { op, .. } => op,
+                _ => unreachable!(),
+            },
+        );
+        assert_eq!(rw_flags(&sqe_bytes(sqe.unwrap())), libc::RWF_NOWAIT);
+        ring.op_done(&mut io, e, -libc::EAGAIN, &mut no_dispatch())
+            .unwrap();
+        let (opcode, offset, _, len, _, _) = op_sqe_fields(&last());
+        assert_eq!(
+            (opcode, offset, len),
+            (READ_FIXED, 1000, 3000),
+            "the same read"
+        );
+        assert_eq!(rw_flags(&last()), 0, "plain");
+
+        in_io();
+        ring.op_done(&mut io, e, -libc::EOPNOTSUPP, &mut no_dispatch())
+            .unwrap();
+        let (opcode, offset, page_offset, len, _, _) = op_sqe_fields(&last());
+        assert_eq!(
+            (opcode, offset, page_offset, len),
+            (READ_FIXED, 0, 0, 3000),
+            "from the pipe"
+        );
+        let pipe = ring.entry_pipe(e).unwrap();
+        let mut got = vec![0; 3000];
+        assert_eq!(nix::unistd::read(&pipe.read, &mut got), Ok(3000));
+        assert_eq!(got, bytes[1000..4000]);
+        assert_eq!(
+            ring.policy().unwrap().read_route(file.as_fd()),
+            Route::Pipe,
+            "the descriptor's next reads"
+        );
+        *e.state.lock() = EntryState::Dead;
+        ring.live.lock().in_kernel = 0;
+    }
+
+    /// The pipe route of a READ: the file is spliced into the entry's pipe, fewer bytes where
+    /// it ends, and the fixed reads from the pipe (done here by hand, as the kernel would into
+    /// the reader's pages) continue until all of it moved; the reply is that count
+    #[test]
+    fn the_pipe_route_reads_the_same_bytes() {
+        let Some(mut io) = try_ring_io(64, 128) else {
+            return;
+        };
+        let ring = adaptive_zero_copy_ring();
+        let e = &ring.entries[0];
+        let pipe = ring.entry_pipe(e).expect("a pipe");
+        let mut file = tempfile::tempfile().unwrap();
+        let bytes: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+        std::io::Write::write_all(&mut file, &bytes).unwrap();
+        assert_eq!(
+            pipe.fill_from(file.as_fd(), 4000, 4096),
+            Ok(1000),
+            "to the end"
+        );
+        let mut got = vec![0; 1000];
+        assert_eq!(nix::unistd::read(&pipe.read, &mut got), Ok(1000));
+        assert_eq!(got, bytes[4000..]);
+        assert_eq!(pipe.fill_from(file.as_fd(), 100, 3000), Ok(3000));
+
+        std::mem::take(&mut *ring.hooks.op_sqes.lock());
+        std::mem::take(&mut ring.live.lock().pending);
+        ring.live.lock().in_kernel = 1;
+        *e.state.lock() = EntryState::Io {
+            commit_id: 97,
+            op: FixedOp {
+                file: OpFile::PipeFrom,
+                offset: 100,
+                len: 3000,
+                done: 0,
+                retries: 0,
+                then: Then::ReadReply,
+            },
+            pushed: true,
+        };
+        let mut part = vec![0; 1000];
+        assert_eq!(nix::unistd::read(&pipe.read, &mut part), Ok(1000));
+        ring.op_done(&mut io, e, 1000, &mut no_dispatch()).unwrap();
+        const READ_FIXED: u8 = 4;
+        let (opcode, offset, page_offset, len, _, _) =
+            op_sqe_fields(ring.hooks.op_sqes.lock().last().expect("the rest"));
+        assert_eq!(
+            (opcode, offset, page_offset, len),
+            (READ_FIXED, 0, 1000, 2000)
+        );
+        let mut rest = vec![0; 2000];
+        assert_eq!(nix::unistd::read(&pipe.read, &mut rest), Ok(2000));
+        assert_eq!([part, rest].concat(), bytes[100..3100]);
+        ring.op_done(&mut io, e, 2000, &mut no_dispatch()).unwrap();
+        let header = header_bytes(e);
+        assert_eq!(
+            (u32_at(&header, 4), u32_at(&header, PAYLOAD_SZ_OFFSET)),
+            (0, 3000)
+        );
+        *e.state.lock() = EntryState::Dead;
+        ring.live.lock().in_kernel = 0;
+    }
+
     #[test]
     fn fixed_write_results_drive_the_continuation() {
         let Some(mut io) = try_ring_io(64, 128) else {

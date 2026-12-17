@@ -149,6 +149,20 @@ pub struct Config {
     ///
     /// [`Session::io_uring_mode`]: crate::Session::io_uring_mode
     pub io_uring_zero_copy: bool,
+    /// With `io_uring_zero_copy`, choose per zero-copied request how its pages move, so that
+    /// zero-copy is not slower than copying where an io_uring worker would otherwise do the
+    /// move. A request whose file cannot be read or written without blocking (buffered writes
+    /// on ext4 and tmpfs, reads on tmpfs), or a buffered write to a file that already has one
+    /// in flight, moves through a pipe: a fixed operation between the pages
+    /// and the pipe, then `splice` to or from the file in the thread serving the request, as a
+    /// copied request's `pread` or `pwrite` runs. Every other request keeps the fixed
+    /// operation on the file. From 256 KiB, buffered writes that would wait in a worker take
+    /// whichever way has cost less per byte on their filesystem lately. The bytes moved are the
+    /// same either way. Needs a pipe per ring
+    /// entry of `max_write` plus a page, which beyond `/proc/sys/fs/pipe-max-size` needs
+    /// `CAP_SYS_RESOURCE`; an entry without one keeps the fixed operation on the file. Off by
+    /// default.
+    pub io_uring_zero_copy_adaptive: bool,
 }
 
 /// How a session exchanges requests with the kernel, from [`Session::io_uring_mode`].
@@ -184,6 +198,7 @@ impl Default for Config {
             io_uring_bufpool_buffers: None,
             io_uring_register_bufpool: false,
             io_uring_zero_copy: false,
+            io_uring_zero_copy_adaptive: false,
         }
     }
 }

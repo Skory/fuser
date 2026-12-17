@@ -12,6 +12,7 @@
 
 pub(crate) mod fetch;
 pub(crate) mod mem;
+pub(crate) mod policy;
 pub(crate) mod ring;
 
 use std::fmt;
@@ -174,6 +175,8 @@ pub(crate) struct Pools {
     pub(crate) register: bool,
     /// Ask for zero-copy queues.
     pub(crate) zero_copy: bool,
+    /// Route each zero-copied request's pages by `policy` (`Config::io_uring_zero_copy_adaptive`).
+    pub(crate) adaptive: bool,
 }
 
 impl Pools {
@@ -184,6 +187,7 @@ impl Pools {
             nr_bufs,
             register: false,
             zero_copy: false,
+            adaptive: false,
         }
     }
 }
@@ -233,6 +237,10 @@ impl RingSet {
             payloads: None,
         };
         let register_bufs = set.pool_bufs.filter(|_| pools.is_some_and(|p| p.register));
+        // One policy for the session: a file's requests arrive on every CPU's queue
+        let policy = pools
+            .is_some_and(|p| p.zero_copy && p.adaptive)
+            .then(|| Arc::new(policy::Policy::default()));
         // Ring 0 holds the most queues, so if its table fits, every ring's does
         let slots = largest.saturating_add(entries);
         if set.zero_copy && slots > IORING_MAX_REG_BUFFERS {
@@ -259,6 +267,9 @@ impl RingSet {
                 .map_err(|err| fail(io::Error::other(format!("io_uring_setup failed ({err})"))))?;
             let ring =
                 Ring::new(index, mounted, device.clone(), &qids, depth, buf).map_err(fail)?;
+            if let Some(policy) = &policy {
+                let _ = ring.policy_for_zero_copy.set(Arc::clone(policy));
+            }
             // One table per ring: the pools, then an empty slot per entry for zero-copy
             if register_bufs.is_some() || set.zero_copy {
                 match ring.register_buffer_table(&mut io, register_bufs, set.zero_copy) {
