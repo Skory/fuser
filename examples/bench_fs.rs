@@ -1,6 +1,7 @@
 //! A filesystem for measuring transport cost: a single file `data`. By default it is sparse and
 //! in memory, and reads and writes do no work beyond touching the payload; with `--backing` it
-//! is a view of a real file, read with `pread` into the reply and written with `pwrite`.
+//! is a view of a real file, read with `ReplyData::read_from` (a `pread` into the reply, or with
+//! `--io-uring-zero-copy` a fixed read into the reader's pages) and written with `pwrite`.
 //! Attributes have a zero TTL and the file is opened with `FOPEN_DIRECT_IO` unless `--cached`,
 //! so every `stat` and `read` reaches the filesystem. `fuser-tests transport-bench` mounts it
 //! over `/dev/fuse` and over io_uring.
@@ -12,6 +13,9 @@ use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::UNIX_EPOCH;
 
@@ -107,10 +111,15 @@ fn data_attr(size: u64) -> FileAttr {
 struct BenchFs {
     data: FileAttr,
     /// Where the bytes of `data` live; `None` serves `FILL_BYTE`s and discards writes.
-    backing: Option<File>,
+    backing: Option<Arc<File>>,
     reply_data: bool,
     cached: bool,
     max_write: Option<u32>,
+    /// Opens ask for `FOPEN_IO_URING_ZERO_COPY`, which only zero-copy queues keep.
+    zero_copy: FopenFlags,
+    /// With `zero_copy`: reads, and how many arrived zero-copied; printed at unmount.
+    reads: AtomicU64,
+    zero_copied: AtomicU64,
 }
 
 impl Filesystem for BenchFs {
@@ -121,6 +130,16 @@ impl Filesystem for BenchFs {
             })?;
         }
         Ok(())
+    }
+
+    fn destroy(&mut self) {
+        if !self.zero_copy.is_empty() {
+            eprintln!(
+                "bench_fs: {} reads, {} zero-copied",
+                self.reads.load(Ordering::Relaxed),
+                self.zero_copied.load(Ordering::Relaxed)
+            );
+        }
     }
 
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
@@ -156,7 +175,7 @@ impl Filesystem for BenchFs {
         } else {
             FopenFlags::empty()
         };
-        reply.opened(FileHandle(1), flags);
+        reply.opened(FileHandle(1), flags | self.zero_copy);
     }
 
     fn read(
@@ -174,13 +193,19 @@ impl Filesystem for BenchFs {
             return reply.error(Errno::ENOENT);
         }
         let n = self.data.size.saturating_sub(offset).min(u64::from(size)) as usize;
+        if !self.zero_copy.is_empty() {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            if reply.is_zero_copy() {
+                self.zero_copied.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         match (&self.backing, self.reply_data) {
             (None, false) => reply.fill(n, |buf| {
                 buf.fill(FILL_BYTE);
                 Ok(n)
             }),
             (None, true) => reply.data(&vec![FILL_BYTE; n]),
-            (Some(file), false) => reply.fill(n, |buf| read_full(file, buf, offset)),
+            (Some(file), false) => reply.read_from(Arc::clone(file), offset, n as u32),
             (Some(file), true) => {
                 let mut buf = vec![0; n];
                 match read_full(file, &mut buf, offset) {
@@ -252,6 +277,20 @@ fn read_full(file: &File, buf: &mut [u8], offset: u64) -> Result<usize, Errno> {
     Ok(done)
 }
 
+#[cfg(all(feature = "io-uring", target_os = "linux"))]
+fn zero_copy_flag(zero_copy: bool) -> FopenFlags {
+    if zero_copy {
+        FopenFlags::FOPEN_IO_URING_ZERO_COPY
+    } else {
+        FopenFlags::empty()
+    }
+}
+
+#[cfg(not(all(feature = "io-uring", target_os = "linux")))]
+fn zero_copy_flag(_zero_copy: bool) -> FopenFlags {
+    FopenFlags::empty()
+}
+
 fn main() -> io::Result<()> {
     let args = Args::parse();
     env_logger::init();
@@ -261,7 +300,7 @@ fn main() -> io::Result<()> {
         Some(path) => {
             let file = File::options().read(true).write(true).open(path)?;
             let size = file.metadata()?.len();
-            (Some(file), size)
+            (Some(Arc::new(file)), size)
         }
         None => (None, args.size_gib << 30),
     };
@@ -271,6 +310,9 @@ fn main() -> io::Result<()> {
         reply_data: args.reply_data,
         cached: args.cached,
         max_write: args.max_write,
+        zero_copy: zero_copy_flag(args.common_args.io_uring_zero_copy),
+        reads: AtomicU64::new(0),
+        zero_copied: AtomicU64::new(0),
     };
     fuser::mount(fs, &args.common_args.mount_point, &cfg)
 }

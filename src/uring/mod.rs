@@ -32,6 +32,7 @@ use crate::dev_fuse::DevFuse;
 use crate::session::spawn_named;
 use crate::uring::ring::FetchHandler;
 use crate::uring::ring::IORING_MAX_ENTRIES;
+use crate::uring::ring::IORING_MAX_REG_BUFFERS;
 use crate::uring::ring::Payloads;
 use crate::uring::ring::Ring;
 use crate::uring::ring::RingIo;
@@ -59,6 +60,8 @@ pub(crate) struct RingSet {
     pool_bufs: Option<u32>,
     /// The pools are registered as io_uring fixed buffers.
     pools_registered: bool,
+    /// The queues are to ask for zero-copy (with pools only).
+    zero_copy: bool,
     /// What the queues got, once `start` registered them.
     payloads: Option<Payloads>,
 }
@@ -110,24 +113,48 @@ impl fmt::Display for NewError {
     }
 }
 
+/// What the queues get when the kernel has buffer pools.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Pools {
+    /// Buffers per queue pool, before `pool_size` bounds it.
+    pub(crate) nr_bufs: u32,
+    /// Register the pools as io_uring fixed buffers.
+    pub(crate) register: bool,
+    /// Ask for zero-copy queues.
+    pub(crate) zero_copy: bool,
+}
+
+impl Pools {
+    /// `nr_bufs` buffers per pool, unregistered, without zero-copy.
+    #[cfg(test)]
+    pub(crate) fn plain(nr_bufs: u32) -> Self {
+        Self {
+            nr_bufs,
+            register: false,
+            zero_copy: false,
+        }
+    }
+}
+
 impl RingSet {
     /// Opens the io_urings of `min(n_threads, queues)` rings over every possible CPU's queue,
     /// reserves their buffers and spawns their parked threads. The error text names what
     /// failed, for the session's fallback warning.
     ///
     /// Each entry gets a payload buffer of `buf` bytes, which must be at least the kernel's
-    /// payload size, and with `pool_bufs` exactly that size: the queues then try buffer pools
-    /// of that many buffers (at most `depth`, and fewer if a pool would reach 4 GiB) instead.
-    /// With `register` too, each ring registers its pools as fixed buffers here, before the
-    /// INIT reply; a refusal is `NewError::Refused`, since the pinned pools were asked for.
+    /// payload size, and with `pools` exactly that size: the queues then try buffer pools of
+    /// `nr_bufs` buffers (at most `depth`, and fewer if a pool would reach 4 GiB) instead.
+    /// With `register`, each ring registers its pools as fixed buffers here, before the INIT
+    /// reply; a refusal is `NewError::Refused`, since the pinned pools were asked for. With
+    /// `zero_copy` the queues ask for zero-copy too, and the same registration adds an empty
+    /// fixed-buffer slot per entry for the kernel to put the reader's pages in.
     pub(crate) fn new(
         device: Arc<DevFuse>,
         mounted: bool,
         n_threads: usize,
         depth: u32,
         buf: usize,
-        pool_bufs: Option<u32>,
-        register: bool,
+        pools: Option<Pools>,
     ) -> Result<Self, NewError> {
         let n_queues = possible_cpus()
             .map_err(|err| io::Error::other(format!("the possible CPU count is unknown ({err})")))
@@ -148,11 +175,22 @@ impl RingSet {
             go: Vec::new(),
             registered: Vec::new(),
             handler_tx: Vec::new(),
-            pool_bufs: pool_bufs.map(|n| pool_size(n, depth, buf)),
+            pool_bufs: pools.map(|p| pool_size(p.nr_bufs, depth, buf)),
             pools_registered: false,
+            zero_copy: pools.is_some_and(|p| p.zero_copy),
             payloads: None,
         };
-        let register_bufs = set.pool_bufs.filter(|_| register);
+        let register_bufs = set.pool_bufs.filter(|_| pools.is_some_and(|p| p.register));
+        // Ring 0 holds the most queues, so if its table fits, every ring's does
+        let slots = largest.saturating_add(entries);
+        if set.zero_copy && slots > IORING_MAX_REG_BUFFERS {
+            warn!(
+                "io_uring: zero-copy needs {slots} fixed-buffer slots per ring, more than the \
+                 {IORING_MAX_REG_BUFFERS} of an io_uring (lower io_uring_queue_depth or raise \
+                 io_uring_rings); using buffer pools"
+            );
+            set.zero_copy = false;
+        }
         let mut pinned_bytes = 0;
         // With a ring for every queue, each ring serves the requests of one CPU, which the
         // kernel queues there: run its thread on that CPU, so a request is served where it was
@@ -169,9 +207,21 @@ impl RingSet {
                 .map_err(|err| fail(io::Error::other(format!("io_uring_setup failed ({err})"))))?;
             let ring =
                 Ring::new(index, mounted, device.clone(), &qids, depth, buf).map_err(fail)?;
-            if let Some(nr_bufs) = register_bufs {
-                pinned_bytes += ring.register_pools(&mut io, nr_bufs)?;
-                set.pools_registered = true;
+            // One table per ring: the pools, then an empty slot per entry for zero-copy
+            if register_bufs.is_some() || set.zero_copy {
+                match ring.register_buffer_table(&mut io, register_bufs, set.zero_copy) {
+                    Ok(bytes) => {
+                        pinned_bytes += bytes;
+                        set.pools_registered |= register_bufs.is_some();
+                    }
+                    // Empty slots pin nothing and zero-copy is best effort: the rings
+                    // registered before keep theirs unused
+                    Err(err) if register_bufs.is_none() => {
+                        warn!("io_uring: zero-copy is unavailable ({err}); using buffer pools");
+                        set.zero_copy = false;
+                    }
+                    Err(err) => return Err(err),
+                }
             }
             let (go_tx, go_rx) = mpsc::channel();
             let (registered_tx, registered_rx) = mpsc::channel();
@@ -205,12 +255,13 @@ impl RingSet {
         }
         debug!(
             "io_uring: {n_queues} queues over {} rings, depth {depth}, payload {} bytes per \
-             entry, {} bytes reserved, pools of {:?} buffers, registered={}",
+             entry, {} bytes reserved, pools of {:?} buffers, registered={}, zero-copy={}",
             set.rings.len(),
             set.rings.first().map_or(0, |r| r.buf_size()),
             set.rings.iter().map(|r| r.reserved_bytes()).sum::<usize>(),
             set.pool_bufs,
             set.pools_registered,
+            set.zero_copy,
         );
         Ok(set)
     }
@@ -235,7 +286,10 @@ impl RingSet {
         let go = std::mem::take(&mut self.go);
         let registered = std::mem::take(&mut self.registered);
         let first = match self.pool_bufs {
-            Some(nr_bufs) => Setup::Probe { nr_bufs },
+            Some(nr_bufs) => Setup::Probe {
+                nr_bufs,
+                zero_copy: self.zero_copy,
+            },
             None => Setup::Use(Payloads::PerEntry),
         };
         let mut decided = None;
@@ -502,7 +556,17 @@ mod test {
         // Its ring threads and log lines would otherwise show in the session tests' counts
         let _serial = crate::session::uring_test::serial();
         let device = Arc::new(DevFuse(fs::File::open("/dev/zero").unwrap()));
-        let mut set = match RingSet::new(device, false, 2, 1, 8192, Some(1), register) {
+        let mut set = match RingSet::new(
+            device,
+            false,
+            2,
+            1,
+            8192,
+            Some(Pools {
+                register,
+                ..Pools::plain(1)
+            }),
+        ) {
             Ok(set) => set,
             Err(err) if err.to_string().starts_with("io_uring_setup failed") => {
                 eprintln!("skipping: {err}");
@@ -548,19 +612,59 @@ mod test {
         assert_eq!(errno, libc::ENOMEM);
     }
 
+    /// A zero-copy table past io_uring's 16384 slots: the set runs plain pools, warned
+    #[test]
+    fn zero_copy_degrades_when_the_table_would_not_fit() {
+        let _serial = crate::session::uring_test::serial();
+        let device = Arc::new(DevFuse(fs::File::open("/dev/zero").unwrap()));
+        let queues = usize::from(possible_cpus().unwrap());
+        // One ring of every queue: queues + queues x depth slots
+        let depth = (IORING_MAX_REG_BUFFERS / queues) as u32;
+        if queues * depth as usize > IORING_MAX_ENTRIES {
+            eprintln!("skipping: {queues} queues need a deeper ring than io_uring has");
+            return;
+        }
+        for (depth, fits) in [(depth, false), (depth - 1, true)] {
+            let set = match RingSet::new(
+                device.clone(),
+                false,
+                1,
+                depth,
+                8192,
+                Some(Pools {
+                    zero_copy: true,
+                    ..Pools::plain(1)
+                }),
+            ) {
+                Ok(set) => set,
+                Err(err) if err.to_string().starts_with("io_uring_setup failed") => {
+                    eprintln!("skipping: {err}");
+                    return;
+                }
+                Err(err) => panic!("RingSet::new: {err}"),
+            };
+            assert_eq!(set.zero_copy, fits, "depth {depth}");
+            assert_eq!(
+                set.rings[0].zero_copy_slots_registered(),
+                fits,
+                "depth {depth}"
+            );
+        }
+    }
+
     #[test]
     fn oversized_depth_is_refused_up_front() {
         let device = Arc::new(DevFuse(fs::File::open("/dev/zero").unwrap()));
         let queues = usize::from(possible_cpus().unwrap());
         let depth = (IORING_MAX_ENTRIES / queues + 1) as u32;
-        let err = RingSet::new(device.clone(), true, 1, depth, 8192, None, false).unwrap_err();
+        let err = RingSet::new(device.clone(), true, 1, depth, 8192, None).unwrap_err();
         assert!(matches!(err, NewError::Unavailable(_)), "{err}");
         assert!(
             err.to_string()
                 .starts_with(&format!("{queues} queues x depth {depth} exceed")),
             "{err}"
         );
-        assert!(RingSet::new(device, true, 1, u32::MAX, 8192, None, false).is_err());
+        assert!(RingSet::new(device, true, 1, u32::MAX, 8192, None).is_err());
     }
 
     #[test]

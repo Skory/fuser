@@ -93,6 +93,9 @@ pub(crate) enum Transport {
     /// bench_fs over FUSE-over-io_uring with buffer pools registered as io_uring fixed buffers
     /// (--io-uring-register-bufpool; Linux 7.3+)
     UringReg,
+    /// bench_fs over FUSE-over-io_uring zero-copy queues (--io-uring-zero-copy, Linux 7.3 as
+    /// root): reads of the backing file go straight into the reader's pages
+    UringZc,
     /// libfuse passthrough_hp over io_uring, a payload buffer per ring entry
     LibfuseUring,
     /// libfuse passthrough_hp over io_uring with kernel buffer pools (Linux 7.3+)
@@ -106,6 +109,7 @@ impl Transport {
             Transport::Uring => "io_uring",
             Transport::UringEntry => "io_uring entry",
             Transport::UringReg => "io_uring reg",
+            Transport::UringZc => "io_uring zc",
             Transport::LibfuseUring => "libfuse io_uring",
             Transport::LibfuseBufpool => "libfuse bufpool",
         }
@@ -879,6 +883,9 @@ impl Servers<'_> {
             Transport::UringReg => {
                 command.args(["--io-uring", "--io-uring-register-bufpool"]);
             }
+            Transport::UringZc => {
+                command.args(["--io-uring", "--io-uring-zero-copy"]);
+            }
             _ => {
                 command.arg("--io-uring");
             }
@@ -924,13 +931,14 @@ impl Mount {
         let log = self.log();
         match self.transport {
             Transport::Dev => Ok(()),
-            Transport::Uring | Transport::UringEntry | Transport::UringReg
+            Transport::Uring | Transport::UringEntry | Transport::UringReg | Transport::UringZc
                 if log.contains(FALLBACK) =>
             {
                 bail!("bench_fs fell back to /dev/fuse:\n{log}")
             }
-            Transport::Uring | Transport::UringEntry | Transport::UringReg => {
+            Transport::Uring | Transport::UringEntry | Transport::UringReg | Transport::UringZc => {
                 let expected = match self.transport {
+                    Transport::UringZc => "ZeroCopy",
                     Transport::Uring | Transport::UringReg if kernel_has_bufpool()? => "Bufpool",
                     _ => "PerEntry",
                 };

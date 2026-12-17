@@ -19,7 +19,10 @@ vm/vm.sh /work/vm/guest/probe.sh   # one command in a guest, as root
 | `vm.sh` | boots a guest and runs one command in it as root |
 | `build.sh` | builds the guest's binaries in the image, as the calling user, into `target/vm` |
 | `host-load.sh` | samples host load once a second while a guest runs, for `transport-bench --host-load` |
-| `guest/test.sh` | `make vm_test`: smoke, lib tests, `fuser-tests linux-io-uring` and `simple`, pjdfstest over io_uring, `dmesg` check |
+| `guest/test.sh` | `make vm_test`: smoke, lib tests, `fuser-tests linux-io-uring` and `simple`, `zc.sh` (7.3+), pjdfstest over io_uring, `dmesg` check |
+| `guest/zc.sh`, `guest/zc_check.py` | zero-copy reads through `zc_passthrough`: every reader's bytes against the backing files, fio crc32c random reads, as root (ZeroCopy over 1, 2 and 4 rings, `read_from` and `data()`) and as nobody (Bufpool); `ZC_RUNS` picks runs |
+| `guest/zc_negative.sh` | the negative control: fio and `zc_check.py` must fail on one corrupted backing byte |
+| `guest/zc_backing_ab.sh` | zero-copy against plain pools on a tmpfs and an ext4 backing file (`vm/out/e4.img`, made on the host with `mke2fs -d`), CPU from `/proc/<pid>/stat`, io-wq punts counted with bpftrace |
 | `results/tsv2md.py` | markdown tables from `transport-bench --raw` TSVs; `--max-host-other 5` keeps only quiet runs |
 | `guest/bench.sh` | `make vm_bench`: `transport-bench` on a 1 GiB file in guest tmpfs |
 

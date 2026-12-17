@@ -1,7 +1,7 @@
 #!/bin/sh
 # Guest side of `make vm_test`: the io_uring smoke test, the library tests of
-# `cargo test --features io-uring`, `fuser-tests linux-io-uring` and `simple`, and pjdfstest
-# over io_uring, all as root. Prints a PASS/FAIL line per step and fails if any step did.
+# `cargo test --features io-uring`, `fuser-tests linux-io-uring` and `simple`, the zero-copy
+# read checks (zc.sh), and pjdfstest over io_uring, all as root. Prints a PASS/FAIL line per step and fails if any step did.
 set -u
 target=/work/target/vm
 export FUSER_TESTS_IN_DOCKER=true FUSER_TESTS_PREBUILT=$target
@@ -39,6 +39,10 @@ if [ "$pools" = Bufpool ]; then
     step "cargo test $(basename "$exe") (registered pools)" \
       env FUSER_TEST_REGISTER_BUFPOOL=1 "$exe" -q
   done < "$target/tests.list"
+fi
+# Zero-copy reads need the same kernel
+if [ "$pools" = Bufpool ]; then
+  step "zero-copy reads (zc_passthrough)" /work/vm/guest/zc.sh
 fi
 if [ "${PJDFS:-1}" != 0 ]; then
   step "pjdfstest over io_uring ($pools)" env PJDFS_MODE="$pools" /work/vm/guest/pjdfs.sh

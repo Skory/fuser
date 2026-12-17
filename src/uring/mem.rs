@@ -184,7 +184,7 @@ pub(crate) mod test {
 
     /// The `VmFlags` of the mapping covering `addr`, from one read of smaps: a concurrent
     /// test's mapping may merge with it and move its start between two reads.
-    fn vm_flags(addr: usize) -> String {
+    pub(crate) fn vm_flags(addr: usize) -> String {
         let smaps = fs::read_to_string("/proc/self/smaps").unwrap();
         let mut lines = smaps.lines().skip_while(|line| !covers(line, addr));
         lines.next().expect("a mapping covers addr");

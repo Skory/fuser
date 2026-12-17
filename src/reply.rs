@@ -9,6 +9,7 @@
 use std::convert::AsRef;
 use std::ffi::OsStr;
 use std::io::IoSlice;
+use std::os::fd::AsFd;
 use std::os::fd::BorrowedFd;
 use std::time::Duration;
 #[cfg(target_os = "macos")]
@@ -114,6 +115,47 @@ impl ReplySender {
         res
     }
 
+    /// Whether the kernel put the reader's pages in the ring for this request, so a reply
+    /// payload reaches them only through a fixed-buffer read.
+    pub(crate) fn is_zero_copy(&self) -> bool {
+        #[cfg(all(feature = "io-uring", target_os = "linux"))]
+        if let ReplySender::Ring(commit) = self {
+            return commit.is_zero_copy();
+        }
+        false
+    }
+
+    /// Whether the request came over a zero-copy queue, the only place
+    /// `FOPEN_IO_URING_ZERO_COPY` means anything.
+    #[cfg(all(feature = "io-uring", target_os = "linux"))]
+    fn zero_copy_queue(&self) -> bool {
+        matches!(self, ReplySender::Ring(commit) if commit.zero_copy_queue())
+    }
+
+    /// Replies with up to `len` bytes of `file` from `offset`: read by the ring straight into
+    /// the reader's pages on a zero-copied request, else `pread` into the reply buffer as
+    /// `fill` does. Exactly one reply is sent.
+    pub(crate) fn read_from<F>(
+        &self,
+        unique: ll::RequestId,
+        file: F,
+        offset: u64,
+        len: u32,
+    ) -> std::io::Result<()>
+    where
+        F: AsFd + Send + 'static,
+    {
+        #[cfg(all(feature = "io-uring", target_os = "linux"))]
+        if let ReplySender::Ring(commit) = self {
+            if commit.is_zero_copy() {
+                return commit.read_from(Box::new(file), offset, len);
+            }
+        }
+        self.fill(unique, len as usize, |buf| {
+            pread_full(file.as_fd(), buf, offset)
+        })
+    }
+
     /// Records that a reply object was created for the request, so a transport that answers
     /// unreplied requests itself knows one is coming.
     pub(crate) fn reply_created(&self) {
@@ -148,6 +190,26 @@ impl ReplySender {
             }
         }
     }
+}
+
+/// Reads `buf.len()` bytes of `fd` from `offset`, fewer only at its end; an error after some
+/// bytes ends the read with those, as `pread(2)` would report them.
+fn pread_full(fd: BorrowedFd<'_>, buf: &mut [u8], offset: u64) -> Result<usize, Errno> {
+    let mut done = 0;
+    while done < buf.len() {
+        let at = offset
+            .checked_add(done as u64)
+            .and_then(|at| i64::try_from(at).ok())
+            .ok_or(Errno::EINVAL)?;
+        match nix::sys::uio::pread(fd, &mut buf[done..], at) {
+            Ok(0) => break,
+            Ok(n) => done += n,
+            Err(nix::errno::Errno::EINTR) => {}
+            Err(_) if done > 0 => break,
+            Err(err) => return Err(Errno::from_i32(err as i32)),
+        }
+    }
+    Ok(done)
 }
 
 /// The largest payload `fuse_out_header.len` can describe.
@@ -251,6 +313,50 @@ impl ReplyRaw {
         log_send(sender.fill(self.unique, max_len, f));
     }
 
+    /// `ReplySender::read_from`; the sender answers on every path, so `Drop` has nothing left
+    /// to do.
+    pub(crate) fn send_read_from<F>(mut self, file: F, offset: u64, len: u32)
+    where
+        F: AsFd + Send + 'static,
+    {
+        let Some(sender) = self.sender.take() else {
+            return;
+        };
+        log_send(sender.read_from(self.unique, file, offset, len));
+    }
+
+    /// `flags` without `FOPEN_IO_URING_ZERO_COPY` unless the request came over a zero-copy
+    /// queue and `zero_copy` allows it (the file is not open for writing, which zero-copy
+    /// does not serve).
+    #[cfg(all(feature = "io-uring", target_os = "linux"))]
+    fn open_flags(&self, flags: FopenFlags, zero_copy: bool) -> FopenFlags {
+        if !flags.contains(FopenFlags::FOPEN_IO_URING_ZERO_COPY) {
+            return flags;
+        }
+        let queue = self
+            .sender
+            .as_ref()
+            .is_some_and(ReplySender::zero_copy_queue);
+        if queue && zero_copy {
+            return flags;
+        }
+        debug!(
+            "dropping FOPEN_IO_URING_ZERO_COPY from the open reply for request {}: {}",
+            self.unique.0,
+            if queue {
+                "the file is open for writing"
+            } else {
+                "the request did not come over a zero-copy queue"
+            }
+        );
+        flags - FopenFlags::FOPEN_IO_URING_ZERO_COPY
+    }
+
+    #[cfg(not(all(feature = "io-uring", target_os = "linux")))]
+    fn open_flags(&self, flags: FopenFlags, _zero_copy: bool) -> FopenFlags {
+        flags
+    }
+
     /// Reply to a request with the given error code
     pub(crate) fn error(self, err: ll::Errno) {
         self.send_ll(&ll::ResponseErrno(err));
@@ -303,17 +409,26 @@ impl ReplyEmpty {
 #[derive(Debug)]
 pub struct ReplyData {
     reply: ReplyRaw,
+    /// The `size` of the READ this answers, which caps `read_from`.
+    size: Option<u32>,
 }
 
 impl Reply for ReplyData {
     fn new(unique: ll::RequestId, sender: ReplySender) -> ReplyData {
         ReplyData {
             reply: Reply::new(unique, sender),
+            size: None,
         }
     }
 }
 
 impl ReplyData {
+    /// The reply to a READ of `size` bytes.
+    pub(crate) fn for_read(mut self, size: u32) -> Self {
+        self.size = Some(size);
+        self
+    }
+
     /// Reply to a request with the given data
     pub fn data(self, data: &[u8]) {
         self.reply.send_ll(&ll::ResponseSlice(data));
@@ -358,6 +473,53 @@ impl ReplyData {
         F: FnOnce(&mut [u8]) -> Result<usize, Errno>,
     {
         self.reply.send_fill(max_len, f);
+    }
+
+    /// Whether the kernel handed this request the reader's own pages (a zero-copy session,
+    /// `Config::io_uring_zero_copy`, reading a file opened with
+    /// [`FOPEN_IO_URING_ZERO_COPY`](crate::FopenFlags::FOPEN_IO_URING_ZERO_COPY)).
+    ///
+    /// Such a request has no reply buffer: [`read_from`](Self::read_from) fills the pages
+    /// from a file without a copy in userspace, while `data()` and `fill()` still work but
+    /// copy the bytes through a bounce file first, which is slower than a copied request.
+    pub fn is_zero_copy(&self) -> bool {
+        self.reply
+            .sender
+            .as_ref()
+            .is_some_and(ReplySender::is_zero_copy)
+    }
+
+    /// Reply with up to `len` bytes of `file` starting at `offset`, fewer only where the file
+    /// ends, or the error of a read that returned nothing.
+    ///
+    /// On a zero-copied request ([`is_zero_copy`](Self::is_zero_copy)) the session's ring
+    /// reads the file straight into the reader's pages with `IORING_OP_READ_FIXED` and then
+    /// replies with the count: the data is never copied in userspace. The file is kept open
+    /// until that read is done, which is why it is taken by value: pass an `Arc<File>` or an
+    /// `OwnedFd` duplicate. The file must support `read_iter` (regular files of every common
+    /// filesystem, pipes and sockets do).
+    ///
+    /// On any other request the file is read with `pread(2)` into the reply buffer, as with
+    /// [`fill`](Self::fill), on every transport.
+    ///
+    /// On every transport `len` is capped at the READ's `size`, so passing more (the file's
+    /// length, say) is harmless, and an `offset + len` beyond `i64::MAX` is answered `EINVAL`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::fs::File;
+    /// use std::sync::Arc;
+    ///
+    /// use fuser::ReplyData;
+    ///
+    /// fn read(file: &Arc<File>, offset: u64, size: u32, reply: ReplyData) {
+    ///     reply.read_from(Arc::clone(file), offset, size);
+    /// }
+    /// ```
+    pub fn read_from(self, file: impl AsFd + Send + 'static, offset: u64, len: u32) {
+        let len = self.size.map_or(len, |size| len.min(size));
+        self.reply.send_read_from(file, offset, len);
     }
 
     /// Reply to a request with the given error code
@@ -523,23 +685,44 @@ impl ReplyXTimes {
 #[derive(Debug)]
 pub struct ReplyOpen {
     reply: ReplyRaw,
+    /// The file may keep `FOPEN_IO_URING_ZERO_COPY`: it is not open for writing.
+    zero_copy: bool,
 }
 
 impl Reply for ReplyOpen {
     fn new(unique: ll::RequestId, sender: ReplySender) -> ReplyOpen {
         ReplyOpen {
             reply: Reply::new(unique, sender),
+            zero_copy: false,
         }
     }
 }
 
+/// Whether a file opened with `flags` may be zero-copied: only reads are, so a file open for
+/// writing, whose writes would arrive zero-copied too, may not.
+pub(crate) fn zero_copy_allowed(flags: crate::OpenFlags) -> bool {
+    flags.0 & libc::O_ACCMODE == libc::O_RDONLY
+}
+
 impl ReplyOpen {
-    /// Reply to a request with the given open result
+    /// The reply to an open with `flags`, which decide whether it may keep
+    /// `FOPEN_IO_URING_ZERO_COPY`.
+    pub(crate) fn for_open(mut self, flags: crate::OpenFlags) -> Self {
+        self.zero_copy = zero_copy_allowed(flags);
+        self
+    }
+
+    /// Reply to a request with the given open result.
+    ///
+    /// `FOPEN_IO_URING_ZERO_COPY` is dropped, with a debug message, unless the session's queues
+    /// are zero-copy and the file is opened read-only, so a filesystem may set it on every
+    /// open.
     /// # Panics
     /// When attempting to use kernel passthrough.
     /// Use [`opened_passthrough()`](Self::opened_passthrough) instead.
     pub fn opened(self, fh: ll::FileHandle, flags: FopenFlags) {
         assert!(!flags.contains(FopenFlags::FOPEN_PASSTHROUGH));
+        let flags = self.reply.open_flags(flags, self.zero_copy);
         self.reply
             .send_ll(&ll::ResponseStruct::new_open(fh, flags, 0));
     }
@@ -576,7 +759,7 @@ impl ReplyOpen {
     /// invocations as long as the passed file handle stays open!
     pub fn opened_passthrough(self, fh: ll::FileHandle, flags: FopenFlags, backing_id: &BackingId) {
         // TODO: assert passthrough capability is enabled.
-        let flags = flags | FopenFlags::FOPEN_PASSTHROUGH;
+        let flags = self.reply.open_flags(flags, self.zero_copy) | FopenFlags::FOPEN_PASSTHROUGH;
         self.reply.send_ll(&ll::ResponseStruct::new_open(
             fh,
             flags,
@@ -665,18 +848,29 @@ impl ReplyStatfs {
 #[derive(Debug)]
 pub struct ReplyCreate {
     reply: ReplyRaw,
+    /// The file may keep `FOPEN_IO_URING_ZERO_COPY`: it is not open for writing.
+    zero_copy: bool,
 }
 
 impl Reply for ReplyCreate {
     fn new(unique: ll::RequestId, sender: ReplySender) -> ReplyCreate {
         ReplyCreate {
             reply: Reply::new(unique, sender),
+            zero_copy: false,
         }
     }
 }
 
 impl ReplyCreate {
-    /// Reply to a request with a newly created file entry and its newly open file handle
+    /// The reply to a create with `flags`, which decide whether it may keep
+    /// `FOPEN_IO_URING_ZERO_COPY`.
+    pub(crate) fn for_open(mut self, flags: crate::OpenFlags) -> Self {
+        self.zero_copy = zero_copy_allowed(flags);
+        self
+    }
+
+    /// Reply to a request with a newly created file entry and its newly open file handle.
+    /// `FOPEN_IO_URING_ZERO_COPY` is kept only as [`ReplyOpen::opened`] keeps it.
     /// # Panics
     /// When attempting to use kernel passthrough. Use `opened_passthrough()` instead.
     pub fn created(
@@ -688,6 +882,7 @@ impl ReplyCreate {
         flags: FopenFlags,
     ) {
         assert!(!flags.contains(FopenFlags::FOPEN_PASSTHROUGH));
+        let flags = self.reply.open_flags(flags, self.zero_copy);
         self.reply.send_ll(&ll::ResponseStruct::new_create(
             ttl,
             &attr.into(),
@@ -741,6 +936,7 @@ impl ReplyCreate {
         flags: FopenFlags,
         backing_id: &BackingId,
     ) {
+        let flags = self.reply.open_flags(flags, self.zero_copy);
         self.reply.send_ll(&ll::ResponseStruct::new_create(
             ttl,
             &attr.into(),
@@ -1639,5 +1835,125 @@ mod test {
             reply.ok();
         });
         rx.recv().unwrap();
+    }
+
+    /// `FOPEN_IO_URING_ZERO_COPY` survives only on a zero-copy queue and a read-only open
+    #[cfg(all(feature = "io-uring", target_os = "linux"))]
+    #[test]
+    fn open_replies_keep_zero_copy_only_where_it_works() {
+        use crate::OpenFlags;
+        use crate::uring::ring::test::pool_commit;
+        let zc = FopenFlags::FOPEN_IO_URING_ZERO_COPY | FopenFlags::FOPEN_KEEP_CACHE;
+        let kept = |sender: ReplySender, access: i32| {
+            let reply: ReplyOpen = Reply::new(ll::RequestId(7), sender);
+            let reply = reply.for_open(OpenFlags(access | libc::O_CLOEXEC));
+            let flags = reply.reply.open_flags(zc, reply.zero_copy);
+            let mut reply = reply;
+            reply.reply.sender = None;
+            assert!(
+                flags.contains(FopenFlags::FOPEN_KEEP_CACHE),
+                "other flags stay"
+            );
+            flags.contains(FopenFlags::FOPEN_IO_URING_ZERO_COPY)
+        };
+        assert!(kept(
+            ReplySender::Ring(pool_commit(true, false)),
+            libc::O_RDONLY
+        ));
+        for access in [libc::O_WRONLY, libc::O_RDWR] {
+            assert!(
+                !kept(ReplySender::Ring(pool_commit(true, false)), access),
+                "{access}"
+            );
+        }
+        assert!(!kept(
+            ReplySender::Ring(pool_commit(false, false)),
+            libc::O_RDONLY
+        ));
+        let (tx, _rx) = std::sync::mpsc::channel();
+        assert!(!kept(ReplySender::Capture(tx), libc::O_RDONLY));
+        // A reply made without the open's flags, as for OPENDIR, never keeps it
+        let reply: ReplyOpen = Reply::new(
+            ll::RequestId(7),
+            ReplySender::Ring(pool_commit(true, false)),
+        );
+        let flags = reply.reply.open_flags(zc, reply.zero_copy);
+        let mut reply = reply;
+        reply.reply.sender = None;
+        assert!(!flags.contains(FopenFlags::FOPEN_IO_URING_ZERO_COPY));
+        // Create replies follow the same rule
+        let reply: ReplyCreate = Reply::new(
+            ll::RequestId(7),
+            ReplySender::Ring(pool_commit(true, false)),
+        );
+        let reply = reply.for_open(OpenFlags(libc::O_RDONLY));
+        assert!(
+            reply
+                .reply
+                .open_flags(zc, reply.zero_copy)
+                .contains(FopenFlags::FOPEN_IO_URING_ZERO_COPY)
+        );
+        let mut reply = reply;
+        reply.reply.sender = None;
+    }
+
+    /// `is_zero_copy` follows the fetch, and `read_from` on a copied request is `fill`
+    #[cfg(all(feature = "io-uring", target_os = "linux"))]
+    #[test]
+    fn read_from_on_a_copied_request_preads_into_the_reply() {
+        use crate::uring::ring::test::pool_commit;
+        let reply: ReplyData =
+            Reply::new(ll::RequestId(7), ReplySender::Ring(pool_commit(true, true)));
+        assert!(reply.is_zero_copy());
+        let mut reply = reply;
+        reply.reply.sender = None;
+        let reply: ReplyData = Reply::new(
+            ll::RequestId(7),
+            ReplySender::Ring(pool_commit(true, false)),
+        );
+        assert!(!reply.is_zero_copy());
+        let mut reply = reply;
+        reply.reply.sender = None;
+
+        let mut file = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut file, b"0123456789").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reply: ReplyData = Reply::new(ll::RequestId(0xdeadbeef), ReplySender::Capture(tx));
+        assert!(!reply.is_zero_copy());
+        let file = std::sync::Arc::new(file);
+        reply.read_from(std::sync::Arc::clone(&file), 3, 100);
+        let bytes = rx.recv().unwrap();
+        assert_eq!(&bytes[16..], b"3456789", "to the end of the file");
+        assert_eq!(u32::from_ne_bytes(bytes[0..4].try_into().unwrap()), 16 + 7);
+    }
+
+    /// `read_from` caps `len` at the READ's size, and a copied read refuses an `offset + len`
+    /// past `i64::MAX` (`pread` and `rw_verify_area`), as the zero-copy path does in `ring`
+    #[test]
+    fn read_from_caps_len_and_refuses_huge_offsets() {
+        let mut file = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut file, b"0123456789").unwrap();
+        let file = std::sync::Arc::new(file);
+        let send = |reply: ReplyData, offset: u64, len: u32| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut reply = reply;
+            reply.reply.sender = Some(ReplySender::Capture(tx));
+            reply.read_from(std::sync::Arc::clone(&file), offset, len);
+            rx.recv().unwrap()
+        };
+        let new = || -> ReplyData {
+            let (tx, _) = std::sync::mpsc::channel();
+            Reply::new(ll::RequestId(9), ReplySender::Capture(tx))
+        };
+        // A READ of 4 bytes asked for with the file's length, or far more
+        for len in [10, u32::MAX] {
+            let bytes = send(new().for_read(4), 2, len);
+            assert_eq!(&bytes[16..], b"2345", "{len}");
+        }
+        for offset in [u64::MAX, i64::MAX as u64, i64::MAX as u64 - 2] {
+            let bytes = send(new().for_read(4), offset, 4);
+            let error = i32::from_ne_bytes(bytes[4..8].try_into().unwrap());
+            assert_eq!((bytes.len(), error), (16, -libc::EINVAL), "{offset}");
+        }
     }
 }

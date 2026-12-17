@@ -471,6 +471,11 @@ impl<FS: Filesystem> Session<FS> {
                             .contains(InitFlags::FUSE_HAS_IO_URING_BUFPOOL);
                     if pools {
                         config.fit_io_uring_pools();
+                    } else if self.config.io_uring_zero_copy {
+                        warn!(
+                            "io_uring zero-copy requested but the kernel has no buffer pools \
+                             (FUSE_HAS_IO_URING_BUFPOOL, Linux 7.3); copying payloads"
+                        );
                     }
                     match self.create_rings(&config, pools) {
                         Ok(ring) => {
@@ -583,8 +588,11 @@ impl<FS: Filesystem> Session<FS> {
             n_rings,
             depth,
             config.io_uring_payload_size(),
-            pools.then(|| self.config.io_uring_bufpool_buffers.unwrap_or(depth)),
-            self.config.io_uring_register_bufpool || register_bufpool_override(),
+            pools.then(|| crate::uring::Pools {
+                nr_bufs: self.config.io_uring_bufpool_buffers.unwrap_or(depth),
+                register: self.config.io_uring_register_bufpool || register_bufpool_override(),
+                zero_copy: self.config.io_uring_zero_copy,
+            }),
         )
     }
 
@@ -606,11 +614,15 @@ impl<FS: Filesystem> Session<FS> {
 
     /// How this session exchanges requests with the kernel: [`IoUringMode::Off`] over
     /// `/dev/fuse`, else whether its io_uring queues got buffer pools
-    /// (`Config::io_uring_bufpool`). Known once `new` returns.
+    /// (`Config::io_uring_bufpool`) and zero-copy (`Config::io_uring_zero_copy`). Known once
+    /// `new` returns.
     pub fn io_uring_mode(&self) -> IoUringMode {
         #[cfg(all(feature = "io-uring", target_os = "linux"))]
         if let Some(ring) = &self.ring {
             return match ring.payloads() {
+                Some(crate::uring::ring::Payloads::Pool {
+                    zero_copy: true, ..
+                }) => IoUringMode::ZeroCopy,
                 Some(crate::uring::ring::Payloads::Pool { .. }) => IoUringMode::Bufpool,
                 Some(crate::uring::ring::Payloads::PerEntry) | None => IoUringMode::PerEntry,
             };
@@ -685,6 +697,13 @@ fn validate_transport(config: &Config) -> io::Result<()> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "io_uring_bufpool_buffers must be at least 1",
+        ));
+    }
+    if config.io_uring_zero_copy && !config.io_uring_bufpool {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "io_uring_zero_copy needs io_uring_bufpool: the kernel zero-copies only on \
+             queues with buffer pools",
         ));
     }
     Ok(())
@@ -2374,6 +2393,226 @@ mod test {
         }
     }
 
+    /// A filesystem of one file, `data`, a view of a backing file whose reads are answered
+    /// with `ReplyData::read_from`, or with `data()` from a `pread` copy; every open asks for
+    /// zero-copy, which the reply drops unless the queue has it
+    pub(super) struct ReadFromFs {
+        pub(super) backing: Arc<std::fs::File>,
+        pub(super) len: u64,
+        pub(super) reply_data: bool,
+        /// Reads that arrived zero-copied, and all reads
+        pub(super) zero_copied: Arc<std::sync::atomic::AtomicUsize>,
+        pub(super) reads: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    /// Bytes of `ReadFromFs`'s backing file: a page multiple plus a partial page, so reads
+    /// run into the end of the file at every alignment
+    pub(super) const READ_FROM_LEN: usize = (1 << 20) + 4097;
+
+    impl ReadFromFs {
+        pub(super) fn new(reply_data: bool) -> (Self, Vec<u8>) {
+            let mut x = 0x9e37_79b9_7f4a_7c15u64;
+            let content: Vec<u8> = (0..READ_FROM_LEN)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x as u8
+                })
+                .collect();
+            let mut backing = tempfile::tempfile().unwrap();
+            backing.write_all(&content).unwrap();
+            let fs = Self {
+                backing: Arc::new(backing),
+                len: READ_FROM_LEN as u64,
+                reply_data,
+                zero_copied: Arc::default(),
+                reads: Arc::default(),
+            };
+            (fs, content)
+        }
+
+        fn attr(&self, ino: crate::INodeNo) -> crate::FileAttr {
+            let (kind, size, perm) = match ino.0 {
+                2 => (crate::FileType::RegularFile, self.len, 0o444),
+                _ => (crate::FileType::Directory, 0, 0o755),
+            };
+            crate::FileAttr {
+                ino,
+                size,
+                blocks: size.div_ceil(512),
+                atime: std::time::SystemTime::UNIX_EPOCH,
+                mtime: std::time::SystemTime::UNIX_EPOCH,
+                ctime: std::time::SystemTime::UNIX_EPOCH,
+                crtime: std::time::SystemTime::UNIX_EPOCH,
+                kind,
+                perm,
+                nlink: 1,
+                uid: geteuid().as_raw(),
+                gid: 0,
+                rdev: 0,
+                blksize: 4096,
+                flags: 0,
+            }
+        }
+    }
+
+    impl Filesystem for ReadFromFs {
+        fn lookup(
+            &self,
+            _req: &Request,
+            _parent: crate::INodeNo,
+            name: &std::ffi::OsStr,
+            reply: crate::ReplyEntry,
+        ) {
+            if name == "data" {
+                let ttl = std::time::Duration::ZERO;
+                reply.entry(&ttl, &self.attr(crate::INodeNo(2)), crate::Generation(0));
+            } else {
+                reply.error(Errno::ENOENT);
+            }
+        }
+        fn getattr(
+            &self,
+            _req: &Request,
+            ino: crate::INodeNo,
+            _fh: Option<crate::FileHandle>,
+            reply: crate::ReplyAttr,
+        ) {
+            reply.attr(&std::time::Duration::ZERO, &self.attr(ino));
+        }
+        fn open(
+            &self,
+            _req: &Request,
+            _ino: crate::INodeNo,
+            _flags: crate::OpenFlags,
+            _kill_suid_gid: bool,
+            reply: crate::ReplyOpen,
+        ) {
+            #[cfg(all(feature = "io-uring", target_os = "linux"))]
+            let flags = crate::FopenFlags::FOPEN_IO_URING_ZERO_COPY;
+            #[cfg(not(all(feature = "io-uring", target_os = "linux")))]
+            let flags = crate::FopenFlags::empty();
+            reply.opened(crate::FileHandle(0), flags);
+        }
+        fn read(
+            &self,
+            _req: &Request,
+            _ino: crate::INodeNo,
+            _fh: crate::FileHandle,
+            offset: u64,
+            size: u32,
+            _flags: crate::OpenFlags,
+            _lock_owner: Option<crate::LockOwner>,
+            reply: crate::ReplyData,
+        ) {
+            use std::sync::atomic::Ordering;
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            if reply.is_zero_copy() {
+                self.zero_copied.fetch_add(1, Ordering::SeqCst);
+            }
+            if self.reply_data {
+                let mut buf = vec![0; size as usize];
+                let n =
+                    std::os::unix::fs::FileExt::read_at(&*self.backing, &mut buf, offset).unwrap();
+                reply.data(&buf[..n]);
+            } else {
+                // More than the READ's size: capped on every transport
+                reply.read_from(Arc::clone(&self.backing), offset, u32::MAX);
+            }
+        }
+    }
+
+    /// Reads `data` under `mountpoint` buffered, with `O_DIRECT` into a page-aligned and an
+    /// unaligned buffer, and through `mmap`, at aligned and unaligned offsets and past its end,
+    /// and checks every byte against `content`
+    pub(super) fn check_read_from(mountpoint: &Path, content: &[u8]) {
+        use std::os::unix::fs::FileExt;
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = mountpoint.join("data");
+        assert_eq!(std::fs::read(&path).unwrap(), content, "buffered");
+        let len = content.len();
+        let at = |file: &std::fs::File, buf: &mut [u8], offset: usize, what: &str| {
+            let n = file.read_at(buf, offset as u64).unwrap();
+            let want = &content[offset.min(len)..(offset + buf.len()).min(len)];
+            assert_eq!(&buf[..n], want, "{what} at {offset} for {}", buf.len());
+        };
+        let buffered = std::fs::File::open(&path).unwrap();
+        let direct = std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&path)
+            .unwrap();
+        // A page-aligned buffer, as O_DIRECT readers usually have, and one off by 3 bytes
+        let map_len = 300_000usize.next_multiple_of(4096) + 4096;
+        // SAFETY: a fresh anonymous mapping aliases nothing.
+        let scratch = unsafe {
+            nix::sys::mman::mmap_anonymous(
+                None,
+                std::num::NonZeroUsize::new(map_len).unwrap(),
+                nix::sys::mman::ProtFlags::PROT_READ | nix::sys::mman::ProtFlags::PROT_WRITE,
+                nix::sys::mman::MapFlags::MAP_PRIVATE,
+            )
+        }
+        .unwrap();
+        for (offset, size) in [
+            (0, 4096),
+            (4096, 131072),
+            (1, 4095),
+            (4095, 4097),
+            (12345, 300_000),
+            (len - 1, 1),
+            (len - 100, 4096),
+            (len, 4096),
+            (len + 8192, 10),
+        ] {
+            let mut buf = vec![0xEE; size];
+            at(&buffered, &mut buf, offset, "buffered");
+            for skew in [0usize, 3] {
+                // SAFETY: inside the mapping, which nothing else references.
+                let buf = unsafe {
+                    std::slice::from_raw_parts_mut(scratch.as_ptr().cast::<u8>().add(skew), size)
+                };
+                buf.fill(0xEE);
+                at(&direct, buf, offset, &format!("O_DIRECT skew {skew}"));
+            }
+        }
+        // SAFETY: unmapped once, with no reference into it left.
+        unsafe { nix::sys::mman::munmap(scratch, map_len).unwrap() };
+        // SAFETY: a private read-only mapping of the file, read through a slice of exactly its
+        // length while it stays mapped.
+        unsafe {
+            let map = nix::sys::mman::mmap(
+                None,
+                std::num::NonZeroUsize::new(len).unwrap(),
+                nix::sys::mman::ProtFlags::PROT_READ,
+                nix::sys::mman::MapFlags::MAP_SHARED,
+                &buffered,
+                0,
+            )
+            .unwrap();
+            let mapped = std::slice::from_raw_parts(map.as_ptr().cast::<u8>(), len);
+            assert!(mapped == content, "mmap");
+            nix::sys::mman::munmap(map, len).unwrap();
+        }
+    }
+
+    /// `read_from` over `/dev/fuse` is a `pread` into the reply, by every reader
+    #[test]
+    fn read_from_serves_reads_over_dev_fuse() {
+        let tmp = ManuallyDrop::new(tempfile::tempdir().unwrap());
+        let mountpoint = tmp.path().canonicalize().unwrap();
+        let (fs, content) = ReadFromFs::new(false);
+        let zero_copied = fs.zero_copied.clone();
+        let session = Session::new(fs, &mountpoint, &Config::default()).unwrap();
+        assert_eq!(session.io_uring_mode(), crate::IoUringMode::Off);
+        let bg = session.spawn().unwrap();
+        check_read_from(&mountpoint, &content);
+        bg.umount_and_join().unwrap();
+        assert_eq!(zero_copied.load(std::sync::atomic::Ordering::SeqCst), 0);
+        ManuallyDrop::into_inner(tmp);
+    }
+
     #[test]
     fn fill_serves_reads() {
         use std::os::unix::fs::FileExt;
@@ -3440,6 +3679,25 @@ pub(crate) mod uring_test {
             })
             .is_ok()
         );
+        // Zero-copy queues are pool queues
+        let err = validate_transport(&Config {
+            io_uring_zero_copy: true,
+            io_uring_bufpool: false,
+            ..ring_config()
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            err.to_string()
+                .starts_with("io_uring_zero_copy needs io_uring_bufpool")
+        );
+        assert!(
+            validate_transport(&Config {
+                io_uring_zero_copy: true,
+                ..ring_config()
+            })
+            .is_ok()
+        );
         // The thread count is checked for both transports alike
         let err = validate_transport(&Config {
             n_threads: Some(0),
@@ -3509,7 +3767,7 @@ pub(crate) mod uring_test {
                 assert_eq!(
                     line,
                     [format!(
-                        "io_uring: mode Bufpool, Pool {{ nr_bufs: 1, registered: {} }}",
+                        "io_uring: mode Bufpool, Pool {{ nr_bufs: 1, registered: {}, zero_copy: false }}",
                         super::register_bufpool_override()
                     )]
                 );
@@ -3561,7 +3819,7 @@ pub(crate) mod uring_test {
         assert_eq!(mode_line.len(), 1, "{mode_line:?}");
         let payloads = match mode {
             IoUringMode::Bufpool => format!(
-                "Pool {{ nr_bufs: 8, registered: {} }}",
+                "Pool {{ nr_bufs: 8, registered: {}, zero_copy: false }}",
                 super::register_bufpool_override()
             ),
             _ => "PerEntry".to_owned(),
@@ -3692,6 +3950,75 @@ pub(crate) mod uring_test {
             assert!(
                 logged(log::Level::Error, "ring 0").is_empty(),
                 "foreign={foreign}\n{}",
+                session_log()
+            );
+            m.finish();
+        }
+    }
+
+    /// `read_from` and `data()` over rings, in whichever mode the kernel and the caller's
+    /// privileges give: PerEntry before Linux 7.3, else buffer pools, and as root with
+    /// `io_uring_zero_copy` zero-copy, where every read arrives as the reader's pages
+    #[test]
+    fn read_from_serves_reads_over_rings() {
+        let _serial = serial();
+        if let Some(why) = uring_unavailable() {
+            eprintln!("skipping read_from_serves_reads_over_rings: {why}");
+            return;
+        }
+        for (zero_copy, reply_data) in [(false, false), (true, false), (true, true)] {
+            let case = format!("zero_copy={zero_copy} reply_data={reply_data}");
+            LINES.lock().clear();
+            let m = Mounted::new();
+            let (fs, content) = super::test::ReadFromFs::new(reply_data);
+            let (zero_copied, reads) = (fs.zero_copied.clone(), fs.reads.clone());
+            let config = Config {
+                io_uring_zero_copy: zero_copy,
+                ..ring_config()
+            };
+            let session = Session::new(fs, &m.mountpoint, &config).unwrap();
+            let want = match (kernel_has_bufpool(), zero_copy, geteuid().is_root()) {
+                (false, _, _) => IoUringMode::PerEntry,
+                (true, true, true) => IoUringMode::ZeroCopy,
+                (true, _, _) => IoUringMode::Bufpool,
+            };
+            assert_eq!(session.io_uring_mode(), want, "{case}");
+            if zero_copy && want == IoUringMode::Bufpool {
+                assert_eq!(
+                    logged_by(
+                        "fuser-ring",
+                        log::Level::Warn,
+                        "zero-copy needs CAP_SYS_ADMIN"
+                    )
+                    .len(),
+                    1,
+                    "{case}"
+                );
+            }
+            let bg = session.spawn().unwrap();
+            super::test::check_read_from(&m.mountpoint, &content);
+            umount_and_join_within(bg, Duration::from_secs(5)).unwrap();
+            let (zero_copied, reads) = (
+                zero_copied.load(Ordering::SeqCst),
+                reads.load(Ordering::SeqCst),
+            );
+            if want == IoUringMode::ZeroCopy {
+                assert!(reads > 0, "{case}");
+                assert_eq!(zero_copied, reads, "{case}: every read is zero-copied");
+            } else {
+                assert_eq!(zero_copied, 0, "{case}");
+            }
+            // Scoped to the session's ring threads, which answer the reads: the ring unit tests
+            // bounce too, and run alongside
+            let bounced = logged_by("fuser-ring", log::Level::Warn, "bounce file").len();
+            assert_eq!(
+                bounced > 0,
+                reply_data && want == IoUringMode::ZeroCopy,
+                "{case}: {bounced} bounce warnings"
+            );
+            assert!(
+                logged_by("fuser-ring", log::Level::Error, "").is_empty(),
+                "{case}\n{}",
                 session_log()
             );
             m.finish();

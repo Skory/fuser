@@ -888,16 +888,16 @@ pub(crate) enum fuse_uring_cmd {
 /// reads and writes in the entry's fixed-buffer slot. Needs `CAP_SYS_ADMIN` and a pool.
 /// Since ABI 7.46
 #[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the zero-copy transport is the user")
+    not(any(test, all(feature = "io-uring", target_os = "linux"))),
+    expect(dead_code, reason = "only the io_uring transport uses it")
 )]
 pub(crate) const FUSE_URING_ZERO_COPY: u64 = 1 << 0;
 
 /// `fuse_uring_ent_in_out.flags` on fetch: this request's pages sit in the entry's
 /// fixed-buffer slot, not in the payload buffer. Since ABI 7.46
 #[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the zero-copy transport is the user")
+    not(any(test, all(feature = "io-uring", target_os = "linux"))),
+    expect(dead_code, reason = "only the io_uring transport uses it")
 )]
 pub(crate) const FUSE_URING_ENT_ZERO_COPY: u64 = 1 << 0;
 
@@ -971,11 +971,8 @@ pub(crate) struct fuse_uring_bufpool {
 pub(crate) struct fuse_uring_cmd_arg([u8; size_of::<fuse_uring_bufpool>()]);
 
 #[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the buffer-pool and zero-copy transports are the users"
-    )
+    not(any(test, all(feature = "io-uring", target_os = "linux"))),
+    expect(dead_code, reason = "only the io_uring transport uses it")
 )]
 impl fuse_uring_cmd_arg {
     /// The union with no live member, as every command before ABI 7.46 sends it

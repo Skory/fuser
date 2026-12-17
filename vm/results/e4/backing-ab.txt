@@ -1,0 +1,58 @@
+tmpfs rep 1 zc [--rw=randread --bs=4k --direct=1] KiB/s 158305 IOPS 39576 cpu_s_per_GiB 4.155
+tmpfs rep 1 pool [--rw=randread --bs=4k --direct=1] KiB/s 426293 IOPS 106573 cpu_s_per_GiB 1.396
+tmpfs rep 1 zc [--rw=read --bs=4k --direct=1] KiB/s 125763 IOPS 31440 cpu_s_per_GiB 5.251
+tmpfs rep 1 pool [--rw=read --bs=4k --direct=1] KiB/s 351903 IOPS 87975 cpu_s_per_GiB 1.646
+tmpfs rep 1 zc [--rw=read --bs=1M --direct=1] KiB/s 5106691 IOPS 4987 cpu_s_per_GiB 0.165
+tmpfs rep 1 pool [--rw=read --bs=1M --direct=1] KiB/s 2588536 IOPS 2527 cpu_s_per_GiB 0.363
+tmpfs rep 1 zc [--rw=read --bs=1M --direct=1 --numjobs=4 --offset_increment=128M --size=128M] KiB/s 13403881 IOPS 13089 cpu_s_per_GiB 0.250
+tmpfs rep 1 pool [--rw=read --bs=1M --direct=1 --numjobs=4 --offset_increment=128M --size=128M] KiB/s 5798742 IOPS 5662 cpu_s_per_GiB 0.649
+tmpfs rep 2 zc [--rw=randread --bs=4k --direct=1] KiB/s 173237 IOPS 43309 cpu_s_per_GiB 3.812
+tmpfs rep 2 pool [--rw=randread --bs=4k --direct=1] KiB/s 495186 IOPS 123796 cpu_s_per_GiB 1.207
+tmpfs rep 2 zc [--rw=read --bs=4k --direct=1] KiB/s 183722 IOPS 45930 cpu_s_per_GiB 3.596
+tmpfs rep 2 pool [--rw=read --bs=4k --direct=1] KiB/s 443866 IOPS 110966 cpu_s_per_GiB 1.335
+tmpfs rep 2 zc [--rw=read --bs=1M --direct=1] KiB/s 5339337 IOPS 5214 cpu_s_per_GiB 0.158
+tmpfs rep 2 pool [--rw=read --bs=1M --direct=1] KiB/s 3905839 IOPS 3814 cpu_s_per_GiB 0.242
+tmpfs rep 2 zc [--rw=read --bs=1M --direct=1 --numjobs=4 --offset_increment=128M --size=128M] KiB/s 14807178 IOPS 14460 cpu_s_per_GiB 0.226
+tmpfs rep 2 pool [--rw=read --bs=1M --direct=1 --numjobs=4 --offset_increment=128M --size=128M] KiB/s 6986285 IOPS 6822 cpu_s_per_GiB 0.536
+tmpfs rep 3 zc [--rw=randread --bs=4k --direct=1] KiB/s 196269 IOPS 49067 cpu_s_per_GiB 3.378
+tmpfs rep 3 pool [--rw=randread --bs=4k --direct=1] KiB/s 597549 IOPS 149387 cpu_s_per_GiB 1.005
+tmpfs rep 3 zc [--rw=read --bs=4k --direct=1] KiB/s 216067 IOPS 54016 cpu_s_per_GiB 3.069
+tmpfs rep 3 pool [--rw=read --bs=4k --direct=1] KiB/s 658602 IOPS 164650 cpu_s_per_GiB 0.900
+tmpfs rep 3 zc [--rw=read --bs=1M --direct=1] KiB/s 6038298 IOPS 5896 cpu_s_per_GiB 0.142
+tmpfs rep 3 pool [--rw=read --bs=1M --direct=1] KiB/s 4053514 IOPS 3958 cpu_s_per_GiB 0.233
+tmpfs rep 3 zc [--rw=read --bs=1M --direct=1 --numjobs=4 --offset_increment=128M --size=128M] KiB/s 16299029 IOPS 15917 cpu_s_per_GiB 0.206
+tmpfs rep 3 pool [--rw=read --bs=1M --direct=1 --numjobs=4 --offset_increment=128M --size=128M] KiB/s 8950850 IOPS 8741 cpu_s_per_GiB 0.418
+=== tmpfs: io-wq punts per READ_FIXED during 4k random reads (zc)
+
+
+@punted: 137518
+@read_fixed: 137518
+ext4 rep 1 zc [--rw=randread --bs=4k --direct=1] KiB/s 726178 IOPS 181544 cpu_s_per_GiB 0.834
+ext4 rep 1 pool [--rw=randread --bs=4k --direct=1] KiB/s 651563 IOPS 162890 cpu_s_per_GiB 0.901
+ext4 rep 1 zc [--rw=read --bs=4k --direct=1] KiB/s 672074 IOPS 168018 cpu_s_per_GiB 0.901
+ext4 rep 1 pool [--rw=read --bs=4k --direct=1] KiB/s 699449 IOPS 174862 cpu_s_per_GiB 0.847
+ext4 rep 1 zc [--rw=read --bs=1M --direct=1] KiB/s 9001013 IOPS 8790 cpu_s_per_GiB 0.093
+ext4 rep 1 pool [--rw=read --bs=1M --direct=1] KiB/s 4664177 IOPS 4554 cpu_s_per_GiB 0.201
+ext4 rep 1 zc [--rw=read --bs=1M --direct=1 --numjobs=4 --offset_increment=128M --size=128M] KiB/s 19161161 IOPS 18712 cpu_s_per_GiB 0.169
+ext4 rep 1 pool [--rw=read --bs=1M --direct=1 --numjobs=4 --offset_increment=128M --size=128M] KiB/s 8515503 IOPS 8315 cpu_s_per_GiB 0.435
+ext4 rep 2 zc [--rw=randread --bs=4k --direct=1] KiB/s 599286 IOPS 149821 cpu_s_per_GiB 1.006
+ext4 rep 2 pool [--rw=randread --bs=4k --direct=1] KiB/s 664236 IOPS 166059 cpu_s_per_GiB 0.880
+ext4 rep 2 zc [--rw=read --bs=4k --direct=1] KiB/s 722397 IOPS 180599 cpu_s_per_GiB 0.849
+ext4 rep 2 pool [--rw=read --bs=4k --direct=1] KiB/s 707978 IOPS 176994 cpu_s_per_GiB 0.837
+ext4 rep 2 zc [--rw=read --bs=1M --direct=1] KiB/s 8674695 IOPS 8471 cpu_s_per_GiB 0.096
+ext4 rep 2 pool [--rw=read --bs=1M --direct=1] KiB/s 4726272 IOPS 4615 cpu_s_per_GiB 0.198
+ext4 rep 2 zc [--rw=read --bs=1M --direct=1 --numjobs=4 --offset_increment=128M --size=128M] KiB/s 19152203 IOPS 18703 cpu_s_per_GiB 0.169
+ext4 rep 2 pool [--rw=read --bs=1M --direct=1 --numjobs=4 --offset_increment=128M --size=128M] KiB/s 9553579 IOPS 9329 cpu_s_per_GiB 0.388
+ext4 rep 3 zc [--rw=randread --bs=4k --direct=1] KiB/s 643695 IOPS 160923 cpu_s_per_GiB 0.941
+ext4 rep 3 pool [--rw=randread --bs=4k --direct=1] KiB/s 665068 IOPS 166267 cpu_s_per_GiB 0.887
+ext4 rep 3 zc [--rw=read --bs=4k --direct=1] KiB/s 701104 IOPS 175276 cpu_s_per_GiB 0.871
+ext4 rep 3 pool [--rw=read --bs=4k --direct=1] KiB/s 731115 IOPS 182778 cpu_s_per_GiB 0.814
+ext4 rep 3 zc [--rw=read --bs=1M --direct=1] KiB/s 9017905 IOPS 8806 cpu_s_per_GiB 0.092
+ext4 rep 3 pool [--rw=read --bs=1M --direct=1] KiB/s 4428716 IOPS 4324 cpu_s_per_GiB 0.211
+ext4 rep 3 zc [--rw=read --bs=1M --direct=1 --numjobs=4 --offset_increment=128M --size=128M] KiB/s 17309464 IOPS 16903 cpu_s_per_GiB 0.187
+ext4 rep 3 pool [--rw=read --bs=1M --direct=1 --numjobs=4 --offset_increment=128M --size=128M] KiB/s 9239034 IOPS 9022 cpu_s_per_GiB 0.402
+=== ext4: io-wq punts per READ_FIXED during 4k random reads (zc)
+
+
+@punted: 0
+@read_fixed: 337259

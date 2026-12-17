@@ -50,7 +50,7 @@ clap = { version = "4.4", features = ["cargo", "derive"] }
 rmp-serde = "1.3.0"
 serde = { version = "1.0.102", features = ["std", "derive"] }
 tempfile = "3.10.1"
-nix = { version = "0.31.0", features = ["poll", "fs", "ioctl"] }
+nix = { version = "0.31.0", features = ["poll", "fs", "ioctl", "mman"] }
 
 [build-dependencies]
 pkg-config = "0.3.14"
@@ -90,6 +90,10 @@ name = "ioctl"
 
 [[example]]
 name = "passthrough"
+
+[[example]]
+name = "zc_passthrough"
+required-features = ["io-uring"]
 
 [[example]]
 name = "passthrough_fork"
