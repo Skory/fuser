@@ -58,13 +58,16 @@ RUN git clone https://github.com/fleetfs/fuse-xfstests /opt/fuse-xfstests \
 
 # The zero-copy draft of libfuse's io_uring (Joanne Koong's jk/zero_copy_v7: buffer pools and
 # zero-copy reads and writes for 7.46, on a 3.18 base), for transport-bench's libfuse-zc column.
-# Same patch, which also gives its passthrough_hp the --max-write that master has. Its 3.18 base
-# enables io_uring only with libnuma.
+# Same patch, which also gives its passthrough_hp the --max-write that master has, and
+# libfuse/patch_libfuse_zc.py, without which the draft's example copies instead of zero-copying
+# and aborts at unmount. Its 3.18 base enables io_uring only with libnuma.
+COPY libfuse/patch_libfuse_zc.py /opt/patch_libfuse_zc.py
 ARG LIBFUSE_ZC_REV=42950a86
 RUN apt-get update && apt-get install -y --no-install-recommends libnuma-dev \
     && rm -rf /var/lib/apt/lists/* \
     && git clone https://github.com/joannekoong/libfuse /opt/libfuse-zc && cd /opt/libfuse-zc \
     && git checkout "$LIBFUSE_ZC_REV" && python3 /opt/patch_passthrough_hp.py /opt/libfuse-zc \
+    && python3 /opt/patch_libfuse_zc.py /opt/libfuse-zc \
     && meson setup build --buildtype=release -Denable-io-uring=true -Dexamples=true \
          -Dtests=false -Dutils=false -Duseroot=false \
     && grep -q 'HAVE_URING' build/fuse_config.h \

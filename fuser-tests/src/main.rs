@@ -49,7 +49,7 @@ enum FuserCommand {
     /// Run simple filesystem tests.
     Simple,
     /// Benchmark the /dev/fuse and io_uring transports on the host (needs root).
-    TransportBench(TransportBenchArgs),
+    TransportBench(Box<TransportBenchArgs>),
 }
 
 #[tokio::main]
@@ -86,7 +86,7 @@ async fn main_inner() -> anyhow::Result<()> {
         FuserCommand::LinuxMountLibfuse3 => mount::run_mount_tests(Libfuse::Libfuse3).await?,
         FuserCommand::MacosMount => macos_mount::run_macos_mount_tests().await?,
         FuserCommand::Simple => simple::run_simple_tests().await?,
-        FuserCommand::TransportBench(args) => transport_bench::run_transport_bench(args).await?,
+        FuserCommand::TransportBench(args) => transport_bench::run_transport_bench(*args).await?,
     }
     Ok(())
 }

@@ -78,6 +78,12 @@ pub(crate) struct TransportBenchArgs {
     /// file through its page cache, passthrough_hp included (--backing-buffered)
     #[arg(long)]
     backing_direct: bool,
+    /// Run every O_DIRECT fio workload for this many seconds over its span (fio --time_based)
+    /// instead of once over it, so fast rows measure more than a few hundred ms of I/O.
+    /// Buffered rows still read or write their span once, since a second pass would hit the
+    /// page cache the first one filled
+    #[arg(long)]
+    time_based: Option<u32>,
     /// Run only the workloads whose name contains one of these, comma-separated (e.g.
     /// "read 1M direct,stat")
     #[arg(long, value_delimiter = ',')]
@@ -127,6 +133,14 @@ pub(crate) enum Transport {
 enum BackingCache {
     Cold,
     Warm,
+}
+
+/// How each fio run is set up, apart from its workload.
+#[derive(Clone, Copy)]
+struct FioSetup {
+    cache: BackingCache,
+    /// Seconds of a time-based run for O_DIRECT workloads, `--time-based`.
+    time_based: Option<u32>,
 }
 
 impl Transport {
@@ -430,7 +444,7 @@ impl Workload {
     }
 
     /// Runs the workload once against `data` and returns its rate in `unit()` and its work.
-    fn run(&self, data: &Path, cache: BackingCache) -> anyhow::Result<(f64, Work)> {
+    fn run(&self, data: &Path, setup: FioSetup) -> anyhow::Result<(f64, Work)> {
         match *self {
             Workload::Dd { block, write } => Ok((dd(data, block, write)?, Work::Bytes(SPAN))),
             Workload::Stat { threads, iters } => {
@@ -474,7 +488,7 @@ impl Workload {
                 })?;
                 Ok((rate, Work::Ops(iters * threads as u64)))
             }
-            Workload::Fio(fio) => run_fio(data, fio, cache),
+            Workload::Fio(fio) => run_fio(data, fio, setup),
         }
     }
 }
@@ -510,16 +524,21 @@ fn dd(data: &Path, block: u64, write: bool) -> anyhow::Result<f64> {
 
 /// Runs fio with the mounted file's page cache empty and the backing file's as `cache` says,
 /// and returns decimal MB/s (ops/s for random reads) and the work.
-fn run_fio(data: &Path, fio: Fio, cache: BackingCache) -> anyhow::Result<(f64, Work)> {
+fn run_fio(data: &Path, fio: Fio, setup: FioSetup) -> anyhow::Result<(f64, Work)> {
     // Buffered reads would otherwise be served from the page cache the previous run left
-    match cache {
+    match setup.cache {
         BackingCache::Cold => {
             std::fs::write("/proc/sys/vm/drop_caches", "3").context("Failed to drop caches")?
         }
         BackingCache::Warm => drop_file_cache(data)?,
     }
     let per_job = SPAN / fio.jobs;
-    let output = std::process::Command::new("fio")
+    let mut command = std::process::Command::new("fio");
+    match setup.time_based {
+        Some(secs) if fio.direct => command.arg("--time_based").arg(format!("--runtime={secs}")),
+        _ => command.arg(format!("--runtime={FIO_RUNTIME_SECS}")),
+    };
+    let output = command
         .arg("--name=bench")
         .arg(format!("--filename={}", data.display()))
         .args(["--ioengine=sync", "--thread", "--group_reporting"])
@@ -530,7 +549,6 @@ fn run_fio(data: &Path, fio: Fio, cache: BackingCache) -> anyhow::Result<(f64, W
         .arg(format!("--numjobs={}", fio.jobs))
         .arg(format!("--size={per_job}"))
         .arg(format!("--offset_increment={per_job}"))
-        .arg(format!("--runtime={FIO_RUNTIME_SECS}"))
         .output()
         .context("Failed to run fio")?;
     if !output.status.success() {
@@ -717,7 +735,9 @@ fn process_cpu_secs(pid: u32) -> anyhow::Result<f64> {
 }
 
 /// CPU seconds the live threads of process `pid` have run, from /proc/<pid>/task/*/schedstat
-/// (nanoseconds): finer than `process_cpu_secs` but blind to threads that exited.
+/// (nanoseconds): finer than `process_cpu_secs` but blind to threads that exited, so a
+/// difference of two readings undercounts, and can even be negative, when a thread exits
+/// between them. A cross-check column only.
 fn live_threads_cpu_secs(pid: u32) -> anyhow::Result<f64> {
     let mut nanos = 0u64;
     for task in std::fs::read_dir(format!("/proc/{pid}/task"))? {
@@ -831,29 +851,36 @@ fn williams_orders(n: usize) -> Vec<Vec<usize>> {
     rows
 }
 
+/// The order of the targets for workload `w` in repetition `rep`: each workload walks the rows
+/// of the square over its repetitions, starting at a different row than its neighbour, so over
+/// `orders.len()` repetitions every workload has every target in every position equally often,
+/// whatever the number of workloads.
+fn run_order(orders: &[Vec<usize>], rep: u32, w: usize) -> &[usize] {
+    &orders[(rep as usize + w) % orders.len()]
+}
+
 /// Runs every workload on every target `reps` times. Within a repetition each workload runs on
-/// all targets back to back, in the orders of a balanced Latin square taken in turn over the
-/// repetitions and workloads (`williams_orders`).
+/// all targets back to back, in the orders of a balanced Latin square (`williams_orders`,
+/// `run_order`).
 fn run_interleaved(
     targets: &[Target],
     workloads: &[Workload],
     names: &[&str],
     reps: u32,
-    cache: BackingCache,
+    setup: FioSetup,
 ) -> anyhow::Result<Vec<Run>> {
     let orders = williams_orders(targets.len());
     let mut runs = Vec::new();
     for rep in 0..reps {
         for (w, workload) in workloads.iter().enumerate() {
-            let order = &orders[(rep as usize * workloads.len() + w) % orders.len()];
-            for &t in order {
+            for &t in run_order(&orders, rep, w) {
                 let target = &targets[t];
                 let guest_load1 = load1()?;
                 let cpu_before = CpuTimes::now()?;
                 let server_before = process_cpu_secs(target.pid)?;
                 let live_before = live_threads_cpu_secs(target.pid)?;
                 let start_ms = unix_ms();
-                let (rate, work) = workload.run(&target.data, cache).with_context(|| {
+                let (rate, work) = workload.run(&target.data, setup).with_context(|| {
                     format!("workload '{}' failed on {}", workload.name(), names[t])
                 })?;
                 let end_ms = unix_ms();
@@ -1178,6 +1205,7 @@ pub(crate) async fn run_transport_bench(args: TransportBenchArgs) -> anyhow::Res
         libfuse_zc_build,
         backing_cache,
         backing_direct,
+        time_based,
         workloads: workload_filter,
         max_write,
         raw,
@@ -1275,7 +1303,11 @@ pub(crate) async fn run_transport_bench(args: TransportBenchArgs) -> anyhow::Res
         let workloads = workloads.clone();
         let names = names.clone();
         tokio::task::spawn_blocking(move || {
-            run_interleaved(&targets, &workloads, &names, reps, backing_cache)
+            let setup = FioSetup {
+                cache: backing_cache,
+                time_based,
+            };
+            run_interleaved(&targets, &workloads, &names, reps, setup)
         })
         .await
         .context("workload thread panicked")??
@@ -1527,6 +1559,32 @@ mod tests {
                         .filter(|row| row.windows(2).any(|w| w == [a, b]))
                         .count();
                     assert_eq!(k, per_pair, "n={n}: {a} before {b}");
+                }
+            }
+        }
+    }
+
+    /// What the runs see: for every workload, over one pass of the square's rows, each target
+    /// is in each position equally often, for any number of workloads, including multiples of
+    /// the row count (where indexing by rep * workloads + w gave a workload one fixed order)
+    #[test]
+    fn every_workload_rotates_its_target_order() {
+        for n in 1..=7 {
+            let orders = williams_orders(n);
+            let rows = orders.len() as u32;
+            for workloads in [1, 2, 3, 4, 6, 9, 12, 18, 29] {
+                for w in 0..workloads {
+                    let mut seen = vec![vec![0u32; n]; n];
+                    for rep in 0..rows {
+                        for (pos, &t) in run_order(&orders, rep, w).iter().enumerate() {
+                            seen[pos][t] += 1;
+                        }
+                    }
+                    let even = rows / n as u32;
+                    assert!(
+                        seen.iter().flatten().all(|&k| k == even),
+                        "n={n} workloads={workloads} w={w}: {seen:?}"
+                    );
                 }
             }
         }

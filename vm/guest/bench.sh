@@ -23,6 +23,14 @@ fi
 # host's device
 if [ -n "${BENCH_DISK:-}" ]; then
   fs=${BENCH_FS:-ext4}
+  # The disk's own sequential O_DIRECT read rate, before it holds a filesystem: the ceiling a
+  # cold O_DIRECT row (P9) can reach
+  for jobs in 1 4; do
+    fio --name=disk --filename="$BENCH_DISK" --readonly --rw=read --bs=1M --direct=1 \
+      --ioengine=sync --numjobs=$jobs --offset_increment=512M --size=512M --time_based \
+      --runtime=5 --thread --group_reporting --output-format=terse --terse-version=3 |
+      awk -F';' -v j=$jobs '$1 == 3 { printf "disk O_DIRECT 1M sequential read x%d: %.0f MB/s\n", j, $7 * 1.024 / 1000 }'
+  done | tee /var/out/disk-rate.txt
   case $fs in
     # Inode tables and journal zeroed now, not by a background thread during the runs
     ext4) mkfs.ext4 -q -F -E lazy_itable_init=0,lazy_journal_init=0 "$BENCH_DISK" ;;
