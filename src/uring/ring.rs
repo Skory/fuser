@@ -69,6 +69,7 @@ use crate::uring::mem::PAYLOAD_SZ_OFFSET;
 use crate::uring::mem::RingMemory;
 use crate::uring::policy::Pending;
 use crate::uring::policy::Policy;
+use crate::uring::policy::ReadRoute;
 use crate::uring::policy::Route;
 
 /// `user_data` of the eventfd poll. Entry `user_data` is `qid << 32 | idx`, so it never gets here.
@@ -1129,11 +1130,11 @@ impl RingCommit {
                     .ring
                     .policy()
                     .map(|policy| policy.read_route(file.as_fd()));
-                let pipe = (route == Some(Route::Pipe))
+                let pipe = (route == Some(ReadRoute::Pipe))
                     .then(|| self.ring.entry_pipe(self.entry()))
                     .flatten();
                 let (file, len) = match pipe.map(|pipe| pipe.fill_from(file.as_fd(), offset, len)) {
-                    None if route.is_some() => (OpFile::TryInline(file), len),
+                    None if route == Some(ReadRoute::Probe) => (OpFile::TryInline(file), len),
                     None => (OpFile::File(file), len),
                     Some(Ok(0)) => {
                         let header = success_header(self.commit_id, 0);
@@ -1776,18 +1777,23 @@ impl Ring {
         adaptive
             .pipes
             .get(e.idx as usize)?
-            .get_or_init(|| match EntryPipe::new(self.mem.buf_size()) {
-                Ok(pipe) => Some(pipe),
-                Err(err) => {
-                    warn!(
-                        "io_uring: no pipe for ring {} entry {} ({err}); its zero-copied \
-                         requests take the direct route",
-                        self.index, e.idx
-                    );
-                    None
-                }
-            })
+            .get_or_init(|| self.new_entry_pipe(e.idx as usize))
             .as_ref()
+    }
+
+    /// A pipe for entry `idx`, `None` (logged) when it cannot be made.
+    fn new_entry_pipe(&self, idx: usize) -> Option<EntryPipe> {
+        match EntryPipe::new(self.mem.buf_size()) {
+            Ok(pipe) => Some(pipe),
+            Err(err) => {
+                warn!(
+                    "io_uring: no pipe for ring {} entry {idx} ({err}); its zero-copied \
+                     requests take the direct route",
+                    self.index
+                );
+                None
+            }
+        }
     }
 
     /// Slots of a zero-copy ring's buffer table: one per queue for its pool, registered or
@@ -2190,9 +2196,13 @@ impl Ring {
             check_setup(res, "ADD_BUFPOOL", e.qid)?;
         }
         if let Some(bounce) = bounce {
+            // Every entry's pipe now: one made on first use is an outlier in the crossover's
+            // first costs
             let adaptive = self.policy_for_zero_copy.get().map(|policy| Adaptive {
                 policy: Arc::clone(policy),
-                pipes: (0..self.entries.len()).map(|_| OnceLock::new()).collect(),
+                pipes: (0..self.entries.len())
+                    .map(|idx| OnceLock::from(self.new_entry_pipe(idx)))
+                    .collect(),
             });
             self.zero_copy
                 .set(ZeroCopyRing {
@@ -2505,37 +2515,38 @@ impl Ring {
         }
     }
 
-    /// A `TryInline` read that io_uring would not do inline: `EAGAIN` (pages not cached)
-    /// goes again as a plain read, which io_uring waits for without a worker where the file
-    /// can; `EOPNOTSUPP` (no nonblocking reads at all, as on tmpfs) marks the descriptor and
-    /// splices the rest into the entry's pipe, read from there, or without a pipe goes again
-    /// plain. `None` for any other result; `Some(Ok)` to push the operation again, `Some(Err)`
-    /// with the reply.
+    /// The result of a `TryInline` read, a probe of how its descriptor reads: it becomes a
+    /// plain read, and the verdict is recorded (`Policy::read_verdict`). `EAGAIN` (pages not
+    /// cached) goes again as a plain read, which io_uring waits for without a worker where the
+    /// file can; `EOPNOTSUPP` (no nonblocking reads at all, as on tmpfs) splices the rest into
+    /// the entry's pipe, read from there, or without a pipe goes again plain. `None` for any
+    /// other result, which the caller handles as a plain read's; `Some(Ok)` to push the
+    /// operation again, `Some(Err)` with the reply.
     fn refused_inline(
         &self,
         e: &RingEntry,
         op: &mut FixedOp,
         res: i32,
     ) -> Option<Result<(), Result<u32, Errno>>> {
-        if !matches!(op.file, OpFile::TryInline(_))
-            || (res != -libc::EAGAIN && res != -libc::EOPNOTSUPP)
-        {
+        if !matches!(op.file, OpFile::TryInline(_)) {
             return None;
         }
         let OpFile::TryInline(file) = std::mem::replace(&mut op.file, OpFile::PipeFrom) else {
             return None;
         };
-        let pipe = (res == -libc::EOPNOTSUPP)
-            .then(|| {
-                if let Some(policy) = self.policy() {
-                    policy.reads_block(file.as_fd());
-                }
-                self.entry_pipe(e)
-            })
-            .flatten();
+        let refused = res == -libc::EOPNOTSUPP;
+        if let Some(policy) = self.policy() {
+            let verdict = if refused {
+                ReadRoute::Pipe
+            } else {
+                ReadRoute::Direct
+            };
+            policy.read_verdict(file.as_fd(), verdict);
+        }
+        let pipe = refused.then(|| self.entry_pipe(e)).flatten();
         let Some(pipe) = pipe else {
             op.file = OpFile::File(file);
-            return Some(Ok(()));
+            return (res == -libc::EAGAIN || refused).then_some(Ok(()));
         };
         let at = op.offset + u64::from(op.done);
         match pipe.fill_from(file.as_fd(), at, op.len - op.done) {
@@ -6261,9 +6272,11 @@ pub(crate) mod test {
         let mut got = vec![0; 3000];
         assert_eq!(nix::unistd::read(&pipe.read, &mut got), Ok(3000));
         assert_eq!(got, bytes[1000..4000]);
+        let policy = ring.policy().unwrap();
+        policy.read_route(file.as_fd());
         assert_eq!(
-            ring.policy().unwrap().read_route(file.as_fd()),
-            Route::Pipe,
+            policy.read_route(file.as_fd()),
+            ReadRoute::Pipe,
             "the descriptor's next reads"
         );
         *e.state.lock() = EntryState::Dead;

@@ -33,11 +33,23 @@ use std::mem::MaybeUninit;
 use std::os::fd::AsRawFd;
 use std::os::fd::BorrowedFd;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use parking_lot::Mutex;
+
+/// How a zero-copied READ is moved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadRoute {
+    /// A fixed read of the file with `RWF_NOWAIT`, whose result tells which of the others
+    /// the descriptor's next reads take (`Policy::read_verdict`).
+    Probe,
+    /// A fixed read of the file.
+    Direct,
+    /// A splice of the file into the entry's pipe, then a fixed read of the pipe.
+    Pipe,
+}
 
 /// The operation that moves a zero-copied request's pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,7 +68,11 @@ pub(crate) enum Route {
 pub(crate) const LEARN_FROM: u32 = 256 << 10;
 
 /// One in this many learned decisions takes the other route, so its cost stays known.
-const EXPLORE: u32 = 16;
+const EXPLORE: u32 = 8;
+
+/// One read in this many of a descriptor probes again, in case it was closed and its number
+/// reused for another file.
+const REPROBE: u8 = 64;
 
 /// A descriptor's cached `statx` and `fcntl` are done again after this many writes, in case
 /// it was closed and its number reused for another file.
@@ -80,10 +96,12 @@ pub(crate) struct Policy {
     crossovers: Mutex<HashMap<u64, Crossover>>,
     /// Direct buffered writes in flight per `(st_dev, st_ino)`.
     writes: Mutex<HashMap<(u64, u64), u32>>,
-    /// Descriptors below `HINTED_FDS` whose reads io_uring refused `RWF_NOWAIT`, a bit each.
-    /// A descriptor closed and reused for another file keeps its bit: its reads then take the
-    /// pipe, which moves the same bytes at the cost of a splice.
-    read_through_pipe: [AtomicU64; HINTED_FDS / 64],
+    /// Per descriptor below `HINTED_FDS`, how its last probe said to read it: 0 not probed,
+    /// `READ_DIRECT` or `READ_PIPE`. A descriptor closed and reused for another file keeps
+    /// its verdict until its next probe; either route moves the same bytes.
+    read_verdicts: Box<[AtomicU8]>,
+    /// Reads per descriptor, wrapping, for `REPROBE`.
+    read_counts: Box<[AtomicU8]>,
 }
 
 /// Descriptors the read hints cover; reads of higher ones always try direct first.
@@ -96,7 +114,8 @@ impl Default for Policy {
             descriptors: Mutex::default(),
             crossovers: Mutex::default(),
             writes: Mutex::default(),
-            read_through_pipe: std::array::from_fn(|_| AtomicU64::new(0)),
+            read_verdicts: (0..HINTED_FDS).map(|_| AtomicU8::new(0)).collect(),
+            read_counts: (0..HINTED_FDS).map(|_| AtomicU8::new(0)).collect(),
         }
     }
 }
@@ -142,13 +161,13 @@ impl Crossover {
         }
     }
 
-    /// A moving average over about the last eight writes of each route.
+    /// A moving average over about the last four writes of each route.
     fn record(&mut self, route: Route, ns_per_kib: f64) {
         let cost = match route {
             Route::Direct => &mut self.direct,
             Route::Pipe => &mut self.pipe,
         };
-        *cost = Some(cost.map_or(ns_per_kib, |old| old + (ns_per_kib - old) / 8.0));
+        *cost = Some(cost.map_or(ns_per_kib, |old| old + (ns_per_kib - old) / 4.0));
     }
 }
 
@@ -183,23 +202,32 @@ impl Drop for Pending {
 }
 
 impl Policy {
-    /// The route of a zero-copied READ of `file`: direct, with `RWF_NOWAIT`, unless its reads
-    /// were refused that before (`reads_block`).
-    pub(crate) fn read_route(&self, file: BorrowedFd<'_>) -> Route {
-        match hint_bit(file) {
-            Some((word, bit))
-                if self.read_through_pipe[word].load(Ordering::Relaxed) & bit != 0 =>
-            {
-                Route::Pipe
-            }
-            _ => Route::Direct,
+    /// The route of a zero-copied READ of `file`: what its last probe said, and a probe on its
+    /// first read and every `REPROBE`th.
+    pub(crate) fn read_route(&self, file: BorrowedFd<'_>) -> ReadRoute {
+        let Some(fd) = hinted(file) else {
+            return ReadRoute::Probe;
+        };
+        if self.read_counts[fd].fetch_add(1, Ordering::Relaxed) % REPROBE == 0 {
+            return ReadRoute::Probe;
+        }
+        match self.read_verdicts[fd].load(Ordering::Relaxed) {
+            READ_DIRECT => ReadRoute::Direct,
+            READ_PIPE => ReadRoute::Pipe,
+            _ => ReadRoute::Probe,
         }
     }
 
-    /// Records that io_uring refused an `RWF_NOWAIT` read of `file` with `EOPNOTSUPP`.
-    pub(crate) fn reads_block(&self, file: BorrowedFd<'_>) {
-        if let Some((word, bit)) = hint_bit(file) {
-            self.read_through_pipe[word].fetch_or(bit, Ordering::Relaxed);
+    /// Records a probe's verdict: `Pipe` where io_uring refused the `RWF_NOWAIT` read with
+    /// `EOPNOTSUPP`, `Direct` where it took it or only found pages missing (`EAGAIN`).
+    pub(crate) fn read_verdict(&self, file: BorrowedFd<'_>, route: ReadRoute) {
+        let verdict = match route {
+            ReadRoute::Direct => READ_DIRECT,
+            ReadRoute::Pipe => READ_PIPE,
+            ReadRoute::Probe => return,
+        };
+        if let Some(fd) = hinted(file) {
+            self.read_verdicts[fd].store(verdict, Ordering::Relaxed);
         }
     }
 
@@ -265,12 +293,14 @@ impl Policy {
     }
 }
 
-/// The word and bit of `file`'s read hint, if it has one.
-fn hint_bit(file: BorrowedFd<'_>) -> Option<(usize, u64)> {
-    let fd = usize::try_from(file.as_raw_fd())
+const READ_DIRECT: u8 = 1;
+const READ_PIPE: u8 = 2;
+
+/// `file`'s index into the read verdicts, if it has one.
+fn hinted(file: BorrowedFd<'_>) -> Option<usize> {
+    usize::try_from(file.as_raw_fd())
         .ok()
-        .filter(|fd| *fd < HINTED_FDS)?;
-    Some((fd / 64, 1 << (fd % 64)))
+        .filter(|fd| *fd < HINTED_FDS)
 }
 
 /// `(st_dev, st_ino)` of `file` if it is a regular file, from a `statx` that asks for neither
@@ -443,21 +473,39 @@ mod test {
         assert!(c.direct.is_some() && c.pipe.is_some(), "{c:?}");
     }
 
-    /// A descriptor whose `RWF_NOWAIT` read was refused reads through the pipe from then on;
-    /// others, and descriptors past the hints, try direct
+    /// A descriptor's first read probes; its next ones follow the verdict, with a probe again
+    /// every `REPROBE` reads; descriptors past the verdicts always probe
     #[test]
-    fn refused_reads_take_the_pipe_from_then_on() {
+    fn reads_follow_the_last_probe() {
         let policy = Policy::default();
         let a = tempfile::tempfile().unwrap();
         let b = tempfile::tempfile().unwrap();
-        assert_eq!(policy.read_route(a.as_fd()), Route::Direct);
-        policy.reads_block(a.as_fd());
-        assert_eq!(policy.read_route(a.as_fd()), Route::Pipe);
-        assert_eq!(policy.read_route(b.as_fd()), Route::Direct);
-        // SAFETY: a descriptor number past the hints, never closed or used for I/O here.
+        assert_eq!(policy.read_route(a.as_fd()), ReadRoute::Probe);
+        policy.read_verdict(a.as_fd(), ReadRoute::Pipe);
+        policy.read_verdict(b.as_fd(), ReadRoute::Direct);
+        let routes: Vec<ReadRoute> = (1..=u32::from(REPROBE))
+            .map(|_| policy.read_route(a.as_fd()))
+            .collect();
+        assert!(
+            routes[..usize::from(REPROBE) - 1]
+                .iter()
+                .all(|r| *r == ReadRoute::Pipe)
+        );
+        assert_eq!(
+            routes[usize::from(REPROBE) - 1],
+            ReadRoute::Probe,
+            "{routes:?}"
+        );
+        assert_eq!(
+            policy.read_route(b.as_fd()),
+            ReadRoute::Probe,
+            "b's first read"
+        );
+        assert_eq!(policy.read_route(b.as_fd()), ReadRoute::Direct);
+        // SAFETY: a descriptor number past the verdicts, never closed or used for I/O here.
         let high = unsafe { BorrowedFd::borrow_raw(HINTED_FDS as i32 + 7) };
-        policy.reads_block(high);
-        assert_eq!(policy.read_route(high), Route::Direct);
+        policy.read_verdict(high, ReadRoute::Pipe);
+        assert_eq!(policy.read_route(high), ReadRoute::Probe);
     }
 
     /// Pipes and other non-regular files keep the direct route, uncounted
@@ -465,7 +513,7 @@ mod test {
     fn only_regular_files_are_routed() {
         let policy = Arc::new(Policy::default());
         let (read, write) = nix::unistd::pipe().unwrap();
-        assert_eq!(policy.read_route(read.as_fd()), Route::Direct);
+        assert_eq!(policy.read_route(read.as_fd()), ReadRoute::Probe);
         let (route, in_flight) = policy.write_route(write.as_fd(), 4096);
         assert_eq!((route, in_flight.is_none()), (Route::Direct, true));
     }
