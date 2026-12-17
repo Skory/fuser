@@ -13,8 +13,8 @@
 #           the record mode's profile
 #   lat     bpftrace timing of PID's threads, exact rather than sampled (the guest's
 #           cpu-clock samples land mostly in idle): per syscall number its count, total time
-#           and the part of it spent off CPU; time in user space between syscalls; and the
-#           same for the reader, fio (LABEL.lat)
+#           and the part of it spent off CPU; time in user space between syscalls; and with
+#           PROFILE_FIO=1 the same for the reader, fio (LABEL.lat)
 set -eu
 phase=$1 label=$2 pid=$3
 out=${PROFILE_OUT:-/var/out/profile}
@@ -47,7 +47,7 @@ start_bpf() {
 
 start_lat() {
   bpftrace -q -o "$out/$label.lat" -e "
-    tracepoint:raw_syscalls:sys_enter /pid == $pid || comm == \"fio\"/ {
+    tracepoint:raw_syscalls:sys_enter /pid == $pid || (${PROFILE_FIO:-0} && comm == \"fio\")/ {
       \$who = pid == $pid ? \"server\" : \"fio\";
       if (@left[tid]) { @user_ns[\$who] = sum(nsecs - @left[tid]); }
       @entered[tid] = nsecs; @nr[tid] = args.id;

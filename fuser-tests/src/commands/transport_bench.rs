@@ -1646,8 +1646,9 @@ mod tests {
         for rows in 1..=16 {
             for workloads in 1..=20 {
                 for w in 0..workloads {
-                    let mut seen: Vec<usize> =
-                        (0..rows as u32).map(|rep| order_row(rep, w, rows)).collect();
+                    let mut seen: Vec<usize> = (0..rows as u32)
+                        .map(|rep| order_row(rep, w, rows))
+                        .collect();
                     seen.sort_unstable();
                     assert_eq!(
                         seen,

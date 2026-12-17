@@ -10,7 +10,7 @@
 # DISK_GIB GiB, created sparse and, on btrfs, NOCOW) as ext4 or xfs in the guest, which sees it
 # as /dev/vda with the host page cache bypassed. Environment: REPS (5), CPUSET, MEM (5G),
 # VM_CACHE, VM_LOCK (a file to flock around each guest; ../vm.lock next to the worktree if it
-# exists), DISK, DISK_GIB (3), ROWS (the e6c runs'
+# exists), DISK, DISK_GIB (3), ROWS and TRANSPORTS (the e6c runs
 # --workloads), EXTRA_ARGS (more transport-bench arguments), EXTRA_ENV (more guest
 # environment, e.g. PROFILE_MODE=record for vm/guest/profile.sh).
 set -eu
@@ -55,8 +55,8 @@ spec() {
     meta) fs=tmpfs args="--suite meta --transports uring-entry,uring,uring-reg,uring-zc,libfuse-bufpool" ;;
     # The GCP rerun's rows: P1, P2, P5, P6, P8, P10 (1M direct and buffered), P3, P4
     decisive-ext4-warm) fs=ext4 args="--suite plan --transports $all6 --backing-cache warm" ;;
-    e6c-618-ext4-warm) fs=ext4 kernel=v6.18.68 args="--suite plan --transports $pre73 --backing-cache warm" ;;
-    e6c-739-ext4-warm) fs=ext4 args="--suite plan --transports $pre73,uring,libfuse-bufpool --backing-cache warm" ;;
+    e6c-618-ext4-warm) fs=ext4 kernel=v6.18.68 args="--suite plan --transports ${TRANSPORTS:-$pre73} --backing-cache warm" ;;
+    e6c-739-ext4-warm) fs=ext4 args="--suite plan --transports ${TRANSPORTS:-$pre73,uring,uring-reg,libfuse-bufpool} --backing-cache warm" ;;
     *) echo "bench-matrix: unknown run $1" >&2; exit 2 ;;
   esac
   case $1 in
