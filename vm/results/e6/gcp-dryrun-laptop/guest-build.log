@@ -1,0 +1,10 @@
+   Compiling fuser v0.19.0 (/work)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 13.43s
+   Compiling fuser v0.19.0 (/work)
+    Finished `release` profile [optimized] target(s) in 20.34s
+   Compiling fuser-tests v0.0.0 (/work/fuser-tests)
+    Finished `release` profile [optimized] target(s) in 11.56s
+   Compiling fuser v0.19.0 (/work)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 15.46s
+test binaries:
+/work/target/vm/debug/deps/fuser-a81c26b3e3ac4154

@@ -1113,7 +1113,9 @@ pub trait Filesystem: Send + Sync + 'static {
     /// default `write_zero_copy` copies each WRITE's pages through a bounce file before calling
     /// [`write`](Self::write), which is slower than a copied WRITE (0.4x at 4 KiB). Even with
     /// `write_to`, a backing file whose buffered writes io_uring cannot do inline (ext4, tmpfs:
-    /// see `fuser::uring::buffered_writes_stay_inline`) gains only on large writes.
+    /// see `fuser::uring::buffered_writes_stay_inline`) gains only on large writes, and several
+    /// writers to one backing file lose 3-17% against pools on any filesystem, since
+    /// their writes contend for the inode lock and are punted to io-wq.
     /// The default is false: writable files have the flag dropped, and their WRITEs are copied.
     ///
     /// The flag belongs to the open file, not to each request, so a filesystem that returns

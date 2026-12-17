@@ -9,8 +9,10 @@ name=$1 out=$2
 ncpu=$(nproc)
 # The container and then its cgroup appear a moment after docker run starts
 i=0
+# systemd's cgroup driver puts it at system.slice/docker-<id>.scope, cgroupfs at docker/<id>
 until id=$(docker inspect -f '{{.Id}}' "$name" 2>/dev/null) &&
-    cg=/sys/fs/cgroup/system.slice/docker-$id.scope/cpu.stat && [ -r "$cg" ]; do
+    cg=$(for d in "/sys/fs/cgroup/system.slice/docker-$id.scope" "/sys/fs/cgroup/docker/$id"; do
+      [ -r "$d/cpu.stat" ] && echo "$d/cpu.stat" && break; done) && [ -n "$cg" ]; do
   i=$((i + 1)); [ $i -lt 600 ] || { echo "host-load: no cgroup for $name" >&2; exit 1; }
   sleep 0.1
 done
@@ -29,11 +31,13 @@ while [ -r "$cg" ]; do
   pbusy=$busy ptotal=$total pusage=$usage pms=$ms
   sleep 1
   sample 2>/dev/null || break
+  # The cgroup can go away between the loop's test and the sample
+  [ -n "$usage" ] || break
   read -r load1 _ < /proc/loadavg
   awk -v ms="$ms" -v l="$load1" -v db=$((busy - pbusy)) -v dt=$((total - ptotal)) \
       -v du=$((usage - pusage)) -v dms=$((ms - pms)) -v n="$ncpu" 'BEGIN {
     if (dt <= 0 || dms <= 0) exit
     b = 100 * db / dt; c = 100 * du / (dms * 1000 * n); o = b - c; if (o < 0) o = 0
     printf "%d\t%s\t%.1f\t%.1f\n", ms, l, b, o
-  }' >> "$out"
+  }' >> "$out" 2>/dev/null || break
 done

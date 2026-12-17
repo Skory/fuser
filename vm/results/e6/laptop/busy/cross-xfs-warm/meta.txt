@@ -1,0 +1,11 @@
+run: cross-xfs-warm
+date: 2026-12-17T12:24:58Z
+commit: ec09c3544e2ea807cf5d9601f6dff972a5f10ed3 (dirty)
+image: sha256:887e362c3ce4a7c813813cfecae0a5426f9c4c6c07e3a733473372421b6d1f3f
+layers: sha256:58628677031469611169d826b0a63318985648605b9b9a0a852a4dd3ef4c8302
+kernel: v7.3.9 (2 debs pinned)
+host: Linux 7.2.15-1-omarchy, 16 CPUs, 12th Gen Intel(R) Core(TM) i7-1260P
+cpuset: 0-7, guest: 4 vCPUs, 5G
+backing: xfs on vm/out/bench-disk.img (virtio-blk, cache=none)
+guest command: env BENCH_DISK=/dev/vda BENCH_FS=xfs /work/vm/guest/bench.sh --n-threads 4 --max-write 1048576 --reps 5 --suite crossover --transports uring,uring-zc --backing-cache warm
+exit: 0
