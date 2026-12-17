@@ -6352,6 +6352,31 @@ pub(crate) mod test {
         assert!(!is_mapped(base));
     }
 
+    /// A reply answers its own fetch only: the same entry with the same unique. Another entry
+    /// of the ring holding the same unique, the same entry's other fetch, and the same entry
+    /// and unique of another ring all answer something else
+    #[test]
+    fn same_fetch_needs_the_ring_the_entry_and_the_unique() {
+        let ring = fake_ring(2, true);
+        let other_ring = fake_ring(2, true);
+        let a = fake_dispatched(&ring, 0, 7);
+        let commit = |ring: &Arc<Ring>, idx: u32, commit_id: u64| RingCommit {
+            ring: Arc::clone(ring),
+            idx,
+            commit_id,
+            payload: ring.entries[idx as usize].own,
+            zero_copy: None,
+        };
+        assert!(a.same_fetch(&commit(&ring, 0, 7)));
+        assert!(!a.same_fetch(&commit(&ring, 1, 7)), "another entry");
+        assert!(!a.same_fetch(&commit(&ring, 0, 8)), "another fetch");
+        assert!(!a.same_fetch(&commit(&other_ring, 0, 7)), "another ring");
+        let b = commit(&ring, 1, 7);
+        assert!(!b.same_fetch(&a), "another entry");
+        *ring.entries[0].state.lock() = EntryState::Dead;
+        ring.live.lock().outstanding = 0;
+    }
+
     #[test]
     fn write_errno_and_hand_off_then_duplicate_commit_errno() {
         let ring = fake_ring(1, true);
