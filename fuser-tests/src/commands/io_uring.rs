@@ -13,6 +13,7 @@ use tokio::process::Command;
 use crate::ansi::green;
 use crate::canonical_temp_dir::CanonicalTempDir;
 use crate::cargo::cargo_build_example;
+use crate::commands::simple::concurrent_creates;
 use crate::features::Feature;
 use crate::fusermount::Fusermount;
 use crate::mount_util::wait_for_fuse_mount;
@@ -84,7 +85,9 @@ pub(crate) async fn run_io_uring_tests() -> anyhow::Result<()> {
 
     let simple_exe = cargo_build_example("simple", &[Feature::IoUring]).await?;
     concurrent_writers(&simple_exe, mode, &[]).await?;
+    concurrent_creates(&simple_exe, &["--io-uring"]).await?;
     if pools {
+        concurrent_creates(&simple_exe, &["--io-uring", "--no-io-uring-bufpool"]).await?;
         hello_read(&hello_exe, enable_uring, &[REGISTER], BUFPOOL).await?;
         concurrent_writers(&simple_exe, mode, &[REGISTER]).await?;
         // Below the first pool, and between one pool and all of them (finding 1 of verify-E3:
