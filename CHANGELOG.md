@@ -145,6 +145,13 @@ New features:
   `EIO`. Add `fuser::uring::buffered_writes_stay_inline(dir)`, which tells whether io_uring
   does buffered writes to a backing directory inline (xfs, btrfs) or through a worker thread
   (ext4, tmpfs), where zero-copied writes gain only when large
+* Add zero-copy to the async API. `ReadResponse::from_file(file, offset, len)` answers a read
+  from a file: on a zero-copied read the ring reads it straight into the reader's pages, as
+  `ReplyData::read_from` does, and elsewhere it is read into the reply. A filesystem that
+  returns true from the new `AsyncFilesystem::zero_copy_writes` gets zero-copied writes at the
+  new `AsyncFilesystem::write_zero_copy`, whose `ZeroCopyWriteData` responds with `write_to(file,
+  offset)` (a fixed write, no copy in userspace) or `copy_to_write()` (to `write`, the
+  default). Add the `async_zc_passthrough` example
 
 Bug fixes:
 * Export the argument type of `Filesystem::batch_forget()`, so that it can be implemented outside

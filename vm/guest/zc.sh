@@ -10,9 +10,13 @@
 # it must fall back to Bufpool with a warning and pass the same checks. Without the opt-in to
 # zero-copied writes (--no-zero-copy-writes) reads stay zero-copied and every write is copied. Fails on any
 # difference and on a WARNING or BUG in dmesg. ZC_RUNS limits the runs (all by default).
+# ZC_EXAMPLE=async_zc_passthrough runs the same checks on the AsyncFilesystem example, which
+# cannot count zero-copied reads: there a zero-copied read shows only as the absence of the
+# bounce warning that answering one from memory logs.
 set -u
 target=${TARGET:-/work/target/vm}
-zc=$target/debug/examples/zc_passthrough
+example=${ZC_EXAMPLE:-zc_passthrough}
+zc=$target/debug/examples/$example
 here=$(dirname "$0")
 work=/tmp/zc
 backing=$work/backing
@@ -88,6 +92,7 @@ run() {
   name=$1 user=$2 mode=$3; shift 3
   case " $* " in *" --bounce-writes "*) bounce=1 ;; *) bounce=0 ;; esac
   case " $* " in *" --no-zero-copy-writes "*) zcw=0 ;; *) zcw=1 ;; esac
+  case " $* " in *" --reply-data "*) data=1 ;; *) data=0 ;; esac
   echo "=== $name: $user, $*"
   : > "$log"; chmod a+w "$log"
   as_user "$user" env RUST_LOG=warn "$zc" --backing "$backing" "$@" "$mnt" >> "$log" 2>&1 &
@@ -113,13 +118,28 @@ run() {
   fio_write_verify "$user" 1M 0
   fio_write_verify "$user" 1M 1
   if [ "$user" = root ]; then umount "$mnt"; else as_user "$user" fusermount3 -u "$mnt"; fi
-  wait $pid || fail "$name: zc_passthrough exited $?"
+  wait $pid || fail "$name: $example exited $?"
   cat "$log"
   grep -q "io_uring mode $mode " "$log" || fail "$name: not in mode $mode"
-  counts=$(sed -n 's/^zc_passthrough: \([0-9]*\) reads, \([0-9]*\) zero-copied; \([0-9]*\) writes, \([0-9]*\) zero-copied$/\1 \2 \3 \4/p' "$log")
+  if [ "$example" = zc_passthrough ]; then
+    counts=$(sed -n 's/^zc_passthrough: \([0-9]*\) reads, \([0-9]*\) zero-copied; \([0-9]*\) writes, \([0-9]*\) zero-copied$/\1 \2 \3 \4/p' "$log")
+  else
+    counts=$(sed -n "s/^$example: \\([0-9]*\\) reads; \\([0-9]*\\) writes, \\([0-9]*\\) zero-copied$/\\1 - \\2 \\3/p" "$log")
+  fi
   set -- $counts
   reads=${1:-0} zero=${2:-0} writes=${3:-0} zwrites=${4:-0}
-  if [ "$reads" -eq 0 ]; then fail "$name: no reads counted"; fi
+  if [ "$zero" = - ]; then
+    # Uncounted: a read answered from_file never bounces, so where reads arrive zero-copied
+    # (ZeroCopy, opted in) the bounce warning must be absent; --reply-data checks it appears
+    if [ "$mode" = ZeroCopy ] && [ "$zcw" = 1 ] && [ "$data" = 0 ] &&
+      grep -q "zero-copied read was answered with bytes" "$log"; then
+      fail "$name: a read answered from_file bounced"
+    fi
+    case $mode in ZeroCopy) zero=$reads ;; *) zero=0 ;; esac
+    uncounted=1
+  else
+    uncounted=0
+  fi
   # `writes` counts Filesystem::write calls: none when write_to takes every zero-copied write,
   # one per zero-copied write when they are bounced to it
   case $mode in
@@ -127,7 +147,7 @@ run() {
       if [ "$zcw" = 0 ]; then
         # Not opted in: writable opens lost the flag, so every write and the reads of files
         # open for writing were copied; read-only opens kept it
-        [ "$zero" -gt 0 ] && [ "$zero" -lt "$reads" ] ||
+        [ "$uncounted" = 1 ] || { [ "$zero" -gt 0 ] && [ "$zero" -lt "$reads" ]; } ||
           fail "$name: $zero of $reads reads zero-copied"
         [ "$zwrites" -eq 0 ] || fail "$name: $zwrites writes zero-copied without the opt-in"
         [ "$writes" -gt 0 ] || fail "$name: no writes"

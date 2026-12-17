@@ -5238,6 +5238,171 @@ pub(crate) mod uring_test {
         }
     }
 
+    /// An `AsyncFilesystem` answers ring requests from files as a `Filesystem` does: a READ
+    /// answered with `ReadResponse::from_file` queues the fixed read into the reader's pages
+    /// when zero-copied, and carries the file's bytes in the reply when copied; a zero-copied
+    /// WRITE answered with `ZeroCopyWriteData::write_to` queues the fixed write, an error
+    /// commits at once, and the default `write_zero_copy` queues the bounce for `write`
+    #[test]
+    fn async_filesystems_answer_ring_requests_from_files() {
+        use crate::asynchronous::AsyncAdapter;
+        use crate::asynchronous::AsyncFilesystem;
+        use crate::asynchronous::ReadResponse;
+        use crate::asynchronous::RequestContext;
+        use crate::asynchronous::ZeroCopyWriteData;
+        use crate::asynchronous::ZeroCopyWriteResponse;
+        use crate::uring::fetch::SplitRequest;
+        use crate::uring::ring::RingCommit;
+        use crate::uring::ring::test::entry_state;
+        use crate::uring::ring::test::fetched_header;
+        use crate::uring::ring::test::queued_op_file;
+        use crate::uring::ring::test::release;
+        use crate::uring::ring::test::reply_error;
+        use crate::uring::ring::test::reply_payload;
+        use crate::uring::ring::test::zero_copied_read_commit;
+        use crate::uring::ring::test::zero_copied_write_commit;
+        use crate::uring::ring::test::zero_copy_queue_commit;
+
+        const CONTENT: &[u8] = b"the bytes of the backing file";
+        struct Files {
+            file: Arc<File>,
+            refuse_writes: bool,
+        }
+        impl AsyncFilesystem for Files {
+            fn zero_copy_writes(&self) -> bool {
+                true
+            }
+            async fn read(
+                &self,
+                _: &RequestContext,
+                _: INodeNo,
+                _: FileHandle,
+                offset: u64,
+                size: u32,
+                _: crate::OpenFlags,
+                _: Option<crate::LockOwner>,
+            ) -> crate::asynchronous::Result<ReadResponse> {
+                Ok(ReadResponse::from_file(
+                    Arc::clone(&self.file),
+                    offset,
+                    size,
+                ))
+            }
+            async fn write_zero_copy(
+                &self,
+                _: &RequestContext,
+                _: INodeNo,
+                _: FileHandle,
+                offset: u64,
+                data: ZeroCopyWriteData,
+                _: crate::WriteFlags,
+                _: crate::OpenFlags,
+                _: Option<crate::LockOwner>,
+            ) -> crate::asynchronous::Result<ZeroCopyWriteResponse> {
+                if self.refuse_writes {
+                    return Err(Errno::EROFS);
+                }
+                Ok(data.write_to(Arc::clone(&self.file), offset))
+            }
+        }
+        struct Defaults;
+        impl AsyncFilesystem for Defaults {}
+
+        let files = |refuse_writes| {
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(CONTENT).unwrap();
+            let fs = AsyncAdapter::new(Files {
+                file: Arc::new(file),
+                refuse_writes,
+            });
+            assert!(
+                fs.zero_copy_writes(),
+                "the adapter asks as its filesystem does"
+            );
+            unconnected_event_loop(fs)
+        };
+        // With tokio the method runs as a task, and answers after `handle_fetch` returns
+        fn answered(commit: &RingCommit) -> &'static str {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let state = entry_state(commit);
+                if !matches!(state, "Dispatching" | "Dispatched" | "Committing")
+                    || Instant::now() > deadline
+                {
+                    return state;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        fn fetch<FS: Filesystem>(
+            se: &SessionEventLoop<FS>,
+            commit: &RingCommit,
+            zero_copy_write: Option<u32>,
+        ) -> &'static str {
+            let header = fetched_header(commit);
+            let request = SplitRequest {
+                in_out: &header.in_out,
+                op_in: &header.op_in,
+                payload: &[],
+                zero_copy_write,
+            };
+            se.handle_fetch(commit.clone(), request);
+            answered(commit)
+        }
+        // fuse_read_in: fh, offset, size, read_flags, lock_owner, flags, padding
+        let read_in = |offset: u64, size: u32| {
+            let mut op_in = [0u8; 40];
+            op_in[8..16].copy_from_slice(&offset.to_ne_bytes());
+            op_in[16..20].copy_from_slice(&size.to_ne_bytes());
+            op_in
+        };
+
+        let commit = zero_copied_read_commit(7, &read_in(4, 100), 100);
+        assert_eq!(
+            fetch(&files(false), &commit, None),
+            "IoQueued",
+            "zero-copied read"
+        );
+        assert_eq!(queued_op_file(&commit), "File");
+        release(&commit);
+
+        let commit =
+            zero_copy_queue_commit(7, abi::fuse_opcode::FUSE_READ as u32, &read_in(4, 100));
+        assert_eq!(
+            fetch(&files(false), &commit, None),
+            "Pending",
+            "copied read"
+        );
+        assert_eq!(reply_payload(&commit, CONTENT.len() - 4), CONTENT[4..]);
+        release(&commit);
+
+        let commit = zero_copied_write_commit(7, 4096, 3000);
+        assert_eq!(
+            fetch(&files(false), &commit, Some(3000)),
+            "IoQueued",
+            "write_to"
+        );
+        assert_eq!(queued_op_file(&commit), "File");
+        release(&commit);
+
+        let commit = zero_copied_write_commit(7, 4096, 3000);
+        assert_eq!(
+            fetch(&files(true), &commit, Some(3000)),
+            "Pending",
+            "an error"
+        );
+        assert_eq!(reply_error(&commit), -libc::EROFS);
+        release(&commit);
+
+        let defaults = AsyncAdapter::new(Defaults);
+        assert!(!defaults.zero_copy_writes());
+        let commit = zero_copied_write_commit(7, 4096, 3000);
+        let state = fetch(&unconnected_event_loop(defaults), &commit, Some(3000));
+        assert_eq!(state, "IoQueued", "the default bounces the pages for write");
+        assert_eq!(queued_op_file(&commit), "Bounce");
+        release(&commit);
+    }
+
     /// An event loop of a session that is not connected to a kernel, for requests that tests
     /// hand to `handle_fetch` from made-up ring commits
     fn unconnected_event_loop<FS: Filesystem>(fs: FS) -> SessionEventLoop<FS> {

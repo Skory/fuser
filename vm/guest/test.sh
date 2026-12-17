@@ -43,6 +43,8 @@ fi
 # Zero-copy reads and writes need the same kernel
 if [ "$pools" = Bufpool ]; then
   step "zero-copy reads and writes (zc_passthrough)" /work/vm/guest/zc.sh
+  step "zero-copy reads and writes (async_zc_passthrough)" \
+    env ZC_EXAMPLE=async_zc_passthrough /work/vm/guest/zc.sh
 fi
 if [ "${PJDFS:-1}" != 0 ]; then
   step "pjdfstest over io_uring ($pools)" env PJDFS_MODE="$pools" /work/vm/guest/pjdfs.sh

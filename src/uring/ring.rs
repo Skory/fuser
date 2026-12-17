@@ -3097,6 +3097,28 @@ pub(crate) mod test {
         }
     }
 
+    /// As `zero_copy_queue_commit`, for a READ of `op_in` whose reader's `len` bytes of pages
+    /// the kernel registered: the fetch is zero-copied
+    pub(crate) fn zero_copied_read_commit(unique: u64, op_in: &[u8], len: u32) -> RingCommit {
+        RingCommit {
+            payload: PayloadBuf::NONE,
+            zero_copy: Some(ZeroCopied::Read(ZeroCopyRead { len })),
+            ..zero_copy_queue_commit(unique, fuse_opcode::FUSE_READ as u32, op_in)
+        }
+    }
+
+    /// Where the fixed operation queued on `commit`'s entry goes: `"File"` for the
+    /// filesystem's file, `"Bounce"` for the ring's bounce file
+    pub(crate) fn queued_op_file(commit: &RingCommit) -> &'static str {
+        match &*commit.entry().state.lock() {
+            EntryState::Io { op, .. } => match op.file {
+                OpFile::File(_) => "File",
+                OpFile::Bounce => "Bounce",
+            },
+            _ => panic!("no fixed operation is queued"),
+        }
+    }
+
     /// The first `len` bytes of the reply payload committed for `commit`
     pub(crate) fn reply_payload(commit: &RingCommit, len: usize) -> Vec<u8> {
         assert_eq!(
