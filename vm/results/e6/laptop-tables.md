@@ -804,3 +804,33 @@ Server CPU (median; s/GiB or us/op), and each transport's paired ratio to io_uri
 | write 256k direct x1 | 0.200 | 0.190 | 0.79 (4/5) |
 | write 512k direct x1 | 0.260 | 0.170 | 0.74 (5/5) |
 | write 1M direct x1 | 0.200 | 0.140 | 0.70 (5/5) |
+
+## After the merge of master (0.20.0)
+
+### merge-check-ext4-warm
+
+- commit: 19195dd79e96ace83b739a07f7340959effa4bdd (dirty)
+- image: sha256:fcc92766f16b1192a84fc0c8df46413d7bd9b14db53e4837d000c3ebf3928804
+- backing: ext4 on vm/out/bench-disk.img (virtio-blk, cache=none)
+- guest command: env BENCH_DISK=/dev/vda BENCH_FS=ext4 /work/vm/guest/bench.sh --n-threads 4 --max-write 1048576 --reps 5 --suite plan --transports uring-entry,uring,uring-reg,uring-zc,libfuse-bufpool --backing-cache warm --workloads "read 1M direct x1,write 1M direct x1,read 4k direct x1,randread,stat (lookup+getattr) x1,pread 4k x1"
+- host load outside the VM (host other %, per run): median 1.6, 90th percentile 5.9, max 22.5
+
+| workload | io_uring entry | io_uring | io_uring reg | io_uring zc | libfuse bufpool | io_uring / io_uring entry | io_uring reg / io_uring entry | io_uring zc / io_uring entry | libfuse bufpool / io_uring entry |
+|---|---|---|---|---|---|---|---|---|---|
+| read 4k direct x1 (MB/s) | 744 | 749 | 750 | 713 | 787 | 1.01 (4/5) | 0.96 (1/5) | 0.96 (2/5) | 1.09 (5/5) |
+| read 1M direct x1 (MB/s) | 5622 | 5804 | 6032 | 10737 | 6587 | 1.04 (4/5) | 1.07 (5/5) | 1.95 (5/5, disjoint) | 1.20 (5/5) |
+| write 1M direct x1 (MB/s) | 5681 | 5478 | 5999 | 6628 | 6066 | 0.97 (2/5) | 1.10 (4/5) | 1.20 (4/5) | 1.06 (4/5) |
+| randread 4k direct QD1 (ops/s) | 174066 | 169892 | 174646 | 145555 | 183832 | 0.98 (2/5) | 1.02 (3/5) | 0.90 (1/5) | 1.12 (4/5) |
+| stat (lookup+getattr) x1 (ops/s) | 123097 | 122823 | 125439 | 115624 | 84179 | 0.97 (1/5) | 0.99 (1/5) | 0.95 (1/5) | 0.66 (0/5, disjoint) |
+| pread 4k x1 (ops/s) | 145311 | 145073 | 138214 | 141127 | 153019 | 1.02 (4/5) | 1.01 (3/5) | 0.97 (2/5) | 1.08 (5/5) |
+
+Server CPU (median; s/GiB or us/op), and each transport's paired ratio to io_uring entry (wins = less CPU):
+
+| workload | io_uring entry | io_uring | io_uring reg | io_uring zc | libfuse bufpool | io_uring / io_uring entry | io_uring reg / io_uring entry | io_uring zc / io_uring entry | libfuse bufpool / io_uring entry |
+|---|---|---|---|---|---|---|---|---|---|
+| read 4k direct x1 | 0.840 | 0.840 | 0.820 | 0.900 | 0.740 | 1.00 (2/5) | 1.01 (2/5) | 1.06 (2/5) | 0.86 (5/5) |
+| read 1M direct x1 | 0.180 | 0.160 | 0.150 | 0.080 | 0.150 | 0.94 (3/5) | 0.94 (5/5) | 0.44 (5/5, disjoint) | 0.81 (5/5) |
+| write 1M direct x1 | 0.160 | 0.170 | 0.150 | 0.130 | 0.150 | 1.06 (1/5) | 0.94 (3/5) | 0.80 (5/5) | 0.94 (3/5) |
+| randread 4k direct QD1 | 3.281 | 3.395 | 3.204 | 4.005 | 2.937 | 1.02 (2/5) | 0.97 (4/5) | 1.13 (0/5) | 0.84 (4/5) |
+| stat (lookup+getattr) x1 | 4.600 | 4.700 | 4.600 | 5.000 | 7.100 | 1.02 (1/5) | 0.98 (3/5) | 1.04 (1/5) | 1.58 (0/5, disjoint) |
+| pread 4k x1 | 3.800 | 3.800 | 3.800 | 4.000 | 3.200 | 0.97 (3/5) | 1.00 (2/5) | 1.05 (1/5) | 0.84 (5/5) |

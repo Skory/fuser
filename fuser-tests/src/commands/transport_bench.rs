@@ -854,7 +854,8 @@ fn williams_orders(n: usize) -> Vec<Vec<usize>> {
 /// The order of the targets for workload `w` in repetition `rep`: each workload walks the rows
 /// of the square over its repetitions, starting at a different row than its neighbour, so over
 /// `orders.len()` repetitions every workload has every target in every position equally often,
-/// whatever the number of workloads.
+/// whatever the number of workloads. With fewer repetitions than rows (an odd target count
+/// doubles the rows: 7 targets take 14) the balance is only partial.
 fn run_order(orders: &[Vec<usize>], rep: u32, w: usize) -> &[usize] {
     &orders[(rep as usize + w) % orders.len()]
 }

@@ -31,6 +31,7 @@ cold_rows="read 1M direct x1,read 1M direct x4,read 1M buffered x1,read 128k dir
 cold_rows="$cold_rows,read 128k buffered x1,read 4k direct x1,randread"
 p9_rows="read 1M direct x1,read 1M direct x4,read 128k direct x1,read 4k direct x1"
 decisive_rows="read 1M direct,write 1M direct,read 1M buffered,randread,stat,pread 4k"
+merge_rows="read 1M direct x1,write 1M direct x1,read 4k direct x1,randread,stat (lookup+getattr) x1,pread 4k x1"
 
 # spec RUN: sets fs (tmpfs, ext4 or xfs) and args (transport-bench arguments)
 spec() {
@@ -46,6 +47,9 @@ spec() {
     cross-xfs-warm) fs=xfs args="--suite crossover --transports uring,uring-zc --backing-cache warm" ;;
     cross-ext4-cold) fs=ext4 args="--suite crossover --transports uring,uring-zc --backing-cache cold" ;;
     cross-xfs-cold) fs=xfs args="--suite crossover --transports uring,uring-zc --backing-cache cold" ;;
+    # After a merge of master: a few rows of every fuser arm and libfuse, to compare with the
+    # runs taken before it
+    merge-check-ext4-warm) fs=ext4 args="--suite plan --transports uring-entry,uring,uring-reg,uring-zc,libfuse-bufpool --backing-cache warm" ;;
     # P9: the backing file opened O_DIRECT, so every read goes to the disk; 5 s per row, and
     # bench.sh measures the disk's own O_DIRECT read rate first (disk-rate.txt)
     p9-ext4) fs=ext4 args="--suite plan --transports uring-entry,uring,uring-zc --backing-direct --backing-cache cold --time-based 5" ;;
@@ -61,6 +65,7 @@ spec() {
     p9-*) args="$args --workloads \"$p9_rows\"" ;;
     cross-*-cold) args="$args --workloads \"read \"" ;;
     decisive-*) args="$args --workloads \"$decisive_rows\"" ;;
+    merge-check-*) args="$args --workloads \"$merge_rows\"" ;;
   esac
 }
 

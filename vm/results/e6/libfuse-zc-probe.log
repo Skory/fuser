@@ -1,4 +1,4 @@
-registered buffers: 36
+registered buffers: 0
 ok: small buffered read
 ok: 64M buffered read
 ok: 64M O_DIRECT read

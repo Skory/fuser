@@ -58,8 +58,8 @@ use crate::uring::ring::ring_sizes;
 /// The probe is one writer. Concurrent writers to one file punt even on xfs: its nonblocking
 /// write cannot take the inode lock while another writer holds it, so io_uring hands the write
 /// to io-wq. With four writers to one backing file, 99% of zero-copied 1 MiB writes were punted
-/// and they ran about 15% slower than with pools, on xfs and ext4 alike, for fuser and for the
-/// libfuse zero-copy draft. Zero-copied writes pay off for single-stream large writes.
+/// and they ran 3-17% slower than with pools across runs, on xfs and ext4 alike, for fuser and
+/// for the libfuse zero-copy draft. Zero-copied writes pay off for single-stream large writes.
 ///
 /// # Errors
 ///

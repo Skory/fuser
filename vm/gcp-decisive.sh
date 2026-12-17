@@ -11,7 +11,8 @@
 #
 # Environment:
 #   CPUSET      host CPUs for the guest's container; by default every CPU that shares no core
-#               with CPU 0 or 1 (lscpu), which stay with the host's other users; at least 4
+#               with CPU 0 or 1 (lscpu), which stay with the host's other users; empty for all
+#               CPUs; at least 4
 #   REPS        7
 #   JOBS        cargo jobs, 4
 #   IMAGE       fuser-uring-vm-e6: built and used under its own tag, so another user's
@@ -52,8 +53,11 @@ cpus_off_host_cores() {
 docker info > /dev/null 2>&1 || die "cannot reach Docker as $(id -un)"
 ncpu=$(nproc)
 [ "$ncpu" -ge 8 ] || die "needs 8 CPUs, has $ncpu"
+if [ "${CPUSET+set}" = set ] && [ -z "$CPUSET" ]; then
+  CPUSET=0-$((ncpu - 1))
+fi
 CPUSET=${CPUSET-$(cpus_off_host_cores)}
-[ -n "$CPUSET" ] || die "no CPU shares no core with CPUs 0-1; set CPUSET"
+[ -n "$CPUSET" ] || die "every CPU shares a core with CPU 0 or 1; set CPUSET (empty for all CPUs)"
 n_set=$(echo "$CPUSET" | awk -F, '{ n = 0; for (i = 1; i <= NF; i++) { split($i, r, "-"); n += (r[2] == "" ? 1 : r[2] - r[1] + 1) } print n }')
 [ "$n_set" -ge 4 ] || die "CPUSET $CPUSET has $n_set CPUs, the 4-vCPU guest needs 4"
 for c in $(echo "$CPUSET" | tr ',-' '  '); do
@@ -66,6 +70,9 @@ mem_gb=$(awk '/MemAvailable/ { print int($2 / 1048576) }' /proc/meminfo)
 # The guest takes 5 GB (bench-matrix.sh MEM)
 [ "$mem_gb" -ge 6 ] || die "needs 6 GB of available memory, has $mem_gb GB"
 mkdir -p "$out"
+# The 3 GiB disk image lives in the checkout; it goes away however the script ends
+trap 'rm -f "$root/vm/out/bench-disk.img"' EXIT
+trap 'exit 130' INT TERM
 
 {
   echo "host: $(uname -sr), $ncpu CPUs, $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | sed 's/^ //')"
@@ -92,7 +99,11 @@ say "checking the kernel and the transports"
 ${VM_LOCK:+flock "$VM_LOCK"} vm/vm.sh /work/vm/guest/probe.sh > "$out/probe.log" 2>&1 || die "the 7.3.9 guest did not boot, see $out/probe.log"
 grep -q 'enable_uring=Y' "$out/probe.log" || die "the guest has no FUSE-over-io_uring, see $out/probe.log"
 ${VM_LOCK:+flock "$VM_LOCK"} vm/vm.sh /work/vm/guest/libfuse_zc_probe.sh > "$out/libfuse-zc-probe.log" 2>&1 || true
-grep -q "FAIL" "$out/libfuse-zc-probe.log" && die "the libfuse zero-copy draft returns wrong bytes, see $out/libfuse-zc-probe.log"
+# All four byte checks pass and the server exits 0 at unmount (an abort there was the draft's
+# second bug); anything else, including a guest that never ran the probe, stops here
+[ "$(grep -c '^ok: ' "$out/libfuse-zc-probe.log")" -eq 4 ] &&
+  grep -q '^server exit status: 0$' "$out/libfuse-zc-probe.log" ||
+  die "the libfuse zero-copy draft failed its probe, see $out/libfuse-zc-probe.log"
 
 # Waits until load1 has stayed under quiet_load for quiet_secs, or quiet_wait has passed; the
 # outcome goes to quiet.log, and a run that went ahead without quiet to not-quiet.txt

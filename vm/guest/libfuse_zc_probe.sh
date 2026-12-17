@@ -11,7 +11,8 @@ src=/dev/shm/lzc-src mnt=/tmp/lzc-mnt
 mkdir -p "$src" "$mnt"
 head -c 3000 /dev/urandom > "$src/small"
 dd if=/dev/urandom of="$src/big" bs=1M count=64 status=none
-$P --foreground --nocache --nopassthrough --backing-buffered --max-write=1048576 \
+# timeout: a hung server must not hold the guest (and a caller's VM_LOCK)
+timeout 120 $P --foreground --nocache --nopassthrough --backing-buffered --max-write=1048576 \
   -o io_uring -o io_uring_zero_copy -o io_uring_q_depth=8 "$src" "$mnt" > /tmp/lzc.log 2>&1 &
 pid=$!
 i=0
