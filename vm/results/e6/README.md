@@ -379,8 +379,19 @@ rows are the rotation-fixed reruns; the cold rows were balanced already.
   or any path.
 - **Output:** `OUT/` (`host.txt`, `image.txt`, `quiet.log`, the probes, one directory per run,
   `tables.md`) and `OUT.tar.gz`.
-- **Duration:** about 30-40 minutes of runs (`decisive-ext4-warm`'s O_DIRECT rows now take 5 s
-  each), plus 10-20 minutes of builds on a host without the image.
+- **Duration:** about an hour of runs at REPS=7, since `decisive-ext4-warm`'s O_DIRECT rows now
+  take 5 s each. Add 10-20 minutes of builds on a host without the image.
+- **Tested end to end** on the laptop at b5754657, with REPS=1 and the quiet threshold off. It
+  took 10 minutes of runs and covered:
+  - the default CPU set from `lscpu`;
+  - the run-specific image tag;
+  - the bench-only build;
+  - the libfuse draft probe (4 of 4 checks ok);
+  - disk rates and the quiet line in `tables.md`;
+  - 5.4 s O_DIRECT rows;
+  - `libfuse-zc` in the decisive run.
+
+  Its output was not kept.
 - **Rows:** `decisive-ext4-warm` is the plan suite filtered to
   `read 1M direct, write 1M direct, read 1M buffered, randread, stat, pread 4k` on all seven
   arms (P1-P6, P8, P10, and `zc` against `libfuse-zc`). `p9-ext4` covers P9 and `meta` covers
