@@ -1,8 +1,12 @@
 //! FUSE userspace library implementation
 //!
 //! This is an improved rewrite of the FUSE userspace library (lowlevel interface) to fully take
-//! advantage of Rust's architecture. The only thing we rely on in the real libfuse are mount
-//! and unmount calls which are needed to establish a fd to talk to the kernel driver.
+//! advantage of Rust's architecture. libfuse is used at most to mount and unmount, which
+//! connects to the kernel driver: optionally on Linux and the BSDs, with the `libfuse` feature,
+//! and not at all on macOS.
+//!
+//! A filesystem implements [`Filesystem`]. To write its methods as `async fn`, it implements
+//! [`asynchronous::AsyncFilesystem`] instead: see the [`asynchronous`] module.
 
 #![warn(
     missing_docs,
@@ -22,8 +26,6 @@ use std::time::Duration;
 use std::time::SystemTime;
 
 use log::warn;
-#[cfg(target_os = "macos")]
-pub use reply::ReplyXTimes;
 #[cfg(feature = "serializable")]
 use serde::Deserialize;
 #[cfg(feature = "serializable")]
@@ -31,7 +33,8 @@ use serde::Serialize;
 
 pub use crate::access_flags::AccessFlags;
 pub use crate::bsd_file_flags::BsdFileFlags;
-use crate::forget_one::ForgetOne;
+pub use crate::fallocate_flags::FallocateFlags;
+pub use crate::forget::Forget;
 pub use crate::ll::Errno;
 pub use crate::ll::Generation;
 pub use crate::ll::RequestId;
@@ -49,9 +52,11 @@ pub use crate::ll::request::FileHandle;
 pub use crate::ll::request::INodeNo;
 pub use crate::ll::request::LockOwner;
 pub use crate::ll::request::Version;
+pub use crate::lock_type::LockType;
 pub use crate::mnt::mount_options::Config;
 pub use crate::mnt::mount_options::IoUringMode;
 pub use crate::mnt::mount_options::MountOption;
+pub use crate::mode::Mode;
 pub use crate::notify::Notifier;
 pub use crate::notify::PollHandle;
 pub use crate::notify::PollNotifier;
@@ -85,17 +90,21 @@ use crate::session::MIN_WRITE_SIZE;
 pub use crate::session::Session;
 pub use crate::session::SessionACL;
 pub use crate::session::SessionUnmounter;
+pub use crate::whence::Whence;
+pub use crate::xattr_flags::XattrFlags;
 
 mod access_flags;
+pub mod asynchronous;
 mod bsd_file_flags;
 mod channel;
 mod dev_fuse;
-/// Experimental APIs
-#[cfg(feature = "experimental")]
-pub mod experimental;
-mod forget_one;
+mod fallocate_flags;
+mod forget;
+mod interrupt;
 mod ll;
+mod lock_type;
 mod mnt;
+mod mode;
 mod notify;
 mod open_flags;
 mod passthrough;
@@ -109,29 +118,33 @@ mod session;
 mod time;
 #[cfg(all(feature = "io-uring", target_os = "linux"))]
 pub mod uring;
+mod whence;
+mod xattr_flags;
 
 /// We generally support async reads
 #[cfg(not(target_os = "macos"))]
 const INIT_FLAGS: InitFlags = InitFlags::FUSE_ASYNC_READ.union(InitFlags::FUSE_BIG_WRITES);
 // TODO: Add FUSE_EXPORT_SUPPORT
 
-/// On macOS, we additionally support case insensitiveness, volume renames, xtimes and the
-/// extended rename operations.
+/// On macOS, we additionally support volume renames and the extended rename operations. A
+/// filesystem that is case-insensitive requests `InitFlags::FUSE_CASE_INSENSITIVE` itself.
 ///
-/// `FUSE_RENAME_SWAP`/`FUSE_RENAME_EXCL` must always be requested: macFUSE only sends the
-/// extended `fuse_rename_in` layout that fuser parses once they have been negotiated.
+/// `FUSE_RENAME_SWAP`/`FUSE_RENAME_EXCL` are requested so that `renamex_np(2)` flags reach
+/// `rename()`.
 /// TODO: we should eventually let the filesystem implementation decide which flags to set
 #[cfg(target_os = "macos")]
 const INIT_FLAGS: InitFlags = InitFlags::FUSE_ASYNC_READ
-    .union(InitFlags::FUSE_CASE_INSENSITIVE)
     .union(InitFlags::FUSE_VOL_RENAME)
-    .union(InitFlags::FUSE_XTIMES)
     .union(InitFlags::FUSE_RENAME_SWAP)
     .union(InitFlags::FUSE_RENAME_EXCL);
-// TODO: Add FUSE_EXPORT_SUPPORT and FUSE_BIG_WRITES (requires ABI 7.10)
+// macFUSE offers neither FUSE_EXPORT_SUPPORT nor FUSE_BIG_WRITES; writes come in up to
+// `max_write` without the latter
 
+#[cfg_attr(target_os = "macos", expect(unused_variables))]
 fn default_init_flags(capabilities: InitFlags) -> InitFlags {
+    #[cfg_attr(target_os = "macos", expect(unused_mut))]
     let mut flags = INIT_FLAGS;
+    #[cfg(not(target_os = "macos"))]
     if capabilities.contains(InitFlags::FUSE_MAX_PAGES) {
         flags |= InitFlags::FUSE_MAX_PAGES;
     }
@@ -148,9 +161,15 @@ pub(crate) const FUSE_INVALID_UIDGID: u32 = u32::MAX;
 /// the kernel, an unimplemented capability fails silently rather than loudly, so
 /// [`KernelConfig::add_capabilities`] refuses them up front.
 ///
-/// Every bit named here is above 31, where macFUSE defines no capability of its own. The refused
-/// bits that do alias one live in `ALIASED_UNSUPPORTED_CAPABILITIES`, which is empty on macOS.
-const UNSUPPORTED_CAPABILITIES: InitFlags = ALIASED_UNSUPPORTED_CAPABILITIES
+/// macFUSE has none of these capabilities, so nothing is refused on macOS.
+#[cfg(not(target_os = "macos"))]
+const UNSUPPORTED_CAPABILITIES: InitFlags = InitFlags::empty()
+    // Marking a submount root needs FUSE_ATTR_SUBMOUNT in the flags field of fuse_attr, which
+    // fuser sends as padding. Only a transport with submounts (virtiofs) advertises this
+    .union(InitFlags::FUSE_SUBMOUNTS)
+    // Read from a fuse_init_out field fuser leaves zeroed, which makes the kernel refuse the
+    // connection unless that happens to match its DAX alignment. Advertised by virtiofs alone
+    .union(InitFlags::FUSE_MAP_ALIGNMENT)
     // The kernel appends a fuse_secctx_header extension after the name of a create, mkdir,
     // symlink or mknod request. fuser stops parsing at the name, so the security context is
     // dropped and the filesystem creates unlabeled files while believing it labels them
@@ -166,24 +185,9 @@ const UNSUPPORTED_CAPABILITIES: InitFlags = ALIASED_UNSUPPORTED_CAPABILITIES
     .union(InitFlags::FUSE_OVER_IO_URING)
     // Announces that the filesystem copes with requests the kernel resends. fuser cannot send
     // the FUSE_NOTIFY_RESEND notification that asks for a resend in the first place
-    .union(InitFlags::FUSE_HAS_RESEND)
-    // The timeout is carried by a request_timeout field of fuse_init_out that fuser declares as
-    // reserved and always sends as zero, which the kernel reads as "no timeout requested"
-    .union(InitFlags::FUSE_REQUEST_TIMEOUT);
-
-/// The refused capabilities that occupy a bit below 32, where macFUSE assigns a meaning of its
-/// own. On macOS these bits are `FUSE_ALLOCATE` and `FUSE_RENAME_EXCL` - the latter of which
-/// fuser requests itself - so nothing is refused there.
-#[cfg(not(target_os = "macos"))]
-const ALIASED_UNSUPPORTED_CAPABILITIES: InitFlags = InitFlags::empty()
-    // Marking a submount root needs FUSE_ATTR_SUBMOUNT in the flags field of fuse_attr, which
-    // fuser sends as padding. Only a transport with submounts (virtiofs) advertises this
-    .union(InitFlags::FUSE_SUBMOUNTS)
-    // Read from a fuse_init_out field fuser leaves zeroed, which makes the kernel refuse the
-    // connection unless that happens to match its DAX alignment. Advertised by virtiofs alone
-    .union(InitFlags::FUSE_MAP_ALIGNMENT);
+    .union(InitFlags::FUSE_HAS_RESEND);
 #[cfg(target_os = "macos")]
-const ALIASED_UNSUPPORTED_CAPABILITIES: InitFlags = InitFlags::empty();
+const UNSUPPORTED_CAPABILITIES: InitFlags = InitFlags::empty();
 
 /// Who a newly created inode belongs to.
 ///
@@ -400,11 +404,16 @@ pub struct KernelConfig {
     max_write: u32,
     time_gran: Duration,
     max_stack_depth: u32,
+    /// Seconds, 0 for none. Linux only
+    #[cfg_attr(target_os = "macos", expect(dead_code))]
+    request_timeout: u16,
     kernel_abi: Version,
     /// Whether the mount carries `MountOption::DefaultPermissions`, which
-    /// `InitFlags::FUSE_ALLOW_IDMAP` cannot be negotiated without
+    /// `InitFlags::FUSE_ALLOW_IDMAP` cannot be negotiated without. Linux only
+    #[cfg_attr(target_os = "macos", expect(dead_code))]
     default_permissions: bool,
     /// The session's ACL, for the same reason
+    #[cfg_attr(target_os = "macos", expect(dead_code))]
     acl: SessionACL,
     /// `max_pages` is capped at `max_write`'s pages (`fit_io_uring_pools`)
     #[cfg(all(feature = "io-uring", target_os = "linux"))]
@@ -431,6 +440,7 @@ impl KernelConfig {
             // 1ns means nano-second granularity.
             time_gran: Duration::new(0, 1),
             max_stack_depth: 0,
+            request_timeout: 0,
             kernel_abi,
             default_permissions,
             acl,
@@ -453,6 +463,7 @@ impl KernelConfig {
     /// anyone else's, so `SessionACL::Owner` and `SessionACL::RootAndOwner` could not be
     /// enforced; refusing is better than continuing to offer a restriction that has quietly
     /// stopped applying.
+    #[cfg(not(target_os = "macos"))]
     fn idmap_available(&self, also_adding: InitFlags) -> bool {
         // Requesting POSIX ACLs only counts if the kernel offers them, since a capability it
         // does not offer is dropped from the negotiated set and sets nothing
@@ -486,6 +497,47 @@ impl KernelConfig {
 
         let previous = self.max_stack_depth;
         self.max_stack_depth = value;
+        Ok(previous)
+    }
+
+    /// Set how long the kernel waits for an answer to any request before it gives up on the
+    /// filesystem. When a request goes unanswered for longer, the kernel aborts the connection:
+    /// every pending and later request fails, as if the filesystem had died, and the session
+    /// ends. [`Duration::ZERO`], the default, asks for no timeout.
+    ///
+    /// This needs `InitFlags::FUSE_REQUEST_TIMEOUT` from the kernel (Linux 6.14 and later),
+    /// and is negotiated when a non-zero timeout is set. The kernel works in whole seconds and
+    /// only checks for expired requests periodically (every 15 seconds on current kernels), so
+    /// it raises a shorter timeout to that interval, and an expired request may wait up to an
+    /// interval longer before the connection is aborted. The `fs.fuse.default_request_timeout`
+    /// and `fs.fuse.max_request_timeout` sysctls can also apply a timeout or cap this one.
+    ///
+    /// On success returns the previous value.
+    /// # Errors
+    /// Returns the nearest value which will succeed: [`Duration::ZERO`] if the kernel does not
+    /// support request timeouts, the next whole second for a fraction of a second, or the
+    /// largest timeout the kernel accepts (`u16::MAX` seconds).
+    #[cfg(not(target_os = "macos"))]
+    pub fn set_request_timeout(&mut self, value: Duration) -> Result<Duration, Duration> {
+        if value.is_zero() {
+            let previous = Duration::from_secs(self.request_timeout.into());
+            self.request_timeout = 0;
+            self.requested.remove(InitFlags::FUSE_REQUEST_TIMEOUT);
+            return Ok(previous);
+        }
+        if !self.capabilities.contains(InitFlags::FUSE_REQUEST_TIMEOUT) {
+            return Err(Duration::ZERO);
+        }
+        if value.subsec_nanos() != 0 {
+            return Err(Duration::from_secs(value.as_secs().saturating_add(1))
+                .min(Duration::from_secs(u16::MAX.into())));
+        }
+        let Ok(seconds) = u16::try_from(value.as_secs()) else {
+            return Err(Duration::from_secs(u16::MAX.into()));
+        };
+        let previous = Duration::from_secs(self.request_timeout.into());
+        self.request_timeout = seconds;
+        self.requested |= InitFlags::FUSE_REQUEST_TIMEOUT;
         Ok(previous)
     }
 
@@ -555,7 +607,10 @@ impl KernelConfig {
 
     /// Query kernel capabilities.
     pub fn capabilities(&self) -> InitFlags {
-        self.capabilities & !InitFlags::FUSE_INIT_EXT
+        #[cfg(not(target_os = "macos"))]
+        return self.capabilities & !InitFlags::FUSE_INIT_EXT;
+        #[cfg(target_os = "macos")]
+        return self.capabilities;
     }
 
     /// Kernel ABI version.
@@ -565,9 +620,9 @@ impl KernelConfig {
 
     /// Add a set of capabilities.
     ///
-    /// [`InitFlags::FUSE_ALLOW_IDMAP`] is accepted only where it can be honored: the session
+    /// `InitFlags::FUSE_ALLOW_IDMAP` is accepted only where it can be honored: the session
     /// must allow other users, and `default_permissions` must be in force, whether from
-    /// [`MountOption::DefaultPermissions`] or from negotiating [`InitFlags::FUSE_POSIX_ACL`].
+    /// [`MountOption::DefaultPermissions`] or from negotiating `InitFlags::FUSE_POSIX_ACL`.
     /// Relying on the latter means adding it in this call or an earlier one, since what has
     /// not been asked for yet cannot be counted on.
     ///
@@ -576,11 +631,14 @@ impl KernelConfig {
     /// honor, returns the bits of the capabilities that were refused. Nothing is added in that
     /// case, not even the capabilities that would have been accepted on their own.
     pub fn add_capabilities(&mut self, capabilities_to_add: InitFlags) -> Result<(), InitFlags> {
+        #[cfg(not(target_os = "macos"))]
         let conditional = if self.idmap_available(capabilities_to_add) {
             InitFlags::empty()
         } else {
             InitFlags::FUSE_ALLOW_IDMAP
         };
+        #[cfg(target_os = "macos")]
+        let conditional = InitFlags::empty();
         let refused =
             capabilities_to_add & (!self.capabilities | UNSUPPORTED_CAPABILITIES | conditional);
         if !refused.is_empty() {
@@ -697,8 +755,55 @@ pub trait Filesystem: Send + Sync + 'static {
     }
 
     /// Clean up filesystem.
-    /// Called on filesystem exit.
-    fn destroy(&mut self) {}
+    ///
+    /// Called exactly once, as in libfuse. On a `fuseblk` mount (one mounted with `blkdev`), the
+    /// kernel sends `FUSE_DESTROY` while unmounting and waits for the reply, which is sent once
+    /// this returns: `umount` completes, and the block device is released, only after that, so
+    /// writes made here reach the device first. Other mounts get no `FUSE_DESTROY`, and this is
+    /// called when the session ends, after the connection is gone.
+    ///
+    /// No other method runs while it does or after it: it waits for requests being handled on
+    /// other threads to return, and any the kernel still sends afterwards are answered with
+    /// `EIO` without reaching the filesystem. Interrupts still reach the requests it waits for,
+    /// so that one waiting to be interrupted can return. Replies a method sends later from
+    /// threads of its own are not waited for. It must not access the mountpoint, which is
+    /// being unmounted.
+    /// Cleanup that needs exclusive access to the filesystem can go in its `Drop`, which runs
+    /// once the session has let go of it.
+    fn destroy(&self) {}
+
+    /// Interrupt a request that is in progress.
+    ///
+    /// The kernel sends this when the process waiting on request `unique` was signalled.
+    /// The implementation should abort that request and reply to it, normally with `EINTR`;
+    /// the request still needs exactly one reply.
+    ///
+    /// This is called only for a request that has been passed to its handler and not yet
+    /// answered, as in libfuse: an interrupt that comes sooner is held until then. The handler
+    /// may still be running, though, and may not have recorded the request yet. This can be
+    /// called more than once for the same request: again once the handler returns, if the
+    /// interrupt came before then and the request is still unanswered, and again later when
+    /// asked. Return:
+    /// - `Ok(())` once the request is being aborted, or if it cannot be or was answered.
+    /// - `Err(EAGAIN)` if the request may be one that its handler has not recorded yet: this is
+    ///   called again a little later, waiting longer each time up to a second, for as long as
+    ///   the request is unanswered.
+    /// - `Err(ENOSYS)`, as the default does, if requests cannot be interrupted: this is not
+    ///   called again, and the kernel sends no more interrupts. Until this has answered
+    ///   otherwise, calls do not overlap, so that none comes after `ENOSYS`: an interrupt that
+    ///   comes during a call waits for it on a thread of fuser's own.
+    ///
+    /// Other errors are ignored. This may be called on a thread of fuser's own rather than a
+    /// session thread, and while [`destroy`](Self::destroy) waits for the requests being
+    /// handled, but never after it.
+    ///
+    /// Note: A handler blocked on the only session thread cannot see the interrupt; run slow
+    /// handlers on another thread or set [`Config::n_threads`](crate::Config::n_threads)
+    /// above 1.
+    fn interrupt(&self, _req: &Request, unique: RequestId) -> Result<(), Errno> {
+        warn!("[Not Implemented] interrupt(unique: {unique:?})");
+        Err(Errno::ENOSYS)
+    }
 
     /// Look up a directory entry by name and get its attributes.
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
@@ -717,9 +822,9 @@ pub trait Filesystem: Send + Sync + 'static {
 
     /// Like [`forget`](Self::forget), but take multiple forget requests at once for performance. The default
     /// implementation will fallback to `forget`.
-    fn batch_forget(&self, req: &Request, nodes: &[ForgetOne]) {
+    fn batch_forget(&self, req: &Request, nodes: &[Forget]) {
         for node in nodes {
-            self.forget(req, node.nodeid(), node.nlookup());
+            self.forget(req, node.ino(), node.nlookup());
         }
     }
 
@@ -764,12 +869,12 @@ pub trait Filesystem: Send + Sync + 'static {
     ///
     /// `kill_suid_gid` asks the filesystem to clear the suid and sgid bits of the file as part
     /// of this request, because the caller lacks `CAP_FSETID`. It is only ever set once
-    /// [`InitFlags::FUSE_HANDLE_KILLPRIV_V2`] has been negotiated, since the kernel otherwise
+    /// `InitFlags::FUSE_HANDLE_KILLPRIV_V2` has been negotiated, since the kernel otherwise
     /// clears them itself.
     ///
     /// Honoring it is necessary but not sufficient: that capability also makes clearing the
     /// `security.capability` xattr on every write, chown and truncate the filesystem's job,
-    /// and no argument reports that. See [`InitFlags::FUSE_HANDLE_KILLPRIV_V2`].
+    /// and no argument reports that. See `InitFlags::FUSE_HANDLE_KILLPRIV_V2`.
     fn setattr(
         &self,
         _req: &Request,
@@ -916,12 +1021,17 @@ pub trait Filesystem: Send + Sync + 'static {
     ///
     /// `kill_suid_gid` asks the filesystem to clear the suid and sgid bits of the file, because
     /// the open truncates it and the caller lacks `CAP_FSETID`. It is only ever set once
-    /// [`InitFlags::FUSE_HANDLE_KILLPRIV_V2`] has been negotiated, since the kernel otherwise
+    /// `InitFlags::FUSE_HANDLE_KILLPRIV_V2` has been negotiated, since the kernel otherwise
     /// clears them itself.
     ///
     /// Honoring it is necessary but not sufficient: that capability also makes clearing the
     /// `security.capability` xattr on every write, chown and truncate the filesystem's job,
-    /// and no argument reports that. See [`InitFlags::FUSE_HANDLE_KILLPRIV_V2`].
+    /// and no argument reports that. See `InitFlags::FUSE_HANDLE_KILLPRIV_V2`.
+    ///
+    /// Replying `ENOSYS` tells the kernel that opens need no answer: it stops sending them
+    /// and treats every later open as successful. Opens then reach neither the filesystem
+    /// nor the session's [`SessionACL`] check, so under [`SessionACL::RootAndOwner`] any user
+    /// can read file data the kernel has cached.
     fn open(
         &self,
         _req: &Request,
@@ -995,7 +1105,7 @@ pub trait Filesystem: Send + Sync + 'static {
     }
 
     /// Whether files open for writing keep
-    /// [`FopenFlags::FOPEN_IO_URING_ZERO_COPY`], so that their WRITEs arrive zero-copied at
+    /// `FopenFlags::FOPEN_IO_URING_ZERO_COPY`, so that their WRITEs arrive zero-copied at
     /// [`write_zero_copy`](Self::write_zero_copy). Asked on every open and create; files open
     /// read-only keep the flag either way, since zero-copied reads cost nothing extra.
     ///
@@ -1003,7 +1113,7 @@ pub trait Filesystem: Send + Sync + 'static {
     /// default `write_zero_copy` copies each WRITE's pages through a bounce file before calling
     /// [`write`](Self::write), which is slower than a copied WRITE (0.4x at 4 KiB). Even with
     /// `write_to`, a backing file whose buffered writes io_uring cannot do inline (ext4, tmpfs:
-    /// see [`uring::buffered_writes_stay_inline`]) gains only on large writes, and several
+    /// see `fuser::uring::buffered_writes_stay_inline`) gains only on large writes, and several
     /// writers to one backing file lose about 15% against pools on any filesystem, since
     /// their writes contend for the inode lock and are punted to io-wq.
     /// The default is false: writable files have the flag dropped, and their WRITEs are copied.
@@ -1017,7 +1127,7 @@ pub trait Filesystem: Send + Sync + 'static {
     }
 
     /// Write data that the kernel handed over zero-copied: a WRITE on a file whose open reply
-    /// set [`FopenFlags::FOPEN_IO_URING_ZERO_COPY`], in a session with zero-copy queues
+    /// set `FopenFlags::FOPEN_IO_URING_ZERO_COPY`, in a session with zero-copy queues
     /// (`Config::io_uring_zero_copy`). The writer's bytes are in the session's io_uring, so
     /// `data` cannot be read; [`ZeroCopyWrite::write_to`] writes them to a file with no copy in
     /// userspace. The other arguments are those of [`write`](Self::write).
@@ -1071,6 +1181,11 @@ pub trait Filesystem: Send + Sync + 'static {
     /// the release. fh will contain the value set by the open method, or will be undefined
     /// if the open method didn't set any value. flags will contain the same flags as for
     /// open.
+    ///
+    /// `lock_owner` is set when the kernel asks for the open file's
+    /// [`flock()`](Self::flock) locks to be released with it, which it does once
+    /// [`InitFlags::FUSE_FLOCK_LOCKS`] has been negotiated. A filesystem implementing
+    /// `flock()` should then release every lock held by `lock_owner`.
     fn release(
         &self,
         _req: &Request,
@@ -1106,6 +1221,9 @@ pub trait Filesystem: Send + Sync + 'static {
     /// anything in fh, though that makes it impossible to implement standard conforming
     /// directory stream operations in case the contents of the directory can change
     /// between opendir and releasedir.
+    ///
+    /// Replying `ENOSYS` makes the kernel stop sending opendir, as with
+    /// [`open()`](Self::open), so cached directory listings can then be read by any user.
     fn opendir(&self, _req: &Request, _ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
         reply.opened(FileHandle(0), FopenFlags::empty());
     }
@@ -1244,12 +1362,12 @@ pub trait Filesystem: Send + Sync + 'static {
     ///
     /// `kill_suid_gid` asks the filesystem to clear the suid and sgid bits of an existing file,
     /// because the open truncates it and the caller lacks `CAP_FSETID`. It is only ever set once
-    /// [`InitFlags::FUSE_HANDLE_KILLPRIV_V2`] has been negotiated, since the kernel otherwise
+    /// `InitFlags::FUSE_HANDLE_KILLPRIV_V2` has been negotiated, since the kernel otherwise
     /// clears them itself.
     ///
     /// Honoring it is necessary but not sufficient: that capability also makes clearing the
     /// `security.capability` xattr on every write, chown and truncate the filesystem's job,
-    /// and no argument reports that. See [`InitFlags::FUSE_HANDLE_KILLPRIV_V2`].
+    /// and no argument reports that. See `InitFlags::FUSE_HANDLE_KILLPRIV_V2`.
     fn create(
         &self,
         _req: &Request,
@@ -1296,6 +1414,9 @@ pub trait Filesystem: Send + Sync + 'static {
     /// used to fill in this field in `getlk()`. Note: if the locking methods are not
     /// implemented, the kernel will still allow file locking to work locally.
     /// Hence these are only interesting for network filesystems and similar.
+    ///
+    /// BSD `flock(2)` locks go to [`flock()`](Self::flock) instead, whose default implementation
+    /// forwards them here.
     fn setlk(
         &self,
         _req: &Request,
@@ -1314,6 +1435,52 @@ pub trait Filesystem: Send + Sync + 'static {
             start: {start}, end: {end}, typ: {typ}, pid: {pid}, sleep: {sleep})"
         );
         reply.error(Errno::ENOSYS);
+    }
+
+    /// Acquire, convert or release a BSD file lock, as `flock(2)` takes.
+    ///
+    /// The kernel sends these only once [`InitFlags::FUSE_FLOCK_LOCKS`] has been negotiated, and
+    /// otherwise handles `flock()` itself, locally. As with [`setlk()`](Self::setlk), this is only
+    /// worth implementing where locks must be seen beyond this machine, as on a network
+    /// filesystem.
+    ///
+    /// A `flock()` lock differs from a POSIX one. It always covers the whole file. It belongs to
+    /// the open file description that `lock_owner` identifies, so it is shared by duplicated and
+    /// inherited descriptors, and is not released when some other descriptor for the file is
+    /// closed. It is released by an `F_UNLCK` here, or when the last descriptor of that open
+    /// file is closed, which arrives as [`release()`](Self::release) with the same `lock_owner`.
+    /// On Linux the two kinds of lock do not conflict with each other.
+    ///
+    /// `typ` is `F_RDLCK` for a shared lock, `F_WRLCK` for an exclusive one, or `F_UNLCK`. A
+    /// lock already held by `lock_owner` is converted to the new type. With `sleep`, wait until
+    /// the lock can be taken; without it (`LOCK_NB`), reply `EWOULDBLOCK` if it cannot be taken
+    /// at once. `pid` is that of the calling process, and 0 for `F_UNLCK`.
+    ///
+    /// The default implementation forwards to [`setlk()`](Self::setlk) as a lock over the
+    /// whole file, which is how these requests reached a filesystem before this method existed.
+    fn flock(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        lock_owner: LockOwner,
+        typ: i32,
+        pid: u32,
+        sleep: bool,
+        reply: ReplyEmpty,
+    ) {
+        self.setlk(
+            req,
+            ino,
+            fh,
+            lock_owner,
+            0,
+            i64::MAX as u64,
+            typ,
+            pid,
+            sleep,
+            reply,
+        );
     }
 
     /// Map block index within file to block index within device.
@@ -1470,33 +1637,6 @@ pub trait Filesystem: Send + Sync + 'static {
         warn!("[Not Implemented] setvolname(name: {name:?})");
         reply.error(Errno::ENOSYS);
     }
-
-    /// macOS only (undocumented)
-    #[cfg(target_os = "macos")]
-    fn exchange(
-        &self,
-        _req: &Request,
-        parent: INodeNo,
-        name: &OsStr,
-        newparent: INodeNo,
-        newname: &OsStr,
-        options: u64,
-        reply: ReplyEmpty,
-    ) {
-        warn!(
-            "[Not Implemented] exchange(parent: {parent:#x?}, name: {name:?}, \
-            newparent: {newparent:#x?}, newname: {newname:?}, options: {options})"
-        );
-        reply.error(Errno::ENOSYS);
-    }
-
-    /// macOS only: Query extended times (`bkuptime` and `crtime`). Set `fuse_init_out.flags`
-    /// during init to `FUSE_XTIMES` to enable
-    #[cfg(target_os = "macos")]
-    fn getxtimes(&self, _req: &Request, ino: INodeNo, reply: ReplyXTimes) {
-        warn!("[Not Implemented] getxtimes(ino: {ino:#x?})");
-        reply.error(Errno::ENOSYS);
-    }
 }
 
 /// Mount the given filesystem to the given mountpoint. This function will
@@ -1534,6 +1674,238 @@ pub fn spawn_mount<'a, FS: Filesystem + Send + 'static + 'a, P: AsRef<Path>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_os = "macos"))]
+    fn request_timeout_config(capabilities: InitFlags) -> KernelConfig {
+        KernelConfig::new(
+            capabilities,
+            65536,
+            Version(7, 44),
+            false,
+            SessionACL::Owner,
+        )
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn set_request_timeout() {
+        let mut config = request_timeout_config(InitFlags::empty());
+        // A kernel without the capability can only be asked for no timeout
+        assert_eq!(
+            config.set_request_timeout(Duration::from_secs(5)),
+            Err(Duration::ZERO)
+        );
+        assert_eq!(
+            config.set_request_timeout(Duration::ZERO),
+            Ok(Duration::ZERO)
+        );
+
+        let mut config = request_timeout_config(InitFlags::FUSE_REQUEST_TIMEOUT);
+        assert!(!config.requested.contains(InitFlags::FUSE_REQUEST_TIMEOUT));
+        assert_eq!(
+            config.set_request_timeout(Duration::from_millis(1500)),
+            Err(Duration::from_secs(2))
+        );
+        assert_eq!(
+            config.set_request_timeout(Duration::from_secs(70_000)),
+            Err(Duration::from_secs(u16::MAX.into()))
+        );
+        assert_eq!(
+            config.set_request_timeout(Duration::from_secs(5)),
+            Ok(Duration::ZERO)
+        );
+        assert!(config.requested.contains(InitFlags::FUSE_REQUEST_TIMEOUT));
+        assert_eq!(
+            config.set_request_timeout(Duration::ZERO),
+            Ok(Duration::from_secs(5))
+        );
+        assert!(!config.requested.contains(InitFlags::FUSE_REQUEST_TIMEOUT));
+    }
+
+    /// The INIT reply carries the timeout, and the capability that tells the kernel to read it.
+    /// Not on macOS, where fuser speaks protocol 7.19, whose `fuse_init_out` has neither
+    /// `flags2` nor `request_timeout`
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn init_reply_carries_request_timeout() {
+        use crate::ll::reply::Response;
+
+        #[repr(C, align(8))]
+        struct Aligned([u8; 104]);
+        let mut request = Aligned([0; 104]);
+        request.0[0..4].copy_from_slice(&104u32.to_ne_bytes());
+        request.0[4..8].copy_from_slice(&26u32.to_ne_bytes()); // FUSE_INIT
+        request.0[40..44].copy_from_slice(&7u32.to_ne_bytes()); // major
+        request.0[44..48].copy_from_slice(&44u32.to_ne_bytes()); // minor
+        let offered = InitFlags::FUSE_INIT_EXT | InitFlags::FUSE_REQUEST_TIMEOUT;
+        request.0[52..56].copy_from_slice(&offered.pair().0.to_ne_bytes());
+        request.0[56..60].copy_from_slice(&offered.pair().1.to_ne_bytes());
+        let request = ll::AnyRequest::try_from(&request.0[..]).unwrap();
+        let ll::Operation::Init(init) = request.operation().unwrap() else {
+            panic!("not an INIT request");
+        };
+
+        let mut config = request_timeout_config(init.capabilities());
+        config.set_request_timeout(Duration::from_secs(30)).unwrap();
+        let reply = init.reply(&config).with_iovec(ll::RequestId(0), |iov| {
+            iov.iter()
+                .flat_map(|x| x.iter().copied())
+                .collect::<Vec<u8>>()
+        });
+        // The 16-byte fuse_out_header comes first; flags2 is at 32 and request_timeout at 40
+        // of fuse_init_out
+        let flags2 = u32::from_ne_bytes(reply[16 + 32..16 + 36].try_into().unwrap());
+        let timeout = u16::from_ne_bytes(reply[16 + 40..16 + 42].try_into().unwrap());
+        assert_ne!(flags2 & InitFlags::FUSE_REQUEST_TIMEOUT.pair().1, 0);
+        assert_eq!(timeout, 30);
+    }
+
+    /// An `i32` on Linux, but a `c_short` on macOS and the BSDs
+    #[allow(clippy::unnecessary_cast)]
+    const F_WRLCK: i32 = libc::F_WRLCK as i32;
+
+    /// What reached the filesystem: which method, the lock range, type, pid and sleep
+    type LockCall = (&'static str, u64, u64, i32, u32, bool);
+
+    /// Dispatches a SETLKW for the whole file, as `flock(2)` or a POSIX lock, to `fs`
+    fn dispatch_setlk<FS: Filesystem>(fs: FS, flock: bool) -> FS {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+        use std::sync::Arc;
+
+        #[repr(C, align(8))]
+        struct Aligned([u8; 88]);
+        let mut request = Aligned([0; 88]);
+        request.0[0..4].copy_from_slice(&88u32.to_ne_bytes());
+        request.0[4..8].copy_from_slice(&33u32.to_ne_bytes()); // FUSE_SETLKW
+        request.0[8..16].copy_from_slice(&2u64.to_ne_bytes()); // unique
+        request.0[16..24].copy_from_slice(&2u64.to_ne_bytes()); // nodeid
+        request.0[48..56].copy_from_slice(&9u64.to_ne_bytes()); // owner
+        request.0[64..72].copy_from_slice(&(i64::MAX as u64).to_ne_bytes()); // end
+        request.0[72..76].copy_from_slice(&F_WRLCK.to_ne_bytes()); // typ
+        request.0[76..80].copy_from_slice(&1234u32.to_ne_bytes()); // pid
+        if flock {
+            request.0[80..84].copy_from_slice(&ll::fuse_abi::consts::FUSE_LK_FLOCK.to_ne_bytes());
+        }
+
+        let (_kernel, device) = UnixStream::pair().unwrap();
+        let fs = Arc::new(session::FilesystemHolder::new(fs));
+        let ch = channel::Channel::new(Arc::new(dev_fuse::DevFuse::new(std::fs::File::from(
+            OwnedFd::from(device),
+        ))));
+        let se = session::SessionEventLoop {
+            thread_name: "test".to_string(),
+            in_flight: Arc::new(interrupt::InFlight::new([ch.sender()])),
+            index: 0,
+            ch,
+            filesystem: fs.clone(),
+            allowed: SessionACL::All,
+            session_owner: nix::unistd::Uid::from_raw(0),
+            negotiated: InitFlags::FUSE_FLOCK_LOCKS,
+            kernel_capabilities: InitFlags::FUSE_FLOCK_LOCKS,
+            kernel_abi: None,
+        };
+        request::RequestWithSender::new(
+            reply::ReplySender::Channel(se.ch.sender()),
+            &request.0,
+            se.negotiated,
+        )
+        .unwrap()
+        .dispatch(&se);
+        drop(se);
+        Arc::try_unwrap(fs).ok().unwrap().fs.take().unwrap()
+    }
+
+    #[derive(Default)]
+    struct LockRecorder(std::sync::Mutex<Vec<LockCall>>);
+
+    impl Filesystem for LockRecorder {
+        fn setlk(
+            &self,
+            _: &Request,
+            _: INodeNo,
+            _: FileHandle,
+            _: LockOwner,
+            start: u64,
+            end: u64,
+            typ: i32,
+            pid: u32,
+            sleep: bool,
+            reply: ReplyEmpty,
+        ) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(("setlk", start, end, typ, pid, sleep));
+            reply.ok();
+        }
+    }
+
+    /// Records flock() as well, so that it no longer reaches setlk() through the default
+    #[derive(Default)]
+    struct FlockRecorder(LockRecorder);
+
+    impl Filesystem for FlockRecorder {
+        fn setlk(
+            &self,
+            req: &Request,
+            ino: INodeNo,
+            fh: FileHandle,
+            owner: LockOwner,
+            start: u64,
+            end: u64,
+            typ: i32,
+            pid: u32,
+            sleep: bool,
+            reply: ReplyEmpty,
+        ) {
+            self.0
+                .setlk(req, ino, fh, owner, start, end, typ, pid, sleep, reply);
+        }
+        fn flock(
+            &self,
+            _: &Request,
+            _: INodeNo,
+            _: FileHandle,
+            _: LockOwner,
+            typ: i32,
+            pid: u32,
+            sleep: bool,
+            reply: ReplyEmpty,
+        ) {
+            self.0
+                .0
+                .lock()
+                .unwrap()
+                .push(("flock", 0, 0, typ, pid, sleep));
+            reply.ok();
+        }
+    }
+
+    #[test]
+    fn flock_requests_go_to_flock_and_posix_ones_to_setlk() {
+        let posix = dispatch_setlk(FlockRecorder::default(), false);
+        assert_eq!(
+            *posix.0.0.lock().unwrap(),
+            [("setlk", 0, i64::MAX as u64, F_WRLCK, 1234, true)]
+        );
+        let flock = dispatch_setlk(FlockRecorder::default(), true);
+        assert_eq!(
+            *flock.0.0.lock().unwrap(),
+            [("flock", 0, 0, F_WRLCK, 1234, true)]
+        );
+    }
+
+    /// A filesystem that does not implement flock() gets the request in setlk(), as it did
+    /// before flock() existed
+    #[test]
+    fn default_flock_forwards_to_setlk_over_the_whole_file() {
+        let fs = dispatch_setlk(LockRecorder::default(), true);
+        assert_eq!(
+            *fs.0.lock().unwrap(),
+            [("setlk", 0, i64::MAX as u64, F_WRLCK, 1234, true)]
+        );
+    }
 
     #[test]
     fn file_attr_from_metadata() {
@@ -1721,6 +2093,7 @@ mod tests {
     /// the connection without default_permissions and fuser cannot enforce an owner-only ACL
     /// once the caller's ids are withheld
     #[test]
+    #[cfg(not(target_os = "macos"))]
     fn add_capabilities_idmap_needs_default_permissions_and_allow_other() {
         let cases = [
             (true, SessionACL::All, true),
@@ -1758,6 +2131,7 @@ mod tests {
     /// requirement on its own - but only where the kernel offers it, since a capability it
     /// does not offer is dropped from the negotiated set and sets nothing
     #[test]
+    #[cfg(not(target_os = "macos"))]
     fn add_capabilities_idmap_accepts_posix_acl_for_default_permissions() {
         // Both in one call
         let mut config = KernelConfig::new(
@@ -1813,6 +2187,7 @@ mod tests {
 
     /// A kernel that does not offer it cannot have it forced on, whatever the mount looks like
     #[test]
+    #[cfg(not(target_os = "macos"))]
     fn add_capabilities_idmap_needs_the_kernel_to_offer_it() {
         let mut config = KernelConfig::new(
             InitFlags::all() & !InitFlags::FUSE_ALLOW_IDMAP,
@@ -1828,6 +2203,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_os = "macos"))]
     fn add_capabilities_refuses_unimplemented() {
         // A kernel advertising everything, so only fuser's own limits can refuse anything
         let mut config = KernelConfig::new(
@@ -1916,6 +2292,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_os = "macos"))]
     fn refused_capabilities_are_never_requested_by_default() {
         // Below bit 32 a capability aliases a macFUSE one, some of which fuser requests itself.
         // Refusing a bit fuser goes on to request would be incoherent, and on macOS would break
@@ -1923,7 +2300,24 @@ mod tests {
         assert!(UNSUPPORTED_CAPABILITIES.intersection(INIT_FLAGS).is_empty());
     }
 
+    /// A macOS filesystem is case-sensitive unless it asks otherwise (#749)
     #[test]
+    #[cfg(target_os = "macos")]
+    fn macos_defaults_are_case_sensitive() {
+        assert!(!default_init_flags(InitFlags::all()).contains(InitFlags::FUSE_CASE_INSENSITIVE));
+    }
+
+    /// Bit 22 is Linux's FUSE_MAX_PAGES but macFUSE's FUSE_PAYLOAD_BUF, which fuser does not
+    /// implement, so it is not requested on macOS however the kernel offers it (#751)
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn macos_defaults_do_not_request_linux_only_bits() {
+        let bit_22 = InitFlags::from_bits_retain(1 << 22);
+        assert!(!default_init_flags(bit_22).contains(bit_22));
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
     fn add_capabilities_refuses_all_or_nothing() {
         // Advertise everything except one capability fuser does implement
         let capabilities = InitFlags::all() - InitFlags::FUSE_POSIX_ACL;

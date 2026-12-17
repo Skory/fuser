@@ -651,7 +651,7 @@ mod test {
     fn a_failed_probe_releases_no_other_ring_with(register: bool) {
         // Its ring threads and log lines would otherwise show in the session tests' counts
         let _serial = crate::session::uring_test::serial();
-        let device = Arc::new(DevFuse(fs::File::open("/dev/zero").unwrap()));
+        let device = Arc::new(DevFuse::new(fs::File::open("/dev/zero").unwrap()));
         let mut set = match RingSet::new(
             device,
             false,
@@ -712,7 +712,7 @@ mod test {
     #[test]
     fn zero_copy_degrades_when_the_table_would_not_fit() {
         let _serial = crate::session::uring_test::serial();
-        let device = Arc::new(DevFuse(fs::File::open("/dev/zero").unwrap()));
+        let device = Arc::new(DevFuse::new(fs::File::open("/dev/zero").unwrap()));
         let queues = usize::from(possible_cpus().unwrap());
         // One ring of every queue: queues + queues x depth slots
         let depth = (IORING_MAX_REG_BUFFERS / queues) as u32;
@@ -750,7 +750,7 @@ mod test {
 
     #[test]
     fn oversized_depth_is_refused_up_front() {
-        let device = Arc::new(DevFuse(fs::File::open("/dev/zero").unwrap()));
+        let device = Arc::new(DevFuse::new(fs::File::open("/dev/zero").unwrap()));
         let queues = usize::from(possible_cpus().unwrap());
         let depth = (IORING_MAX_ENTRIES / queues + 1) as u32;
         let err = RingSet::new(device.clone(), true, 1, depth, 8192, None).unwrap_err();

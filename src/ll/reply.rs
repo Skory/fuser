@@ -60,6 +60,22 @@ impl Response for ResponseSlice<'_> {
     }
 }
 
+/// The most buffers one `writev` accepts
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) const MAX_IOVECS: usize = libc::UIO_MAXIOV as usize;
+/// The most buffers one `writev` accepts
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub(crate) const MAX_IOVECS: usize = libc::IOV_MAX as usize;
+
+/// A payload gathered from several buffers. With the header it must fit in [`MAX_IOVECS`]
+pub(crate) struct ResponseIoSlices<'a>(pub(crate) &'a [IoSlice<'a>]);
+
+impl<'a> Response for ResponseIoSlices<'a> {
+    fn payload(&self) -> &[IoSlice<'a>] {
+        self.0
+    }
+}
+
 pub(crate) struct ResponseEmpty;
 
 impl Response for ResponseEmpty {
@@ -115,20 +131,6 @@ impl ResponseStruct<abi::fuse_attr_out> {
             attr_valid_nsec: ttl.subsec_nanos(),
             dummy: 0,
             attr: attr.attr,
-        })
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl ResponseStruct<abi::fuse_getxtimes_out> {
-    pub(crate) fn new_xtimes(bkuptime: SystemTime, crtime: SystemTime) -> Self {
-        let (bkuptime_secs, bkuptime_nanos) = time_from_system_time(&bkuptime);
-        let (crtime_secs, crtime_nanos) = time_from_system_time(&crtime);
-        ResponseStruct(abi::fuse_getxtimes_out {
-            bkuptime: bkuptime_secs as u64,
-            crtime: crtime_secs as u64,
-            bkuptimensec: bkuptime_nanos,
-            crtimensec: crtime_nanos,
         })
     }
 }
@@ -202,7 +204,8 @@ impl ResponseStruct<abi::fuse_statfs_out> {
 
 impl ResponseStruct<abi::fuse_create_out> {
     pub(crate) fn new_create(
-        ttl: &Duration,
+        attr_ttl: Duration,
+        entry_ttl: Duration,
         attr: &Attr,
         generation: Generation,
         fh: FileHandle,
@@ -213,10 +216,10 @@ impl ResponseStruct<abi::fuse_create_out> {
             abi::fuse_entry_out {
                 nodeid: attr.attr.ino,
                 generation: generation.into(),
-                entry_valid: ttl.as_secs(),
-                attr_valid: ttl.as_secs(),
-                entry_valid_nsec: ttl.subsec_nanos(),
-                attr_valid_nsec: ttl.subsec_nanos(),
+                entry_valid: entry_ttl.as_secs(),
+                attr_valid: attr_ttl.as_secs(),
+                entry_valid_nsec: entry_ttl.subsec_nanos(),
+                attr_valid_nsec: attr_ttl.subsec_nanos(),
                 attr: attr.attr,
             },
             abi::fuse_open_out {
@@ -791,22 +794,6 @@ mod test {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
-    fn reply_xtimes() {
-        let expected = vec![
-            0x28, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
-            0x00, 0x00, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x12, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00,
-        ];
-        let time = UNIX_EPOCH + Duration::new(0x1234, 0x5678);
-        let r = ResponseStruct::new_xtimes(time, time);
-        assert_eq!(
-            r.with_iovec(RequestId(0xdeadbeef), ioslice_to_vec),
-            expected
-        );
-    }
-
-    #[test]
     fn reply_open() {
         let expected = vec![
             0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
@@ -911,7 +898,8 @@ mod test {
             blksize: 0xdd,
         };
         let r = ResponseStruct::new_create(
-            &ttl,
+            ttl,
+            ttl,
             &attr.into(),
             Generation(0xaa),
             FileHandle(0xbb),
@@ -922,6 +910,22 @@ mod test {
             r.with_iovec(RequestId(0xdeadbeef), ioslice_to_vec),
             expected
         );
+    }
+
+    /// The buffers go to the kernel as they are, after the header, rather than being copied
+    #[test]
+    fn reply_io_slices() {
+        let slices = [IoSlice::new(b"he"), IoSlice::new(b"llo")];
+        let r = ResponseIoSlices(&slices);
+        r.with_iovec(RequestId(0xdeadbeef), |iov| {
+            assert_eq!(iov.len(), 3);
+            assert_eq!(iov[0].len(), size_of::<abi::fuse_out_header>());
+            assert_eq!(iov[1].as_ptr(), slices[0].as_ptr());
+            assert_eq!(iov[2].as_ptr(), slices[1].as_ptr());
+        });
+        let sent = r.with_iovec(RequestId(0xdeadbeef), ioslice_to_vec);
+        assert_eq!(sent[0], 21);
+        assert_eq!(&sent[16..], b"hello");
     }
 
     #[test]

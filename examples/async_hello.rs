@@ -13,13 +13,15 @@ use fuser::INodeNo;
 use fuser::LockOwner;
 use fuser::MountOption;
 use fuser::OpenFlags;
-use fuser::experimental;
-use fuser::experimental::AsyncFilesystem;
-use fuser::experimental::DirEntListBuilder;
-use fuser::experimental::GetAttrResponse;
-use fuser::experimental::LookupResponse;
-use fuser::experimental::RequestContext;
-use fuser::experimental::TokioAdapter;
+use fuser::asynchronous;
+use fuser::asynchronous::AsyncAdapter;
+use fuser::asynchronous::AsyncFilesystem;
+use fuser::asynchronous::AttrResponse;
+use fuser::asynchronous::DirEntList;
+use fuser::asynchronous::DirEntListBuilder;
+use fuser::asynchronous::EntryResponse;
+use fuser::asynchronous::ReadResponse;
+use fuser::asynchronous::RequestContext;
 
 use crate::common::args::CommonArgs;
 
@@ -72,16 +74,16 @@ const HELLO_TXT_ATTR: FileAttr = FileAttr {
 
 struct HelloFS;
 
-#[async_trait::async_trait]
 impl AsyncFilesystem for HelloFS {
     async fn lookup(
         &self,
         _context: &RequestContext,
         parent: INodeNo,
         name: &OsStr,
-    ) -> experimental::Result<LookupResponse> {
+    ) -> asynchronous::Result<EntryResponse> {
         if parent == INodeNo::ROOT && name.to_str() == Some("hello.txt") {
-            Ok(LookupResponse::new(
+            Ok(EntryResponse::new(
+                TTL,
                 TTL,
                 HELLO_TXT_ATTR,
                 fuser::Generation(0),
@@ -96,10 +98,10 @@ impl AsyncFilesystem for HelloFS {
         _context: &RequestContext,
         ino: INodeNo,
         _file_handle: Option<FileHandle>,
-    ) -> experimental::Result<GetAttrResponse> {
+    ) -> asynchronous::Result<AttrResponse> {
         match ino.0 {
-            1 => Ok(GetAttrResponse::new(TTL, HELLO_DIR_ATTR)),
-            2 => Ok(GetAttrResponse::new(TTL, HELLO_TXT_ATTR)),
+            1 => Ok(AttrResponse::new(TTL, HELLO_DIR_ATTR)),
+            2 => Ok(AttrResponse::new(TTL, HELLO_TXT_ATTR)),
             _ => Err(Errno::ENOENT),
         }
     }
@@ -113,11 +115,12 @@ impl AsyncFilesystem for HelloFS {
         _size: u32,
         _flags: OpenFlags,
         _lock: Option<LockOwner>,
-        out_data: &mut Vec<u8>,
-    ) -> experimental::Result<()> {
+    ) -> asynchronous::Result<ReadResponse> {
         if ino.0 == 2 {
-            out_data.extend_from_slice(&HELLO_TXT_CONTENT.as_bytes()[offset as usize..]);
-            Ok(())
+            // All of the file from `offset` on, lent as it is, without a copy. The kernel is
+            // sent no more of it than the `size` it asked for
+            let content = &HELLO_TXT_CONTENT.as_bytes()[offset as usize..];
+            Ok(ReadResponse::new(content))
         } else {
             Err(Errno::ENOENT)
         }
@@ -129,8 +132,8 @@ impl AsyncFilesystem for HelloFS {
         ino: INodeNo,
         _file_handle: FileHandle,
         offset: u64,
-        mut builder: DirEntListBuilder<'_>,
-    ) -> experimental::Result<()> {
+        mut builder: DirEntListBuilder,
+    ) -> asynchronous::Result<DirEntList> {
         if ino != INodeNo::ROOT {
             return Err(Errno::ENOENT);
         }
@@ -147,7 +150,7 @@ impl AsyncFilesystem for HelloFS {
                 break;
             }
         }
-        Ok(())
+        Ok(builder.build())
     }
 }
 
@@ -159,7 +162,7 @@ fn main() {
     cfg.mount_options
         .extend([MountOption::RO, MountOption::FSName("hello".to_string())]);
     fuser::mount(
-        TokioAdapter::new(HelloFS),
+        AsyncAdapter::new(HelloFS),
         &args.common_args.mount_point,
         &cfg,
     )
