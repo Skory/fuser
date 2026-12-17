@@ -1,0 +1,60 @@
+ext4 rep 1 zc [--rw=randwrite --bs=4k --direct=1] write KiB/s 177585 cpu_s_per_GiB 4.088
+ext4 rep 1 pool [--rw=randwrite --bs=4k --direct=1] write KiB/s 327052 cpu_s_per_GiB 2.140
+ext4 rep 1 zc [--rw=write --bs=4k --direct=0] write KiB/s 217049 cpu_s_per_GiB 2.778
+ext4 rep 1 pool [--rw=write --bs=4k --direct=0] write KiB/s 477998 cpu_s_per_GiB 1.190
+ext4 rep 1 zc [--rw=write --bs=1M --direct=1] write KiB/s 4255960 cpu_s_per_GiB 0.182
+ext4 rep 1 pool [--rw=write --bs=1M --direct=1] write KiB/s 3535756 cpu_s_per_GiB 0.247
+ext4 rep 1 zc [--rw=write --bs=1M --direct=0] write KiB/s 1961749 cpu_s_per_GiB 0.168
+ext4 rep 1 pool [--rw=write --bs=1M --direct=0] write KiB/s 1806396 cpu_s_per_GiB 0.242
+ext4 rep 2 zc [--rw=randwrite --bs=4k --direct=1] write KiB/s 180662 cpu_s_per_GiB 4.004
+ext4 rep 2 pool [--rw=randwrite --bs=4k --direct=1] write KiB/s 376127 cpu_s_per_GiB 1.846
+ext4 rep 2 zc [--rw=write --bs=4k --direct=0] write KiB/s 239501 cpu_s_per_GiB 2.758
+ext4 rep 2 pool [--rw=write --bs=4k --direct=0] write KiB/s 524026 cpu_s_per_GiB 1.125
+ext4 rep 2 zc [--rw=write --bs=1M --direct=1] write KiB/s 4391606 cpu_s_per_GiB 0.176
+ext4 rep 2 pool [--rw=write --bs=1M --direct=1] write KiB/s 2714457 cpu_s_per_GiB 0.321
+ext4 rep 2 zc [--rw=write --bs=1M --direct=0] write KiB/s 1752905 cpu_s_per_GiB 0.184
+ext4 rep 2 pool [--rw=write --bs=1M --direct=0] write KiB/s 1449109 cpu_s_per_GiB 0.306
+ext4 rep 3 zc [--rw=randwrite --bs=4k --direct=1] write KiB/s 165688 cpu_s_per_GiB 4.381
+ext4 rep 3 pool [--rw=randwrite --bs=4k --direct=1] write KiB/s 315198 cpu_s_per_GiB 2.228
+ext4 rep 3 zc [--rw=write --bs=4k --direct=0] write KiB/s 234763 cpu_s_per_GiB 2.836
+ext4 rep 3 pool [--rw=write --bs=4k --direct=0] write KiB/s 477016 cpu_s_per_GiB 1.253
+ext4 rep 3 zc [--rw=write --bs=1M --direct=1] write KiB/s 3534988 cpu_s_per_GiB 0.211
+ext4 rep 3 pool [--rw=write --bs=1M --direct=1] write KiB/s 3486616 cpu_s_per_GiB 0.250
+ext4 rep 3 zc [--rw=write --bs=1M --direct=0] write KiB/s 1556858 cpu_s_per_GiB 0.207
+ext4 rep 3 pool [--rw=write --bs=1M --direct=0] write KiB/s 1626217 cpu_s_per_GiB 0.276
+=== ext4: io-wq punts per WRITE_FIXED during 4k direct random writes (zc)
+
+
+@punted: 87042
+@write_fixed: 87042
+bench_fs: 0 reads, 0 zero-copied; 1370739 zero-copied writes
+xfs rep 1 zc [--rw=randwrite --bs=4k --direct=1] write KiB/s 433089 cpu_s_per_GiB 1.452
+xfs rep 1 pool [--rw=randwrite --bs=4k --direct=1] write KiB/s 447958 cpu_s_per_GiB 1.369
+xfs rep 1 zc [--rw=write --bs=4k --direct=0] write KiB/s 399562 cpu_s_per_GiB 1.332
+xfs rep 1 pool [--rw=write --bs=4k --direct=0] write KiB/s 519551 cpu_s_per_GiB 1.090
+xfs rep 1 zc [--rw=write --bs=1M --direct=1] write KiB/s 4174060 cpu_s_per_GiB 0.179
+xfs rep 1 pool [--rw=write --bs=1M --direct=1] write KiB/s 3432101 cpu_s_per_GiB 0.250
+xfs rep 1 zc [--rw=write --bs=1M --direct=0] write KiB/s 1884456 cpu_s_per_GiB 0.159
+xfs rep 1 pool [--rw=write --bs=1M --direct=0] write KiB/s 1707349 cpu_s_per_GiB 0.244
+xfs rep 2 zc [--rw=randwrite --bs=4k --direct=1] write KiB/s 401360 cpu_s_per_GiB 1.541
+xfs rep 2 pool [--rw=randwrite --bs=4k --direct=1] write KiB/s 444017 cpu_s_per_GiB 1.387
+xfs rep 2 zc [--rw=write --bs=4k --direct=0] write KiB/s 473755 cpu_s_per_GiB 1.223
+xfs rep 2 pool [--rw=write --bs=4k --direct=0] write KiB/s 479788 cpu_s_per_GiB 1.164
+xfs rep 2 zc [--rw=write --bs=1M --direct=1] write KiB/s 4199910 cpu_s_per_GiB 0.177
+xfs rep 2 pool [--rw=write --bs=1M --direct=1] write KiB/s 3656301 cpu_s_per_GiB 0.237
+xfs rep 2 zc [--rw=write --bs=1M --direct=0] write KiB/s 1749834 cpu_s_per_GiB 0.169
+xfs rep 2 pool [--rw=write --bs=1M --direct=0] write KiB/s 1830230 cpu_s_per_GiB 0.236
+xfs rep 3 zc [--rw=randwrite --bs=4k --direct=1] write KiB/s 397387 cpu_s_per_GiB 1.557
+xfs rep 3 pool [--rw=randwrite --bs=4k --direct=1] write KiB/s 463903 cpu_s_per_GiB 1.322
+xfs rep 3 zc [--rw=write --bs=4k --direct=0] write KiB/s 383736 cpu_s_per_GiB 1.503
+xfs rep 3 pool [--rw=write --bs=4k --direct=0] write KiB/s 323641 cpu_s_per_GiB 1.717
+xfs rep 3 zc [--rw=write --bs=1M --direct=1] write KiB/s 4689259 cpu_s_per_GiB 0.160
+xfs rep 3 pool [--rw=write --bs=1M --direct=1] write KiB/s 3421352 cpu_s_per_GiB 0.254
+xfs rep 3 zc [--rw=write --bs=1M --direct=0] write KiB/s 1880873 cpu_s_per_GiB 0.160
+xfs rep 3 pool [--rw=write --bs=1M --direct=0] write KiB/s 1699094 cpu_s_per_GiB 0.252
+=== xfs: io-wq punts per WRITE_FIXED during 4k direct random writes (zc)
+
+
+@punted: 2144
+@write_fixed: 186423
+bench_fs: 0 reads, 0 zero-copied; 2748107 zero-copied writes

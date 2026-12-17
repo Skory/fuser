@@ -1,7 +1,8 @@
 //! A filesystem for measuring transport cost: a single file `data`. By default it is sparse and
 //! in memory, and reads and writes do no work beyond touching the payload; with `--backing` it
 //! is a view of a real file, read with `ReplyData::read_from` (a `pread` into the reply, or with
-//! `--io-uring-zero-copy` a fixed read into the reader's pages) and written with `pwrite`.
+//! `--io-uring-zero-copy` a fixed read into the reader's pages) and written with `pwrite` (with
+//! `--io-uring-zero-copy`, `ZeroCopyWrite::write_to`, a fixed write of the writer's pages).
 //! Attributes have a zero TTL and the file is opened with `FOPEN_DIRECT_IO` unless `--cached`,
 //! so every `stat` and `read` reaches the filesystem. `fuser-tests transport-bench` mounts it
 //! over `/dev/fuse` and over io_uring.
@@ -38,6 +39,7 @@ use fuser::ReplyOpen;
 use fuser::ReplyWrite;
 use fuser::Request;
 use fuser::WriteFlags;
+use fuser::ZeroCopyWrite;
 
 use crate::common::args::CommonArgs;
 
@@ -63,6 +65,14 @@ struct Args {
     /// Largest write request the kernel may send, in bytes
     #[clap(long)]
     max_write: Option<u32>,
+    /// Answer zero-copied writes as a filesystem that implements only `write` does: copy the
+    /// pages through the bounce file into `write` (`ZeroCopyWrite::copy_to_write`)
+    #[clap(long)]
+    bounce_writes: bool,
+    /// Do not ask for zero-copied writes (`Filesystem::zero_copy_writes` false), as a
+    /// filesystem without `write_zero_copy` does: writable opens lose the flag, reads keep it
+    #[clap(long)]
+    no_zero_copy_writes: bool,
 }
 
 const TTL: Duration = Duration::ZERO;
@@ -120,9 +130,19 @@ struct BenchFs {
     /// With `zero_copy`: reads, and how many arrived zero-copied; printed at unmount.
     reads: AtomicU64,
     zero_copied: AtomicU64,
+    /// Zero-copied writes, which `write_zero_copy` writes with `write_to`, or with
+    /// `bounce_writes` hands to `write`.
+    zero_copied_writes: AtomicU64,
+    bounce_writes: bool,
+    /// What `zero_copy_writes` answers.
+    zero_copy_writes: bool,
 }
 
 impl Filesystem for BenchFs {
+    fn zero_copy_writes(&self) -> bool {
+        self.zero_copy_writes
+    }
+
     fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> io::Result<()> {
         if let Some(max_write) = self.max_write {
             config.set_max_write(max_write).map_err(|limit| {
@@ -135,9 +155,10 @@ impl Filesystem for BenchFs {
     fn destroy(&mut self) {
         if !self.zero_copy.is_empty() {
             eprintln!(
-                "bench_fs: {} reads, {} zero-copied",
+                "bench_fs: {} reads, {} zero-copied; {} zero-copied writes",
                 self.reads.load(Ordering::Relaxed),
-                self.zero_copied.load(Ordering::Relaxed)
+                self.zero_copied.load(Ordering::Relaxed),
+                self.zero_copied_writes.load(Ordering::Relaxed)
             );
         }
     }
@@ -237,6 +258,28 @@ impl Filesystem for BenchFs {
         }
     }
 
+    fn write_zero_copy(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        offset: u64,
+        data: ZeroCopyWrite,
+        _write_flags: WriteFlags,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
+        reply: ReplyWrite,
+    ) {
+        self.zero_copied_writes.fetch_add(1, Ordering::Relaxed);
+        if self.bounce_writes {
+            return data.copy_to_write(reply);
+        }
+        match &self.backing {
+            Some(file) => data.write_to(Arc::clone(file), offset, reply),
+            None => reply.written(data.len()),
+        }
+    }
+
     fn readdir(
         &self,
         _req: &Request,
@@ -313,6 +356,9 @@ fn main() -> io::Result<()> {
         zero_copy: zero_copy_flag(args.common_args.io_uring_zero_copy),
         reads: AtomicU64::new(0),
         zero_copied: AtomicU64::new(0),
+        zero_copied_writes: AtomicU64::new(0),
+        bounce_writes: args.bounce_writes,
+        zero_copy_writes: !args.no_zero_copy_writes,
     };
     fuser::mount(fs, &args.common_args.mount_point, &cfg)
 }

@@ -2613,6 +2613,268 @@ mod test {
         ManuallyDrop::into_inner(tmp);
     }
 
+    /// A filesystem of one writable file, `data`, a view of a backing file: reads with
+    /// `read_from`, writes with `pwrite`, and zero-copied writes either with
+    /// `ZeroCopyWrite::write_to` (`write_to`) or left to the default `write_zero_copy`, which
+    /// bounces them to `write`. Every open asks for zero-copy
+    pub(super) struct WriteFs {
+        pub(super) backing: Arc<std::fs::File>,
+        pub(super) write_to: bool,
+        /// What `zero_copy_writes` answers
+        pub(super) zero_copy_writes: bool,
+        /// `write` calls, and zero-copied WRITEs (`write_zero_copy` calls)
+        pub(super) writes: Arc<std::sync::atomic::AtomicUsize>,
+        pub(super) zero_copied: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl WriteFs {
+        pub(super) fn new(write_to: bool) -> Self {
+            let backing = tempfile::tempfile().unwrap();
+            backing.set_len(READ_FROM_LEN as u64).unwrap();
+            Self {
+                backing: Arc::new(backing),
+                write_to,
+                zero_copy_writes: true,
+                writes: Arc::default(),
+                zero_copied: Arc::default(),
+            }
+        }
+
+        fn attr(&self, ino: crate::INodeNo) -> crate::FileAttr {
+            let size = self.backing.metadata().unwrap().len();
+            let (kind, size, perm) = match ino.0 {
+                2 => (crate::FileType::RegularFile, size, 0o644),
+                _ => (crate::FileType::Directory, 0, 0o755),
+            };
+            crate::FileAttr {
+                ino,
+                size,
+                blocks: size.div_ceil(512),
+                atime: std::time::SystemTime::UNIX_EPOCH,
+                mtime: std::time::SystemTime::UNIX_EPOCH,
+                ctime: std::time::SystemTime::UNIX_EPOCH,
+                crtime: std::time::SystemTime::UNIX_EPOCH,
+                kind,
+                perm,
+                nlink: 1,
+                uid: geteuid().as_raw(),
+                gid: 0,
+                rdev: 0,
+                blksize: 4096,
+                flags: 0,
+            }
+        }
+    }
+
+    impl Filesystem for WriteFs {
+        fn zero_copy_writes(&self) -> bool {
+            self.zero_copy_writes
+        }
+        fn lookup(
+            &self,
+            _req: &Request,
+            _parent: crate::INodeNo,
+            name: &std::ffi::OsStr,
+            reply: crate::ReplyEntry,
+        ) {
+            if name == "data" {
+                let ttl = std::time::Duration::ZERO;
+                reply.entry(&ttl, &self.attr(crate::INodeNo(2)), crate::Generation(0));
+            } else {
+                reply.error(Errno::ENOENT);
+            }
+        }
+        fn getattr(
+            &self,
+            _req: &Request,
+            ino: crate::INodeNo,
+            _fh: Option<crate::FileHandle>,
+            reply: crate::ReplyAttr,
+        ) {
+            reply.attr(&std::time::Duration::ZERO, &self.attr(ino));
+        }
+        fn open(
+            &self,
+            _req: &Request,
+            _ino: crate::INodeNo,
+            _flags: crate::OpenFlags,
+            _kill_suid_gid: bool,
+            reply: crate::ReplyOpen,
+        ) {
+            #[cfg(all(feature = "io-uring", target_os = "linux"))]
+            let flags = crate::FopenFlags::FOPEN_IO_URING_ZERO_COPY;
+            #[cfg(not(all(feature = "io-uring", target_os = "linux")))]
+            let flags = crate::FopenFlags::empty();
+            reply.opened(crate::FileHandle(0), flags);
+        }
+        fn read(
+            &self,
+            _req: &Request,
+            _ino: crate::INodeNo,
+            _fh: crate::FileHandle,
+            offset: u64,
+            size: u32,
+            _flags: crate::OpenFlags,
+            _lock_owner: Option<crate::LockOwner>,
+            reply: crate::ReplyData,
+        ) {
+            reply.read_from(Arc::clone(&self.backing), offset, size);
+        }
+        fn write(
+            &self,
+            _req: &Request,
+            _ino: crate::INodeNo,
+            _fh: crate::FileHandle,
+            offset: u64,
+            data: &[u8],
+            _write_flags: crate::WriteFlags,
+            _flags: crate::OpenFlags,
+            _lock_owner: Option<crate::LockOwner>,
+            reply: crate::ReplyWrite,
+        ) {
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match std::os::unix::fs::FileExt::write_all_at(&*self.backing, data, offset) {
+                Ok(()) => reply.written(data.len() as u32),
+                Err(err) => reply.error(Errno::from(err)),
+            }
+        }
+        fn write_zero_copy(
+            &self,
+            _req: &Request,
+            _ino: crate::INodeNo,
+            _fh: crate::FileHandle,
+            offset: u64,
+            data: crate::ZeroCopyWrite,
+            _write_flags: crate::WriteFlags,
+            _flags: crate::OpenFlags,
+            _lock_owner: Option<crate::LockOwner>,
+            reply: crate::ReplyWrite,
+        ) {
+            self.zero_copied
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.write_to {
+                data.write_to(Arc::clone(&self.backing), offset, reply);
+            } else {
+                // What the default does
+                data.copy_to_write(reply);
+            }
+        }
+    }
+
+    /// Writes `data` under `mountpoint` buffered at unaligned offsets, with `O_DIRECT` from a
+    /// page-aligned and an unaligned buffer, and through a shared `mmap`, then reads the whole
+    /// file back through the mount and from `backing`, and checks both against what was written
+    pub(super) fn check_writes(mountpoint: &Path, backing: &std::fs::File) {
+        use std::os::unix::fs::FileExt;
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = mountpoint.join("data");
+        let len = READ_FROM_LEN;
+        let mut want = vec![0u8; len];
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut fill = |buf: &mut [u8]| {
+            for b in buf {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                *b = x as u8;
+            }
+        };
+        let buffered = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        for (offset, size) in [
+            (0, 1),
+            (1, 4095),
+            (4095, 4097),
+            (12345, 300_000),
+            (len - 3, 3),
+        ] {
+            let mut buf = vec![0; size];
+            fill(&mut buf);
+            buffered.write_all_at(&buf, offset as u64).unwrap();
+            want[offset..offset + size].copy_from_slice(&buf);
+        }
+        let direct = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&path)
+            .unwrap();
+        let map_len = 300_000usize.next_multiple_of(4096) + 4096;
+        // SAFETY: a fresh anonymous mapping aliases nothing.
+        let scratch = unsafe {
+            nix::sys::mman::mmap_anonymous(
+                None,
+                std::num::NonZeroUsize::new(map_len).unwrap(),
+                nix::sys::mman::ProtFlags::PROT_READ | nix::sys::mman::ProtFlags::PROT_WRITE,
+                nix::sys::mman::MapFlags::MAP_PRIVATE,
+            )
+        }
+        .unwrap();
+        for (offset, size, skew) in [(4096, 131072, 0), (8191, 3, 3), (500_000, 300_000, 5)] {
+            // SAFETY: inside the mapping, which nothing else references.
+            let buf = unsafe {
+                std::slice::from_raw_parts_mut(scratch.as_ptr().cast::<u8>().add(skew), size)
+            };
+            fill(buf);
+            assert_eq!(
+                direct.write_at(buf, offset as u64).unwrap(),
+                size,
+                "O_DIRECT at {offset}"
+            );
+            want[offset..offset + size].copy_from_slice(buf);
+        }
+        // SAFETY: unmapped once, with no reference into it left.
+        unsafe { nix::sys::mman::munmap(scratch, map_len).unwrap() };
+        // SAFETY: a shared mapping of the file, written through a slice of exactly its length
+        // while it stays mapped, then synced and unmapped.
+        unsafe {
+            let map = nix::sys::mman::mmap(
+                None,
+                std::num::NonZeroUsize::new(len).unwrap(),
+                nix::sys::mman::ProtFlags::PROT_READ | nix::sys::mman::ProtFlags::PROT_WRITE,
+                nix::sys::mman::MapFlags::MAP_SHARED,
+                &buffered,
+                0,
+            )
+            .unwrap();
+            let mapped = std::slice::from_raw_parts_mut(map.as_ptr().cast::<u8>(), len);
+            for (offset, size) in [(1 << 20, 4096), (700_001, 9000)] {
+                fill(&mut mapped[offset..offset + size]);
+                want[offset..offset + size].copy_from_slice(&mapped[offset..offset + size]);
+            }
+            nix::sys::mman::msync(map, len, nix::sys::mman::MsFlags::MS_SYNC).unwrap();
+            nix::sys::mman::munmap(map, len).unwrap();
+        }
+        buffered.sync_all().unwrap();
+        drop((buffered, direct));
+        let mut backed = vec![0u8; len];
+        assert_eq!(backing.read_at(&mut backed, 0).unwrap(), len);
+        assert!(
+            backed == want,
+            "the backing file differs from what was written"
+        );
+        assert!(std::fs::read(&path).unwrap() == want, "a read back differs");
+    }
+
+    /// Writes over `/dev/fuse` reach `write`, by every writer
+    #[test]
+    fn writes_reach_write_over_dev_fuse() {
+        let tmp = ManuallyDrop::new(tempfile::tempdir().unwrap());
+        let mountpoint = tmp.path().canonicalize().unwrap();
+        let fs = WriteFs::new(true);
+        let (backing, zero_copied) = (Arc::clone(&fs.backing), fs.zero_copied.clone());
+        let session = Session::new(fs, &mountpoint, &Config::default()).unwrap();
+        let bg = session.spawn().unwrap();
+        check_writes(&mountpoint, &backing);
+        bg.umount_and_join().unwrap();
+        assert_eq!(zero_copied.load(std::sync::atomic::Ordering::SeqCst), 0);
+        ManuallyDrop::into_inner(tmp);
+    }
+
     #[test]
     fn fill_serves_reads() {
         use std::os::unix::fs::FileExt;
@@ -4016,6 +4278,254 @@ pub(crate) mod uring_test {
                 reply_data && want == IoUringMode::ZeroCopy,
                 "{case}: {bounced} bounce warnings"
             );
+            assert!(
+                logged_by("fuser-ring", log::Level::Error, "").is_empty(),
+                "{case}\n{}",
+                session_log()
+            );
+            m.finish();
+        }
+    }
+
+    /// A zero-copied WRITE, as a ring dispatches it, reaches `write_zero_copy` and never `write`;
+    /// a filesystem that implements only `write` gets the default `write_zero_copy`, which
+    /// queues the bounce of the pages instead of answering
+    #[test]
+    fn zero_copied_writes_are_dispatched_to_write_zero_copy() {
+        use crate::uring::fetch::SplitRequest;
+        use crate::uring::ring::test::entry_state;
+        use crate::uring::ring::test::fetched_header;
+        use crate::uring::ring::test::release;
+        use crate::uring::ring::test::zero_copied_write_commit;
+
+        type Calls = Arc<Mutex<Vec<String>>>;
+        struct Overrides(Calls);
+        struct Plain(Calls);
+        fn write_call(calls: &Calls, offset: u64, data: &[u8], reply: ReplyWrite) {
+            calls.lock().push(format!("write {offset} {}", data.len()));
+            reply.error(Errno::EROFS);
+        }
+        impl Filesystem for Overrides {
+            fn write(
+                &self,
+                _req: &Request,
+                _ino: INodeNo,
+                _fh: FileHandle,
+                offset: u64,
+                data: &[u8],
+                _write_flags: crate::WriteFlags,
+                _flags: crate::OpenFlags,
+                _lock_owner: Option<crate::LockOwner>,
+                reply: ReplyWrite,
+            ) {
+                write_call(&self.0, offset, data, reply);
+            }
+            fn write_zero_copy(
+                &self,
+                _req: &Request,
+                _ino: INodeNo,
+                _fh: FileHandle,
+                offset: u64,
+                data: crate::ZeroCopyWrite,
+                _write_flags: crate::WriteFlags,
+                _flags: crate::OpenFlags,
+                _lock_owner: Option<crate::LockOwner>,
+                reply: ReplyWrite,
+            ) {
+                self.0
+                    .lock()
+                    .push(format!("write_zero_copy {offset} {}", data.len()));
+                reply.error(Errno::EROFS);
+            }
+        }
+        impl Filesystem for Plain {
+            fn write(
+                &self,
+                _req: &Request,
+                _ino: INodeNo,
+                _fh: FileHandle,
+                offset: u64,
+                data: &[u8],
+                _write_flags: crate::WriteFlags,
+                _flags: crate::OpenFlags,
+                _lock_owner: Option<crate::LockOwner>,
+                reply: ReplyWrite,
+            ) {
+                write_call(&self.0, offset, data, reply);
+            }
+        }
+        fn event_loop<FS: Filesystem>(fs: FS) -> SessionEventLoop<FS> {
+            let device = Arc::new(DevFuse(File::open("/dev/null").unwrap()));
+            SessionEventLoop {
+                thread_name: "test".into(),
+                ch: Channel::new(device),
+                filesystem: Arc::new(FilesystemHolder { fs: Some(fs) }),
+                allowed: SessionACL::All,
+                session_owner: geteuid(),
+                negotiated: InitFlags::empty(),
+                kernel_capabilities: InitFlags::empty(),
+                kernel_abi: None,
+            }
+        }
+        fn dispatch<FS: Filesystem>(se: &SessionEventLoop<FS>) -> &'static str {
+            let commit = zero_copied_write_commit(7, 4096, 3000);
+            let header = fetched_header(&commit);
+            let request = SplitRequest {
+                in_out: &header.in_out,
+                op_in: &header.op_in,
+                payload: &[],
+                zero_copy_write: Some(3000),
+            };
+            se.handle_fetch(commit.clone(), request);
+            let state = entry_state(&commit);
+            release(&commit);
+            state
+        }
+
+        let calls = Calls::default();
+        let state = dispatch(&event_loop(Overrides(calls.clone())));
+        assert_eq!(*calls.lock(), ["write_zero_copy 4096 3000"]);
+        assert_eq!(state, "Pending", "the EROFS reply is committed");
+
+        let calls = Calls::default();
+        let state = dispatch(&event_loop(Plain(calls.clone())));
+        assert!(
+            calls.lock().is_empty(),
+            "write runs after the bounce, not with no data"
+        );
+        assert_eq!(state, "IoQueued", "the bounce of the pages is queued");
+    }
+
+    /// Open requests over a zero-copy queue: the reply keeps `FOPEN_IO_URING_ZERO_COPY` on a
+    /// read-only open, and on a writable one only for a filesystem whose `zero_copy_writes` is
+    /// true
+    #[test]
+    fn writable_opens_keep_zero_copy_only_for_filesystems_that_ask() {
+        use crate::uring::fetch::SplitRequest;
+        use crate::uring::ring::test::fetched_header;
+        use crate::uring::ring::test::release;
+        use crate::uring::ring::test::reply_payload;
+        use crate::uring::ring::test::zero_copy_queue_commit;
+
+        struct Opens(bool);
+        impl Filesystem for Opens {
+            fn zero_copy_writes(&self) -> bool {
+                self.0
+            }
+            fn open(
+                &self,
+                _req: &Request,
+                _ino: INodeNo,
+                _flags: crate::OpenFlags,
+                _kill_suid_gid: bool,
+                reply: crate::ReplyOpen,
+            ) {
+                reply.opened(FileHandle(3), crate::FopenFlags::FOPEN_IO_URING_ZERO_COPY);
+            }
+        }
+        let kept = |opt_in: bool, access: i32| -> bool {
+            let se = SessionEventLoop {
+                thread_name: "test".into(),
+                ch: Channel::new(Arc::new(DevFuse(File::open("/dev/null").unwrap()))),
+                filesystem: Arc::new(FilesystemHolder {
+                    fs: Some(Opens(opt_in)),
+                }),
+                allowed: SessionACL::All,
+                session_owner: geteuid(),
+                negotiated: InitFlags::empty(),
+                kernel_capabilities: InitFlags::empty(),
+                kernel_abi: None,
+            };
+            let mut op_in = [0u8; 8];
+            op_in[..4].copy_from_slice(&access.to_ne_bytes());
+            let commit = zero_copy_queue_commit(
+                9,
+                crate::ll::fuse_abi::fuse_opcode::FUSE_OPEN as u32,
+                &op_in,
+            );
+            let header = fetched_header(&commit);
+            let request = SplitRequest {
+                in_out: &header.in_out,
+                op_in: &header.op_in,
+                payload: &[],
+                zero_copy_write: None,
+            };
+            se.handle_fetch(commit.clone(), request);
+            // fuse_open_out: fh, open_flags, backing_id
+            let out = reply_payload(&commit, 16);
+            release(&commit);
+            assert_eq!(u64::from_ne_bytes(out[..8].try_into().unwrap()), 3);
+            let flags = u32::from_ne_bytes(out[8..12].try_into().unwrap());
+            flags & crate::FopenFlags::FOPEN_IO_URING_ZERO_COPY.bits() != 0
+        };
+        for opt_in in [false, true] {
+            assert!(kept(opt_in, libc::O_RDONLY), "read-only, opt_in={opt_in}");
+            for access in [libc::O_WRONLY, libc::O_RDWR] {
+                assert_eq!(kept(opt_in, access), opt_in, "access {access}");
+            }
+        }
+    }
+
+    /// Writes over rings in whichever mode the kernel and the caller's privileges give, and as
+    /// root with `io_uring_zero_copy` zero-copied: every WRITE reaches `write_zero_copy`, whose
+    /// `write_to` puts the pages in the file, or whose default bounces them to `write`; a
+    /// filesystem whose `zero_copy_writes` is false gets every WRITE copied
+    #[test]
+    fn writes_over_rings() {
+        let _serial = serial();
+        if let Some(why) = uring_unavailable() {
+            eprintln!("skipping writes_over_rings: {why}");
+            return;
+        }
+        for (zero_copy, write_to, opt_in) in [
+            (false, true, true),
+            (true, true, true),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            let case = format!("zero_copy={zero_copy} write_to={write_to} opt_in={opt_in}");
+            LINES.lock().clear();
+            let m = Mounted::new();
+            let fs = super::test::WriteFs {
+                zero_copy_writes: opt_in,
+                ..super::test::WriteFs::new(write_to)
+            };
+            let backing = Arc::clone(&fs.backing);
+            let (writes, zero_copied) = (fs.writes.clone(), fs.zero_copied.clone());
+            let config = Config {
+                io_uring_zero_copy: zero_copy,
+                ..ring_config()
+            };
+            let session = Session::new(fs, &m.mountpoint, &config).unwrap();
+            let zc_mode = session.io_uring_mode() == IoUringMode::ZeroCopy;
+            assert_eq!(
+                zc_mode,
+                zero_copy && kernel_has_bufpool() && geteuid().is_root(),
+                "{case}"
+            );
+            let bg = session.spawn().unwrap();
+            super::test::check_writes(&m.mountpoint, &backing);
+            umount_and_join_within(bg, Duration::from_secs(5)).unwrap();
+            let (writes, zero_copied) = (
+                writes.load(Ordering::SeqCst),
+                zero_copied.load(Ordering::SeqCst),
+            );
+            match (zc_mode && opt_in, write_to) {
+                // Every WRITE came zero-copied, and only the bounce calls `write`
+                (true, true) => assert!(
+                    zero_copied > 0 && writes == 0,
+                    "{case}: {zero_copied} {writes}"
+                ),
+                (true, false) => assert!(
+                    zero_copied > 0 && writes == zero_copied,
+                    "{case}: {zero_copied} {writes}"
+                ),
+                // Without the opt-in the file is opened without the flag: every WRITE is copied
+                (false, _) => assert!(
+                    zero_copied == 0 && writes > 0,
+                    "{case}: {zero_copied} {writes}"
+                ),
+            }
             assert!(
                 logged_by("fuser-ring", log::Level::Error, "").is_empty(),
                 "{case}\n{}",

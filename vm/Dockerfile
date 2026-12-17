@@ -37,3 +37,18 @@ RUN git clone https://github.com/libfuse/libfuse /opt/libfuse && cd /opt/libfuse
     && ninja -C build \
     && grep -q 'HAVE_URING' build/fuse_config.h \
     && ldd build/example/passthrough_hp | grep -q /opt/libfuse/build
+
+# fuse-xfstests at the revision xfstests.Dockerfile uses, for the generic quick group on
+# examples/zc_passthrough (vm/guest/xfstests.sh), and the two users its permission tests need.
+# The guest's root is read-only, so the tree is copied to /tmp before a run; /code/logs, where
+# its fuser mount helper logs, points there too.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      xfsprogs xfslibs-dev uuid-dev uuid-runtime libattr1-dev libacl1-dev libaio-dev attr acl \
+      quota bsdextrautils dbench psmisc libcap2-bin acct libgdbm-dev libgdbm-compat-dev \
+      gawk file bc util-linux \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -m fsgqa && useradd -m fsgqa2 \
+    && mkdir -p /code && ln -s /tmp/xfstests-logs /code/logs
+ARG FUSE_XFSTESTS_REV=fleetfs-xfs-v2026.03.20
+RUN git clone https://github.com/fleetfs/fuse-xfstests /opt/fuse-xfstests \
+    && cd /opt/fuse-xfstests && git checkout "$FUSE_XFSTESTS_REV" && make -j4

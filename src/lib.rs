@@ -77,6 +77,7 @@ pub use crate::reply::ReplyStatfs;
 pub use crate::reply::ReplyStatx;
 pub use crate::reply::ReplyWrite;
 pub use crate::reply::ReplyXattr;
+pub use crate::reply::ZeroCopyWrite;
 pub use crate::request_param::Request;
 pub use crate::session::BackgroundSession;
 use crate::session::MAX_WRITE_SIZE;
@@ -107,7 +108,7 @@ mod request_param;
 mod session;
 mod time;
 #[cfg(all(feature = "io-uring", target_os = "linux"))]
-mod uring;
+pub mod uring;
 
 /// We generally support async reads
 #[cfg(not(target_os = "macos"))]
@@ -991,6 +992,51 @@ pub trait Filesystem: Send + Sync + 'static {
             data.len()
         );
         reply.error(Errno::ENOSYS);
+    }
+
+    /// Whether files open for writing keep
+    /// [`FopenFlags::FOPEN_IO_URING_ZERO_COPY`], so that their WRITEs arrive zero-copied at
+    /// [`write_zero_copy`](Self::write_zero_copy). Asked on every open and create; files open
+    /// read-only keep the flag either way, since zero-copied reads cost nothing extra.
+    ///
+    /// Return true only with a `write_zero_copy` that uses [`ZeroCopyWrite::write_to`]: the
+    /// default `write_zero_copy` copies each WRITE's pages through a bounce file before calling
+    /// [`write`](Self::write), which is slower than a copied WRITE (0.4x at 4 KiB). Even with
+    /// `write_to`, a backing file whose buffered writes io_uring cannot do inline (ext4, tmpfs:
+    /// see [`uring::buffered_writes_stay_inline`]) gains only on large writes.
+    /// The default is false: writable files have the flag dropped, and their WRITEs are copied.
+    ///
+    /// The flag belongs to the open file, not to each request, so a filesystem that returns
+    /// false also loses zero-copied reads on every file opened for writing (`O_WRONLY` or
+    /// `O_RDWR`): only read-only opens keep them. A workload that reads through `O_RDWR` files,
+    /// as databases and fio's verify phase do, gets almost no zero-copied reads.
+    fn zero_copy_writes(&self) -> bool {
+        false
+    }
+
+    /// Write data that the kernel handed over zero-copied: a WRITE on a file whose open reply
+    /// set [`FopenFlags::FOPEN_IO_URING_ZERO_COPY`], in a session with zero-copy queues
+    /// (`Config::io_uring_zero_copy`). The writer's bytes are in the session's io_uring, so
+    /// `data` cannot be read; [`ZeroCopyWrite::write_to`] writes them to a file with no copy in
+    /// userspace. The other arguments are those of [`write`](Self::write).
+    ///
+    /// Only files opened while [`zero_copy_writes`](Self::zero_copy_writes) is true get
+    /// zero-copied WRITEs. The default copies the bytes into memory and calls
+    /// [`write`](Self::write) with them ([`ZeroCopyWrite::copy_to_write`]), so a filesystem that
+    /// only implements `write` still gets every byte, one copy slower than without zero-copy.
+    fn write_zero_copy(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        _offset: u64,
+        data: ZeroCopyWrite,
+        _write_flags: WriteFlags,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
+        reply: ReplyWrite,
+    ) {
+        data.copy_to_write(reply);
     }
 
     /// Flush method.

@@ -27,6 +27,8 @@ use crate::reply::ReplyDirectory;
 use crate::reply::ReplyDirectoryPlus;
 use crate::reply::ReplyRaw;
 use crate::reply::ReplySender;
+use crate::reply::ReplyWrite;
+use crate::reply::ZeroCopyWrite;
 use crate::session::SessionACL;
 use crate::session::SessionEventLoop;
 
@@ -278,7 +280,8 @@ impl<'a> RequestWithSender<'a> {
                     self.request.nodeid(),
                     x.flags(),
                     x.kill_suid_gid(),
-                    self.reply::<crate::ReplyOpen>().for_open(x.flags()),
+                    self.reply::<crate::ReplyOpen>()
+                        .for_open(x.flags(), filesystem.zero_copy_writes()),
                 );
             }
             ll::Operation::Read(x) => {
@@ -291,6 +294,24 @@ impl<'a> RequestWithSender<'a> {
                     x.flags(),
                     x.lock_owner(),
                     self.reply::<crate::ReplyData>().for_read(x.size()),
+                );
+            }
+            ll::Operation::Write(x) if x.zero_copy().is_some() => {
+                // Only a ring's zero-copy fetch parses as a zero-copied WRITE
+                let Some(data) = ZeroCopyWrite::new(&self.sender) else {
+                    return Err(Errno::EIO);
+                };
+                let reply: ReplyWrite = self.reply();
+                filesystem.write_zero_copy(
+                    self.request_header(),
+                    self.request.nodeid(),
+                    x.file_handle(),
+                    x.offset()?,
+                    data,
+                    x.write_flags(),
+                    x.flags(),
+                    x.lock_owner(),
+                    reply,
                 );
             }
             ll::Operation::Write(x) => {
@@ -436,7 +457,7 @@ impl<'a> RequestWithSender<'a> {
                     x.kill_suid_gid(),
                     self.owner(),
                     self.reply::<crate::ReplyCreate>()
-                        .for_open(crate::OpenFlags(x.flags())),
+                        .for_open(crate::OpenFlags(x.flags()), filesystem.zero_copy_writes()),
                 );
             }
             ll::Operation::GetLk(x) => {

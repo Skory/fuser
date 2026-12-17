@@ -786,8 +786,27 @@ mod op {
         header: &'a fuse_in_header,
         arg: &'a fuse_write_in,
         data: &'a [u8],
+        /// The `arg.size` bytes are in an io_uring zero-copy slot, not in `data`.
+        zero_copy: bool,
     }
     impl<'a> Write<'a> {
+        /// A WRITE whose `arg.size` bytes the kernel put in an io_uring zero-copy slot.
+        pub(crate) fn zero_copied(header: &'a fuse_in_header, arg: &'a fuse_write_in) -> Self {
+            Write {
+                header,
+                arg,
+                data: &[],
+                zero_copy: true,
+            }
+        }
+        /// The length of a zero-copied write's data, `None` when the data is in `data()`.
+        pub(crate) fn zero_copy(&self) -> Option<u32> {
+            self.zero_copy.then_some(self.arg.size)
+        }
+        /// Bytes the kernel asks to write.
+        pub(crate) fn size(&self) -> u32 {
+            self.arg.size
+        }
         /// The value set by the [Open] method.
         pub(crate) fn file_handle(&self) -> FileHandle {
             FileHandle(self.arg.fh)
@@ -1840,8 +1859,13 @@ mod op {
                     header,
                     arg: data.fetch()?,
                     data: data.fetch_all()?,
+                    zero_copy: false,
                 };
-                assert!(out.data().len() == out.arg.size as usize);
+                // The data is the rest of the request, so a size that disagrees with it is a
+                // malformed request, refused like a short one
+                if out.data().len() != out.arg.size as usize {
+                    return None;
+                }
                 out
             }),
             fuse_opcode::FUSE_STATFS => Operation::StatFs(StatFs { header }),
@@ -2148,10 +2172,15 @@ impl fmt::Display for Operation<'_> {
             ),
             Operation::Write(x) => write!(
                 f,
-                "WRITE fh {:?}, offset {:?}, size {}, write flags {:#x}",
+                "WRITE fh {:?}, offset {:?}, size {}{}, write flags {:#x}",
                 x.file_handle(),
                 x.offset(),
-                x.data().len(),
+                x.size(),
+                if x.zero_copy().is_some() {
+                    " (zero-copied)"
+                } else {
+                    ""
+                },
                 x.write_flags()
             ),
             Operation::StatFs(_) => write!(f, "STATFS"),
@@ -2312,6 +2341,8 @@ pub(crate) struct AnyRequest<'a> {
     /// Capabilities negotiated during INIT. Some request layouts depend on them, so a
     /// request parsed without them (i.e. during the handshake itself) must assume none
     negotiated: InitFlags,
+    /// A zero-copied WRITE of this many bytes, which are in an io_uring zero-copy slot.
+    zero_copy_write: Option<u32>,
 }
 
 impl<'a> AnyRequest<'a> {
@@ -2352,8 +2383,29 @@ impl<'a> AnyRequest<'a> {
             |e: num_enum::TryFromPrimitiveError<_>| RequestError::UnknownOperation(e.number),
         )?;
         // Parse/check operation arguments
+        if let Some(len) = self.zero_copy_write {
+            return self.zero_copied_write(opcode, len);
+        }
         let args = ArgumentIterator::split(self.data, self.tail);
         op::parse(self.header, &opcode, args, self.negotiated).ok_or(RequestError::InsufficientData)
+    }
+
+    /// A zero-copied WRITE: `fuse_write_in` alone, its `size` the registered pages' length.
+    fn zero_copied_write(
+        &self,
+        opcode: fuse_opcode,
+        len: u32,
+    ) -> Result<Operation<'a>, RequestError> {
+        if !matches!(opcode, fuse_opcode::FUSE_WRITE) {
+            return Err(RequestError::InsufficientData);
+        }
+        let mut args = ArgumentIterator::new(self.data);
+        let arg: &crate::ll::fuse_abi::fuse_write_in =
+            args.fetch().ok_or(RequestError::InsufficientData)?;
+        if arg.size != len || args.len() != 0 {
+            return Err(RequestError::InsufficientData);
+        }
+        Ok(Operation::Write(op::Write::zero_copied(self.header, arg)))
     }
 
     /// Records the capabilities negotiated during INIT, which some later request
@@ -2408,6 +2460,7 @@ impl<'a> TryFrom<&'a [u8]> for AnyRequest<'a> {
             // The handshake parses INIT itself, whose layout never varies; callers
             // dispatching later requests set this from the negotiated result
             negotiated: InitFlags::empty(),
+            zero_copy_write: None,
         })
     }
 }
@@ -2458,6 +2511,48 @@ impl<'a> AnyRequest<'a> {
             data,
             tail: payload,
             negotiated: InitFlags::empty(),
+            zero_copy_write: None,
+        })
+    }
+
+    /// Parses a WRITE that an io_uring zero-copy queue fetched: `in_out` and `op_in` as for
+    /// [`from_split`](Self::from_split), and `pages` bytes of data in the entry's zero-copy
+    /// slot, which the header's `len` counts but no buffer holds.
+    ///
+    /// # Errors
+    ///
+    /// As `from_split`, for the lengths with `pages` in place of the payload.
+    #[cfg_attr(
+        not(any(test, all(feature = "io-uring", target_os = "linux"))),
+        expect(
+            dead_code,
+            reason = "only the io_uring transport fetches zero-copied requests"
+        )
+    )]
+    pub(crate) fn from_split_zero_copy_write(
+        in_out: &'a [u8],
+        op_in: &'a [u8],
+        pages: u32,
+    ) -> Result<Self, RequestError> {
+        let mut header_iter = ArgumentIterator::new(in_out);
+        let header: &fuse_in_header = header_iter
+            .fetch()
+            .ok_or(RequestError::ShortReadHeader(in_out.len()))?;
+        let data = (header.len as usize)
+            .checked_sub(size_of::<fuse_in_header>() + pages as usize)
+            .filter(|op_in_len| op_in_len % 8 == 0)
+            .and_then(|op_in_len| op_in.get(..op_in_len))
+            .ok_or(RequestError::SplitLength(
+                header.len,
+                op_in.len(),
+                pages as usize,
+            ))?;
+        Ok(Self {
+            header,
+            data,
+            tail: &[],
+            negotiated: InitFlags::empty(),
+            zero_copy_write: Some(pages),
         })
     }
 }
@@ -3311,5 +3406,93 @@ mod tests {
             AnyRequest::from_split(&in_out.bytes()[..header_sz - 1], op_in.bytes(), &[]),
             Err(RequestError::ShortReadHeader(39))
         ));
+    }
+
+    /// A WRITE whose size disagrees with the data after it is refused as malformed, on the
+    /// contiguous path and the split one, instead of panicking (kernel input)
+    #[test]
+    fn write_size_that_disagrees_with_its_data_is_refused() {
+        let mut arg = [0u8; 40];
+        arg[16..20].copy_from_slice(&10u32.to_ne_bytes());
+        for data_len in [0usize, 9, 11] {
+            let len = 40 + 40 + data_len as u32;
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&len.to_ne_bytes());
+            bytes.extend_from_slice(&(fuse_opcode::FUSE_WRITE as u32).to_ne_bytes());
+            bytes.extend_from_slice(&[0u8; 32]);
+            bytes.extend_from_slice(&arg);
+            bytes.extend(std::iter::repeat_n(5u8, data_len));
+            let whole = AlignedBuf::new(&bytes);
+            let req = AnyRequest::try_from(whole.bytes()).unwrap();
+            assert!(
+                matches!(req.operation(), Err(RequestError::InsufficientData)),
+                "contiguous, {data_len} bytes"
+            );
+            let in_out = AlignedBuf::new(&bytes[..40]);
+            let op_in = AlignedBuf::new(&arg);
+            let payload = AlignedBuf::new(&bytes[80..]);
+            let req =
+                AnyRequest::from_split(in_out.bytes(), op_in.bytes(), payload.bytes()).unwrap();
+            assert!(
+                matches!(req.operation(), Err(RequestError::InsufficientData)),
+                "split, {data_len} bytes"
+            );
+        }
+    }
+
+    /// A zero-copied WRITE's header `len` counts pages no buffer holds; it parses to a WRITE
+    /// without data whose size is the pages', and a size or opcode that disagrees is refused
+    #[test]
+    fn zero_copied_write_parses_without_its_data() {
+        let header = |len: u32, opcode: fuse_opcode| {
+            let mut h = Vec::new();
+            h.extend_from_slice(&len.to_ne_bytes());
+            h.extend_from_slice(&(opcode as u32).to_ne_bytes());
+            h.extend_from_slice(&7u64.to_ne_bytes());
+            h.extend_from_slice(&[0u8; 24]);
+            AlignedBuf::new(&h)
+        };
+        let mut arg = [0u8; 128];
+        arg[8..16].copy_from_slice(&4096u64.to_ne_bytes());
+        arg[16..20].copy_from_slice(&(1u32 << 20).to_ne_bytes());
+        let op_in = AlignedBuf::new(&arg);
+        let pages = 1u32 << 20;
+        let in_out = header(80 + pages, fuse_opcode::FUSE_WRITE);
+        let req =
+            AnyRequest::from_split_zero_copy_write(in_out.bytes(), op_in.bytes(), pages).unwrap();
+        match req.operation().unwrap() {
+            Operation::Write(w) => {
+                assert_eq!(w.zero_copy(), Some(pages));
+                assert_eq!(w.size(), pages);
+                assert!(w.data().is_empty());
+                assert_eq!(w.offset().unwrap(), 4096);
+                let shown = format!("{}", req);
+                assert!(shown.contains("(zero-copied)"), "{shown}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // The pages' length disagrees with the size, or with the header
+        let req = AnyRequest::from_split_zero_copy_write(in_out.bytes(), op_in.bytes(), pages - 8)
+            .unwrap();
+        assert!(req.operation().is_err(), "op_in too long");
+        let req = AnyRequest::from_split_zero_copy_write(in_out.bytes(), op_in.bytes(), pages + 8)
+            .unwrap();
+        assert!(req.operation().is_err(), "op_in too short");
+        assert!(
+            AnyRequest::from_split_zero_copy_write(in_out.bytes(), op_in.bytes(), pages + 1)
+                .is_err(),
+            "unaligned"
+        );
+        let in_out = header(80 + 100, fuse_opcode::FUSE_WRITE);
+        let req =
+            AnyRequest::from_split_zero_copy_write(in_out.bytes(), op_in.bytes(), 100).unwrap();
+        assert!(
+            matches!(req.operation(), Err(RequestError::InsufficientData)),
+            "size"
+        );
+        let in_out = header(40 + 40 + 100, fuse_opcode::FUSE_READ);
+        let req =
+            AnyRequest::from_split_zero_copy_write(in_out.bytes(), op_in.bytes(), 100).unwrap();
+        assert!(req.operation().is_err(), "not a WRITE");
     }
 }

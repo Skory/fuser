@@ -113,19 +113,29 @@ pub struct Config {
     /// Ask for zero-copy queues when `io_uring` and `io_uring_bufpool` are set and the kernel
     /// has buffer pools (Linux 7.3 and later). Default false.
     ///
-    /// The kernel then puts the pages of a READ on a file whose open reply set
+    /// The kernel then puts the pages of a READ or WRITE on a file whose open reply set
     /// [`FopenFlags::FOPEN_IO_URING_ZERO_COPY`](crate::FopenFlags::FOPEN_IO_URING_ZERO_COPY)
-    /// into the ring instead of a buffer, and
-    /// [`ReplyData::read_from`](crate::ReplyData::read_from) reads a file straight into them,
-    /// with no copy in userspace. It pays off only for data that comes from a file
-    /// descriptor; bytes given to `data()` or `fill()` still arrive, through a bounce copy
-    /// that is slower than not asking for zero-copy.
+    /// into the ring instead of a buffer.
+    /// [`ReplyData::read_from`](crate::ReplyData::read_from) reads a file straight into a
+    /// reader's pages, and a WRITE goes to
+    /// [`Filesystem::write_zero_copy`](crate::Filesystem::write_zero_copy), where
+    /// [`ZeroCopyWrite::write_to`](crate::ZeroCopyWrite::write_to) writes the writer's pages
+    /// straight to a file, with no copy in userspace. Writes are zero-copied only for a
+    /// filesystem whose [`Filesystem::zero_copy_writes`](crate::Filesystem::zero_copy_writes)
+    /// is true; any other gets them copied, as without this option. It pays off only for data
+    /// that comes from or goes to a file descriptor; bytes given to `data()` or `fill()` still
+    /// arrive, through a bounce copy.
     ///
-    /// Each zero-copied read costs a `READ_FIXED` on the ring before its commit, so it wins on
-    /// large reads and can lose on small ones. A file that cannot be read without blocking
-    /// (tmpfs, which lacks `FMODE_NOWAIT`) is read by an io_uring worker thread, which adds a
-    /// thread handoff per read; files with nonblocking cached reads (ext4, xfs, btrfs) are read
-    /// inline.
+    /// Each zero-copied request costs a fixed-buffer operation on the ring before its commit,
+    /// so it wins on large reads and writes and can lose on small ones. A file that cannot be
+    /// read without blocking (tmpfs, which lacks `FMODE_NOWAIT`) is read by an io_uring worker
+    /// thread, which adds a thread handoff per read; files with nonblocking cached reads (ext4,
+    /// xfs, btrfs) are read inline. Buffered writes to ext4 and tmpfs files always take that
+    /// handoff, since io_uring cannot do them without blocking, so zero-copied writes there
+    /// lose at 4 KiB (about 0.5x) and gain only on large writes (about 1.2x at 1 MiB); on xfs
+    /// and btrfs they stay inline.
+    /// [`uring::buffered_writes_stay_inline`](crate::uring::buffered_writes_stay_inline) tells
+    /// which a backing directory does.
     ///
     /// Zero-copy needs `CAP_SYS_ADMIN` in the initial user namespace. Without it the session
     /// logs a warning and uses plain buffer pools; [`Session::io_uring_mode`] says which it
@@ -152,7 +162,8 @@ pub enum IoUringMode {
     /// io_uring rings whose queues share pools of payload buffers (Linux 7.3 and later).
     Bufpool,
     /// Buffer pools on zero-copy queues (`Config::io_uring_zero_copy`): reads of files opened
-    /// with `FOPEN_IO_URING_ZERO_COPY` arrive as the reader's pages.
+    /// with `FOPEN_IO_URING_ZERO_COPY` arrive as the reader's pages, and writes as the writer's
+    /// for a filesystem whose `Filesystem::zero_copy_writes` is true.
     ZeroCopy,
 }
 

@@ -40,9 +40,9 @@ if [ "$pools" = Bufpool ]; then
       env FUSER_TEST_REGISTER_BUFPOOL=1 "$exe" -q
   done < "$target/tests.list"
 fi
-# Zero-copy reads need the same kernel
+# Zero-copy reads and writes need the same kernel
 if [ "$pools" = Bufpool ]; then
-  step "zero-copy reads (zc_passthrough)" /work/vm/guest/zc.sh
+  step "zero-copy reads and writes (zc_passthrough)" /work/vm/guest/zc.sh
 fi
 if [ "${PJDFS:-1}" != 0 ]; then
   step "pjdfstest over io_uring ($pools)" env PJDFS_MODE="$pools" /work/vm/guest/pjdfs.sh
