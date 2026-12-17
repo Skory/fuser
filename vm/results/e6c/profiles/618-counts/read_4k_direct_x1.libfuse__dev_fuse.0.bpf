@@ -1,0 +1,32 @@
+@alloc[malloc]: 2
+@alloc[posix_memalign]: 63189
+@alloc[calloc]: 63218
+@alloc[free]: 252825
+@alloc_bytes[malloc]: 48
+@alloc_bytes[calloc]: 10114800
+@alloc_bytes[posix_memalign]: 258822144
+@faults: 82
+@iowq: 0
+@switches: 135931
+@syscalls[11]: 1
+@syscalls[435]: 2
+@syscalls[273]: 2
+@syscalls[293]: 2
+@syscalls[334]: 2
+@syscalls[16]: 2
+@syscalls[157]: 2
+@syscalls[72]: 2
+@syscalls[10]: 4
+@syscalls[9]: 6
+@syscalls[3]: 8
+@syscalls[14]: 10
+@syscalls[257]: 10
+@syscalls[262]: 19
+@syscalls[202]: 118
+@syscalls[17]: 63189
+@syscalls[20]: 63212
+@syscalls[0]: 63212
+@syscalls[275]: 63214
+@task_add: 0
+
+

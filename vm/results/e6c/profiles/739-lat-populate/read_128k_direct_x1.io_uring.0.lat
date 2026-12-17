@@ -1,0 +1,22 @@
+@entered[257]: 39348332266
+@entered[258]: 39718587959
+@entered[256]: 39734563993
+@left[257]: 39348331053
+@left[258]: 39718584804
+@left[256]: 39734555330
+@nr[256]: 426
+@nr[257]: 426
+@nr[258]: 426
+@out_at[257]: 39348333597
+@out_at[258]: 39718636241
+@out_at[256]: 39734571745
+@sys_n[server, 17]: 8192
+@sys_n[server, 426]: 8201
+@sys_ns[server, 17]: 80048696
+@sys_ns[server, 426]: 602422110
+@sys_off_ns[server, 17]: 0
+@sys_off_ns[server, 426]: 503935633
+@user_ns[server]: 20020286
+@wakeups[fio, 1]: 2
+@wakeups[fio, 0]: 3460
+@wakeups[fio, 2]: 4739

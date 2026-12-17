@@ -1,6 +1,39 @@
 # FUSE for Rust - Changelog
 
 ## Unreleased
+
+Breaking changes:
+* The `experimental` feature is removed, and the async API is part of every build. Its module is
+  renamed from `fuser::experimental` to `fuser::asynchronous`. Remove `"experimental"` from the
+  features of a dependency on fuser
+* `TokioAdapter` of the async API is renamed `AsyncAdapter`. It runs the methods of the
+  filesystem as tasks of a tokio runtime only if fuser is built with the new `tokio` feature,
+  which a filesystem that relies on that now turns on. Without the feature tokio is not a
+  dependency, and each method runs on the session thread that read its request, so that
+  requests are handled one at a time unless `Config::n_threads` asks for more threads
+* `AsyncFilesystem::read()` of the experimental async API returns a `ReadResponse` instead of
+  filling a `Vec<u8>`. `ReadResponse::new()` takes whatever holds the bytes and keeps it until the
+  kernel is answered, so that bytes that exist already, as in a cache or in a buffer pool of the
+  filesystem's own, are not copied
+* `AsyncFilesystem` of the experimental async API is declared with the `async fn` of the language
+  instead of the `async-trait` crate, which is no longer a dependency. An implementation drops its
+  `#[async_trait]` attribute and is otherwise unchanged. No future is boxed per call any more, and
+  the trait is no longer dyn compatible
+* `LookupResponse::new()` of the experimental async API takes two TTLs instead of one, as
+  `ReplyEntry::entry_with_ttls()` does: the first is for the attributes and the second for the
+  entry. Pass the old TTL as both to keep the old behaviour
+* `LookupResponse` of the experimental async API is renamed `EntryResponse`, as the methods that
+  make an inode answer with it too
+* `GetAttrResponse` of the experimental async API is renamed `AttrResponse`, as `setattr()`
+  answers with it too
+* `AsyncFilesystem::readdir()` of the experimental async API returns its entries as a
+  `DirEntList`, which the new `DirEntListBuilder::build()` makes, instead of leaving them in the
+  builder. An implementation ends with `Ok(builder.build())` in place of `Ok(())`.
+  `DirEntListBuilder` no longer has a lifetime parameter
+* `Config { n_threads: Some(0), .. }` is refused by `Session::new` and `Session::from_fd` with
+  `InvalidInput`, instead of by `Session::run`
+
+New features:
 * Add `Config::io_uring_zero_copy_adaptive` (off by default): on zero-copy queues, a
   zero-copied READ or WRITE whose file io_uring would hand to a worker thread (buffered writes
   on ext4 and tmpfs, reads on tmpfs, a buffered write to a file that has another
@@ -14,6 +47,68 @@
 * `ReplyData::read_from()` on a copied request no longer zeroes the reply buffer before
   reading into it, on every transport: the zeroing pass was about a tenth of the server's CPU
   time per 1 MiB read. `fill()` still hands its closure a zeroed buffer
+* Add `AsyncFilesystem::forget()` to the experimental async API. It is given single and batched
+  forgets alike, as a slice of `Forget`
+* Add `AsyncFilesystem::open()`, `release()`, `opendir()` and `releasedir()` to the experimental
+  async API, so that an async filesystem can refuse an open, and choose its file handle and
+  `FopenFlags`
+* The experimental async API can open files in passthrough mode, in which the kernel reads and
+  writes a backing file itself. `RequestContext::open_backing()` registers the backing file in
+  `open()`, `create()` or `tmpfile()`, and `OpenResponse::passthrough()` answers with it
+* The experimental async API interrupts requests: when the process waiting for a request is
+  signalled, the future of the `AsyncFilesystem` method handling it is dropped, and the request
+  answered `EINTR`, so that a process waiting on a slow filesystem can be killed.
+  `RequestContext::uninterruptible()` runs what must not be dropped part way. Forgets, flushes
+  and releases are never interrupted: the kernel asks for each only once, and it interrupts
+  every flush of a process that is killed, which closes its files as it dies
+* Add `AsyncFilesystem::init()` and `destroy()` to the experimental async API. `init()` can
+  configure the connection through `KernelConfig`, and fail the mount. `destroy()` runs once no
+  other method does: when the filesystem is unmounted, the methods of requests that still run are
+  dropped, as when interrupted, and forgets, flushes, releases and what is uninterruptible are
+  waited for
+* Add `AsyncAdapter::with_runtime()` to the experimental async API, with the `tokio` feature,
+  which runs the filesystem on a tokio runtime of the caller's instead of one that the adapter
+  starts. An adapter can now be dropped in async code, where it used to panic
+* `AsyncFilesystem::lookup()`, `getattr()`, `read()` and `readdir()` have defaults, which answer
+  `ENOSYS` as those of `Filesystem` do, so that an async filesystem implements only the methods
+  it needs
+* Add `AsyncFilesystem::readlink()`, `statfs()` and `access()` to the experimental async API, with
+  the defaults of `Filesystem`: `statfs()` describes an empty filesystem, and the other two answer
+  `ENOSYS`
+* Add `AsyncFilesystem::poll()`, `ioctl()`, `bmap()` and, on macOS, `setvolname()` to the
+  experimental async API, with the defaults of `Filesystem`. `poll()` is given a `PollNotifier`
+  only when something waits for the file, and `ioctl()` answers with an `IoctlResponse`
+* Add `AsyncFilesystem::readdirplus()` to the experimental async API, with the default of
+  `Filesystem`. It adds each entry to a `DirEntPlusListBuilder` as an `EntryResponse`, which is
+  what `lookup()` answers with, and returns the `DirEntPlusList` that the builder makes. The
+  async trait now has every operation of `Filesystem`
+* Add `AsyncFilesystem::setxattr()`, `getxattr()`, `listxattr()` and `removexattr()` to the
+  experimental async API. `getxattr()` returns the value and `listxattr()` the names, and the
+  kernel is answered from them whether it asked for the data or only for its length.
+  `setxattr()` is given its flags as the new `XattrFlags`, and always the whole value: a write at
+  a position within an attribute, which only macOS asks for, is answered `EINVAL`
+* Add `AsyncFilesystem::getlk()`, `setlk()` and `flock()` to the experimental async API, with the
+  defaults of `Filesystem`. The type of a lock is given as the new `LockType`, and `getlk()`
+  answers with the lock that conflicts, as a `LockResponse`, or with `None`
+* Add `AsyncFilesystem::mknod()`, `mkdir()`, `symlink()` and `create()` to the experimental async
+  API, with the defaults of `Filesystem`. Each answers with the `EntryResponse` of what it made,
+  and `create()` with the `OpenResponse` of the open file as well. The permissions and the umask
+  are given as the new `Mode`, and `mknod()` is given the type of file to make as a `FileType`
+* Add `AsyncFilesystem::tmpfile()`, `statx()` and `syncfs()` to the experimental async API, with
+  the defaults of `Filesystem`. `tmpfile()` answers as `create()` does, and `statx()` with a
+  `StatxResponse`, which can report when a file was created
+* Add `AsyncFilesystem::unlink()`, `rmdir()`, `rename()` and `link()` to the experimental async
+  API, with the defaults of `Filesystem`. `rename()` is given the flags of both kinds of rename
+  request, and `link()` answers with the `EntryResponse` of the link
+* Add `AsyncFilesystem::fallocate()`, `lseek()` and `copy_file_range()` to the experimental
+  async API, with the defaults of `Filesystem`. `fallocate()` is given its mode as the new
+  `FallocateFlags`, and `lseek()` what it looks for as the new `Whence`
+* Add `AsyncFilesystem::setattr()` to the experimental async API, with the default of
+  `Filesystem`. The attributes to change are the fields of a `SetAttr` that are set, and it
+  answers with the `AttrResponse` of the file
+* Add `AsyncFilesystem::write()`, `flush()`, `fsync()` and `fsyncdir()` to the experimental async
+  API, with the defaults of `Filesystem`. `write()` is given the data as a `WriteData`, which
+  derefs to the bytes and is the filesystem's to keep, and answers with how many bytes it wrote
 * Add `ReplyData::fill()`, which lets `read()` write its data straight into the reply buffer.
   Over io_uring that is the ring entry itself, saving the copy from the filesystem's buffer;
   over `/dev/fuse` it behaves like `data()`
@@ -24,8 +119,6 @@
   session logs a warning and uses `/dev/fuse` as before. Setting `io_uring` in a build without
   the feature, or on another OS, makes `Session::new` and `Session::from_fd` fail rather than
   silently ignore it. `clone_fd` has no effect in this mode
-* `Config { n_threads: Some(0), .. }` is refused by `Session::new` and `Session::from_fd` with
-  `InvalidInput`, instead of by `Session::run`
 * With as many rings as CPUs (`io_uring_rings` or `n_threads` at least the possible CPU count),
   each ring's thread pins itself to its queue's CPU when that CPU is in the thread's allowed CPU
   mask (`sched_getaffinity`), leaving CPUs excluded by `taskset` or a cpuset unpinned. Add
@@ -65,8 +158,85 @@
   `EIO`. Add `fuser::uring::buffered_writes_stay_inline(dir)`, which tells whether io_uring
   does buffered writes to a backing directory inline (xfs, btrfs) or through a worker thread
   (ext4, tmpfs), where zero-copied writes gain only when large
+
+Bug fixes:
+* Export the argument type of `Filesystem::batch_forget()`, so that it can be implemented outside
+  the crate. It is renamed from `ForgetOne` to `Forget`, and its `nodeid()` to `ino()`
+* `AsyncFilesystem::read()` may respond with more bytes than were asked for, such as all of the
+  file from the offset on. The kernel is sent as many as it asked for. Such a read used to fail
+  with `EIO`
+* Android: `XattrFlags` and `FallocateFlags` have their named flags, as on Linux
 * A WRITE whose size disagrees with the data that follows it is refused as malformed instead of
   panicking
+
+## 0.20.0 - 2026-12-13
+
+Breaking changes:
+* `Filesystem::destroy()` takes `&self`, and is called before `FUSE_DESTROY` is answered, as in
+  libfuse. Requests that arrive after it fail with `EIO`
+* macOS: filesystems are no longer case-insensitive by default. Request
+  `InitFlags::FUSE_CASE_INSENSITIVE` to enable it
+* macOS: `InitFlags` only contains flags supported by macFUSE. Linux-only flags previously enabled
+  unrelated macFUSE flags
+* macOS: require macFUSE 5.5.0 or later and its FSKit backend, on macOS 27 or later. The kernel
+  extension is no longer supported, and libfuse is no longer linked
+* macOS: `SessionACL::Owner` is enforced by fuser rather than by macFUSE, as
+  `SessionACL::RootAndOwner` is: it allows root, and cannot refuse what macFUSE answers from its
+  caches
+* Remove the `macos-no-mount` feature flag
+* macOS: remove `Filesystem::getxtimes()`, `Filesystem::exchange()` and `ReplyXTimes`, which the
+  FSKit backend never sends
+
+New features:
+* Add the `experimental-macos-nfs` feature, which mounts via the macOS NFS client instead of
+  macFUSE (macOS 27 or later). macOS drops such a mount once it has gone five minutes without an
+  answer, as when its process has gone, losing writes not yet sent to the filesystem.
+  `MountOption::CUSTOM("deadtimeout=0")` keeps it until `umount -f`. With
+  `MountOption::AutoUnmount`, a process forked when mounting unmounts it by force once the mounting
+  process has gone. Files that the mounting process had mapped into memory as it mounted stay in
+  use until the mount goes. See `docs/macos-nfs.md`
+* Add `Filesystem::interrupt()` for `FUSE_INTERRUPT`. As in libfuse, an interrupt reaches the
+  filesystem only once its request has been passed to its handler, and one answered `EAGAIN` is
+  passed on again later
+* Add `Filesystem::flock()` for BSD `flock(2)` locks
+* Add `ReplyCreate::created_with_ttls()` and `ReplyDirectoryPlus::add_with_ttls()`
+* Add `ReplyData::data_vectored()`
+* Add `KernelConfig::set_request_timeout()` for `FUSE_REQUEST_TIMEOUT` (Linux 6.14)
+* Add `InitFlags::FUSE_ACCESS_EXTENDED` and `InitFlags::FUSE_NODE_RWLOCK` on macOS
+* macOS: support `Config::n_threads`
+
+Bug fixes:
+* macOS: `spawn_mount()` and `Session::spawn()` wait for the mount to complete, and return an
+  error if it fails
+* macOS: fix a hang when dropping a session before its mount completed
+* macOS: fix `mount()` and `Session::run()` returning `Ok(())` when the mount fails
+* macOS: improve mount error messages
+* Fix `SessionUnmounter::unmount()` and `Session::unmount()` so they can be retried after failing
+* macOS: fix relative mount points
+* macOS: fix unmounting an unrelated filesystem mounted at the same path
+* macOS: force unmount a filesystem that is still in use when its session ends, instead of leaving
+  it mounted with nothing to serve it
+* macOS: close the macFUSE connection as soon as the session's event loop ends
+* Fix a read of uninitialized memory when mounting through `fusermount`
+* Fix "Failed to send FUSE reply" errors logged for interrupted requests with `clone_fd`
+* Fix the kernel sending `FUSE_INTERRUPT` for every interrupted request on sessions not owned by
+  root
+* Fix a request hanging forever on NetBSD when its reply did not fit in perfused's socket buffer
+* Fix building for Android without the `libfuse` feature
+* Fix building for NetBSD, DragonFly and OpenBSD
+* Raise the minimum versions of dependencies to ones that are tested
+* Allow `MountOption::AutoUnmount` with `SessionACL::Owner` when running as root, or with
+  fusermount3 3.15 or later
+* Improve the error message when `MountOption::AutoUnmount` requires a missing mount helper
+* macOS: refuse other users' requests with `SessionACL::Owner` and `SessionACL::RootAndOwner`
+* macOS: ignore `MountOption::AutoUnmount`, `MountOption::Subtype` and `MountOption::DirSync`,
+  which macFUSE does not support
+* macOS: fix the INIT reply size and RENAME parsing to match the negotiated protocol
+* macOS: fix a panic in `setattr()` with a `crtime`, `chgtime` or `bkuptime` before 1970
+* Document that `SessionACL::RootAndOwner` is enforced in userspace, and does not protect data
+  cached by the kernel
+* Document that `Session::from_fd()` and `Session::as_fd()` are not supported on macOS
+* Document that FUSE-T is not supported
 
 ## 0.19.0 - 2026-11-20
 

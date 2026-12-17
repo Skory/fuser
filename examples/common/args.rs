@@ -53,6 +53,9 @@ pub struct CommonArgs {
     /// fixed operation on the file would wait in an io_uring worker
     #[clap(long)]
     pub io_uring_zero_copy_adaptive: bool,
+    /// Extra mount option passed through verbatim, e.g. `-o noatime`
+    #[clap(short = 'o', long = "option")]
+    pub options: Vec<String>,
 }
 
 impl CommonArgs {
@@ -78,6 +81,9 @@ impl CommonArgs {
         config.io_uring_register_bufpool = self.io_uring_register_bufpool;
         config.io_uring_zero_copy = self.io_uring_zero_copy;
         config.io_uring_zero_copy_adaptive = self.io_uring_zero_copy_adaptive;
+        config
+            .mount_options
+            .extend(self.options.iter().cloned().map(MountOption::CUSTOM));
         config
     }
 }

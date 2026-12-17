@@ -35,14 +35,6 @@ jobs:
             target/
           key: ${{ runner.os }}-cargo-compile-v1-${{ matrix.libfuse }}-${{ matrix.features }}-${{ hashFiles('**/Cargo.toml', '.github/workflows/*.yml') }}
 
-      - name: Non ASCII characters
-        if: startsWith(matrix.os, 'ubuntu')
-        run: |
-          if grep -P -n "[^\x00-\x7F]" -r --include="*.rs" --include="*.toml" .; then
-          echo "Non-ASCII characters detected"
-          exit 1
-          fi
-
       - name: Install packages
         run: |
           sudo apt update
@@ -51,15 +43,19 @@ jobs:
       - name: Install Rust
         if: steps.rust-cache.outputs.cache-hit != 'true'
         run: |
-          rustup target add x86_64-unknown-linux-musl
+          rustup target add x86_64-unknown-linux-musl x86_64-unknown-netbsd aarch64-linux-android
 
       - name: Run tests
         run: |
           cargo build --all --all-targets --features=libfuse,${{ matrix.features }}
           cargo build --all --all-targets --features=${{ matrix.features }}
           cargo build --target=x86_64-unknown-linux-musl
+          cargo check --all-targets --target=x86_64-unknown-linux-musl
+          cargo check --all-targets --target=x86_64-unknown-netbsd
+          cargo check --all-targets --target=aarch64-linux-android
           cargo test --all --features=libfuse,${{ matrix.features }}
           cargo test --all --features=${{ matrix.features }}
+          cargo test --lib --features tokio asynchronous::
           cargo doc --all --no-deps --features=${{ matrix.features }}
           make test_passthrough
 
@@ -71,6 +67,14 @@ jobs:
       RUSTDOCFLAGS: --deny warnings
     steps:
       - uses: actions/checkout@v4
+
+      # Before the cache restores target/, whose generated sources are not the repo's
+      - name: Non ASCII characters
+        run: |
+          if grep -P -n "[^\x00-\x7F]" -r --include="*.rs" --include="*.toml" .; then
+          echo "Non-ASCII characters detected"
+          exit 1
+          fi
 
       - name: Cache
         id: rust-cache
@@ -105,11 +109,11 @@ jobs:
         run: INTERACTIVE="" make pre
 
   mac-ci:
-    runs-on: macos-26
+    # macOS 27, which fuser needs for macFUSE. GitHub names this image for its Xcode
+    runs-on: xcode-27
     env:
       RUSTFLAGS: --deny warnings
       RUSTDOCFLAGS: --deny warnings
-      PKG_CONFIG_PATH: /usr/local/lib/pkgconfig:$PKG_CONFIG_PATH
     steps:
       - uses: actions/checkout@v4
 
@@ -144,7 +148,6 @@ jobs:
 
       - name: Build
         run: |
-          cargo check --features=macos-no-mount
           cargo build --all --all-targets
           cargo build --all --all-targets --all-features
 
@@ -154,25 +157,112 @@ jobs:
       - name: Lint
         run: INTERACTIVE="" make pre
 
+      - name: Unit tests
+        run: |
+          cargo test --lib
+          cargo test --lib --features tokio asynchronous::
+
+      # fuser mounts with macFUSE's FSKit backend, whose extensions must be enabled
+      - name: Enable macFUSE FSKit extensions
+        run: ./tests/macos_enable_fskit.sh
+
+      - name: Mount tests (FSKit)
+        timeout-minutes: 10
+        run: |
+          cargo run -p fuser-tests -- macos-mount
+          cargo test --test macos_mount_ready --test macos_mount_lifecycle
+
+      - name: pjdfs tests (FSKit)
+        run: ./tests/macos_pjdfs.sh
+
+      # Experimental: mount through macOS's own NFSv4.1 client, without macFUSE. These run
+      # whatever became of the FSKit steps: one backend's failure says nothing of the other
+      - name: Build (NFS)
+        if: ${{ !cancelled() }}
+        run: |
+          cargo build --all --all-targets --features experimental-macos-nfs
+          cargo clippy --all-targets --features experimental-macos-nfs
+          cargo test --lib --features experimental-macos-nfs -- --skip mnt::test
+
+      - name: Mount tests (NFS)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: |
+          FUSER_FEATURES=experimental-macos-nfs cargo run -p fuser-tests -- macos-mount
+          cargo test --features experimental-macos-nfs --test macos_nfs_interrupt --test macos_mount_ready --test macos_mount_lifecycle
+
+      - name: pjdfs tests (NFS)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 30
+        run: FUSER_FEATURES=experimental-macos-nfs ./tests/macos_pjdfs.sh
+
+      # Experimental, last as they leave /etc/fuse.conf allowing other users: the pjdfstest
+      # cases the runs above exclude, as root, as most switch users. The job summary lists
+      # which pass on each backend
+      - name: pjdfs excluded tests, as root (FSKit)
+        continue-on-error: true
+        timeout-minutes: 30
+        run: PJDFS_EXCLUDED=1 ./tests/macos_pjdfs.sh
+
+      # macOS's NFSv4 client cannot chown to root through its identity service, which fails
+      # before any request reaches the server: mapping ids itself, it can
+      - name: pjdfs excluded tests, as root (NFS)
+        continue-on-error: true
+        timeout-minutes: 30
+        run: |
+          sudo sysctl -w vfs.generic.nfs.client.idmap_ctrl=0
+          FUSER_FEATURES=experimental-macos-nfs PJDFS_EXCLUDED=1 ./tests/macos_pjdfs.sh
+
+      # A mount that fails says little of why: macFUSE and FSKit log the rest
+      - name: Show macFUSE and FSKit logs
+        if: failure()
+        run: |
+          sw_vers
+          pluginkit -m -A -D -vv -i io.macfuse.app.fsmodule.macfuse || true
+          log show --last 30m --info --style compact --predicate 'process CONTAINS[c] "macfuse" OR process CONTAINS[c] "fskit" OR subsystem CONTAINS[c] "macfuse" OR subsystem CONTAINS[c] "fskit"' | tail -n 400
+
   freebsd-ci:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # Long enough to download every package from a slow mirror when none is cached, which can
+    # take 25 minutes, so that the run finishes and caches them
+    timeout-minutes: 60
+    env:
+      FREEBSD_VERSION: '14.3'
     steps:
       - uses: actions/checkout@v4
+
+      # The package files that pkg downloads, kept between runs. pkg still fetches the
+      # repository's catalogue, checks each cached file against it, and downloads anew any that
+      # it has replaced
+      - name: Restore FreeBSD packages
+        id: pkg-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: pkg-cache
+          key: freebsd-${{ env.FREEBSD_VERSION }}-pkg-
+          restore-keys: freebsd-${{ env.FREEBSD_VERSION }}-pkg-
 
       - name: FreeBSD CI
         uses: cross-platform-actions/action@v1.0.0
         with:
           operating_system: freebsd
-          version: '14.3'
+          version: ${{ env.FREEBSD_VERSION }}
           shell: bash
           run: |
             sudo kldload fusefs
-            sudo pkg install -y rust bash
+            # Package files go to and come from pkg-cache, which the action copies back to the
+            # runner once this script has run
+            pkg_cached() {
+              sudo env PKG_CACHEDIR="$GITHUB_WORKSPACE/pkg-cache" pkg "$@"
+            }
+            pkg_cached install -y rust bash
             # PJDFS setup
             # /etc/fuse.conf isn't used on FreeBSD, but simple.rs uses it
             echo user_allow_other | sudo tee /etc/fuse.conf
-            sudo pkg install -y automake autoconf git
+            pkg_cached install -y automake autoconf git
+            # Only what the repository still has, owned by the user that copies it back
+            pkg_cached clean -y
+            sudo chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE/pkg-cache"
             cd /tmp
             git clone https://github.com/fleetfs/pjdfstest
             cd pjdfstest
@@ -184,17 +274,38 @@ jobs:
             cargo build --all --all-targets
             cargo doc --all --no-deps
             cargo test --all --all-targets -- --skip=mnt::test::mount_unmount
+            cargo test --lib --features tokio asynchronous::
             sudo cargo run -p fuser-tests -- bsd-mount
             sudo ./tests/bsd_pjdfs.sh
             # Clean up root-owned files so cross-platform-actions rsync teardown doesn't fail
             sudo rm -rf target
+
+      # Named for the files, whose names hold their versions, so that a new cache is saved only
+      # when pkg downloaded something new
+      - name: Name FreeBSD packages
+        id: pkg-key
+        if: ${{ !cancelled() }}
+        run: |
+          if [ -n "$(ls -A pkg-cache 2>/dev/null)" ]; then
+            hash=$(cd pkg-cache && find . | LC_ALL=C sort | sha256sum | cut -c1-16)
+            echo "key=freebsd-$FREEBSD_VERSION-pkg-$hash" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save FreeBSD packages
+        if: >-
+          ${{ !cancelled() && steps.pkg-key.outputs.key != '' &&
+          steps.pkg-key.outputs.key != steps.pkg-cache.outputs.cache-matched-key }}
+        uses: actions/cache/save@v4
+        with:
+          path: pkg-cache
+          key: ${{ steps.pkg-key.outputs.key }}
 
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
       matrix:
-        test_group: [mount_tests, pjdfs_tests, xfstests]
+        test_group: [mount_tests, pjdfs_tests, xfstests, xfstests_async, xfstests_tokio]
 
     steps:
       # https://github.com/marketplace/actions/maximize-build-disk-space-only-remove-unwanted-software

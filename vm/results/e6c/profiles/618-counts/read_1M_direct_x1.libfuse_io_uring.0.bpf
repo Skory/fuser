@@ -1,0 +1,13 @@
+@alloc[free]: 1047
+
+@faults: 18
+@iowq: 0
+@switches: 1051
+@syscalls[3]: 8
+@syscalls[257]: 8
+@syscalls[262]: 19
+@syscalls[17]: 1024
+@syscalls[426]: 1047
+@task_add: 0
+
+

@@ -12,9 +12,11 @@ pub(crate) mod request;
 use std::num::NonZeroI32;
 use std::time::SystemTime;
 
+pub(crate) use reply::MAX_IOVECS;
 pub(crate) use reply::ResponseData;
 pub(crate) use reply::ResponseEmpty;
 pub(crate) use reply::ResponseErrno;
+pub(crate) use reply::ResponseIoSlices;
 pub(crate) use reply::ResponseIoctl;
 pub(crate) use reply::ResponseSlice;
 pub(crate) use reply::ResponseStruct;
@@ -144,11 +146,13 @@ impl Errno {
     pub const EIDRM: Errno = errno!(libc::EIDRM);
     /// Object is remote
     pub const EREMOTE: Errno = errno!(libc::EREMOTE);
-    /// Link has been severed
+    /// Link has been severed. Not defined on OpenBSD
+    #[cfg(not(target_os = "openbsd"))]
     pub const ENOLINK: Errno = errno!(libc::ENOLINK);
     /// Protocol error
     pub const EPROTO: Errno = errno!(libc::EPROTO);
-    /// Multihop attempted
+    /// Multihop attempted. Not defined on OpenBSD
+    #[cfg(not(target_os = "openbsd"))]
     pub const EMULTIHOP: Errno = errno!(libc::EMULTIHOP);
     /// Bad message
     pub const EBADMSG: Errno = errno!(libc::EBADMSG);
@@ -231,17 +235,17 @@ impl Errno {
     pub const EFTYPE: Errno = errno!(libc::EFTYPE);
 
     /// No data available
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub const ENODATA: Errno = errno!(libc::ENODATA);
     #[doc = no_xattr_doc!()]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub const NO_XATTR: Errno = Self::ENODATA;
 
     /// Attribute not found
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     pub const ENOATTR: Errno = errno!(libc::ENOATTR);
     #[doc = no_xattr_doc!()]
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     pub const NO_XATTR: Errno = Self::ENOATTR;
 
     /// Make errno from `i32`, defaulting to `EIO` if it is not positive.

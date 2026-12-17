@@ -1,0 +1,193 @@
+@entered[287]: 61989554686
+@entered[288]: 62012315458
+@entered[289]: 62066428117
+@entered[290]: 62067313856
+@entered[491]: 62068978252
+@entered[490]: 62100354126
+@entered[489]: 62126858593
+@left[287]: 61989548007
+@left[288]: 62012312814
+@left[289]: 62066426895
+@left[290]: 62067305993
+@left[491]: 62068976539
+@left[490]: 62100353364
+@left[489]: 62117525342
+@nr[490]: 60
+@nr[491]: 60
+@nr[489]: 231
+@nr[288]: 426
+@nr[287]: 426
+@nr[290]: 426
+@nr[289]: 426
+@off[489]: 34895346
+@out_at[287]: 61989654066
+@out_at[288]: 62012420856
+@out_at[289]: 62066626785
+@out_at[290]: 62067324882
+@out_at[491]: 62069524261
+@out_at[490]: 62100755528
+@out_at[489]: 62173629249
+@sys_n[fio, 283]: 1
+@sys_n[server, 1]: 1
+@sys_n[fio, 99]: 1
+@sys_n[fio, 67]: 1
+@sys_n[fio, 302]: 1
+@sys_n[fio, 186]: 1
+@sys_n[fio, 141]: 1
+@sys_n[fio, 218]: 1
+@sys_n[fio, 158]: 1
+@sys_n[fio, 72]: 1
+@sys_n[fio, 293]: 1
+@sys_n[fio, 30]: 1
+@sys_n[fio, 83]: 1
+@sys_n[fio, 1]: 1
+@sys_n[fio, 29]: 1
+@sys_n[fio, 140]: 2
+@sys_n[fio, 28]: 2
+@sys_n[fio, 31]: 2
+@sys_n[fio, 204]: 2
+@sys_n[fio, 17]: 2
+@sys_n[fio, 21]: 2
+@sys_n[fio, 435]: 2
+@sys_n[fio, 221]: 2
+@sys_n[fio, 98]: 2
+@sys_n[fio, 318]: 2
+@sys_n[fio, 137]: 2
+@sys_n[fio, 39]: 2
+@sys_n[fio, 334]: 3
+@sys_n[fio, 273]: 3
+@sys_n[fio, 286]: 3
+@sys_n[fio, 270]: 3
+@sys_n[fio, 81]: 4
+@sys_n[fio, 13]: 4
+@sys_n[fio, 157]: 6
+@sys_n[fio, 12]: 8
+@sys_n[fio, 202]: 8
+@sys_n[fio, 14]: 13
+@sys_n[fio, 11]: 35
+@sys_n[fio, 230]: 58
+@sys_n[fio, 10]: 66
+@sys_n[fio, 5]: 198
+@sys_n[fio, 3]: 205
+@sys_n[fio, 257]: 222
+@sys_n[fio, 217]: 246
+@sys_n[fio, 9]: 315
+@sys_n[fio, 262]: 1020
+@sys_n[server, 17]: 1024
+@sys_n[server, 426]: 1036
+@sys_n[fio, 0]: 1111
+@sys_ns[fio, 218]: 1372
+@sys_ns[fio, 186]: 2194
+@sys_ns[fio, 158]: 2604
+@sys_ns[fio, 72]: 2604
+@sys_ns[fio, 141]: 2964
+@sys_ns[fio, 13]: 3365
+@sys_ns[fio, 140]: 3464
+@sys_ns[fio, 273]: 3845
+@sys_ns[fio, 17]: 5068
+@sys_ns[fio, 302]: 5227
+@sys_ns[fio, 31]: 5277
+@sys_ns[fio, 99]: 6881
+@sys_ns[fio, 81]: 6941
+@sys_ns[fio, 98]: 7431
+@sys_ns[fio, 83]: 7602
+@sys_ns[fio, 283]: 7872
+@sys_ns[fio, 318]: 8494
+@sys_ns[fio, 39]: 9403
+@sys_ns[fio, 334]: 9564
+@sys_ns[fio, 286]: 9735
+@sys_ns[fio, 221]: 9966
+@sys_ns[fio, 204]: 11376
+@sys_ns[fio, 293]: 11538
+@sys_ns[server, 1]: 14592
+@sys_ns[fio, 30]: 25118
+@sys_ns[fio, 29]: 25919
+@sys_ns[fio, 28]: 25979
+@sys_ns[fio, 14]: 26282
+@sys_ns[fio, 67]: 44155
+@sys_ns[fio, 1]: 50727
+@sys_ns[fio, 157]: 51445
+@sys_ns[fio, 12]: 74290
+@sys_ns[fio, 21]: 579819
+@sys_ns[fio, 5]: 760729
+@sys_ns[fio, 137]: 1152910
+@sys_ns[fio, 10]: 1192847
+@sys_ns[fio, 435]: 1202513
+@sys_ns[fio, 217]: 1524537
+@sys_ns[fio, 11]: 2636065
+@sys_ns[fio, 9]: 5957014
+@sys_ns[fio, 262]: 14360694
+@sys_ns[fio, 3]: 30885700
+@sys_ns[server, 17]: 87841370
+@sys_ns[fio, 202]: 118707147
+@sys_ns[fio, 257]: 156568459
+@sys_ns[fio, 0]: 488018087
+@sys_ns[fio, 230]: 585064566
+@sys_ns[fio, 270]: 625112058
+@sys_ns[server, 426]: 3085192011
+@sys_off_ns[fio, 5]: 0
+@sys_off_ns[fio, 283]: 0
+@sys_off_ns[fio, 157]: 0
+@sys_off_ns[fio, 221]: 0
+@sys_off_ns[fio, 83]: 0
+@sys_off_ns[server, 17]: 0
+@sys_off_ns[fio, 72]: 0
+@sys_off_ns[fio, 9]: 0
+@sys_off_ns[fio, 17]: 0
+@sys_off_ns[fio, 39]: 0
+@sys_off_ns[server, 1]: 0
+@sys_off_ns[fio, 186]: 0
+@sys_off_ns[fio, 11]: 0
+@sys_off_ns[fio, 98]: 0
+@sys_off_ns[fio, 140]: 0
+@sys_off_ns[fio, 1]: 0
+@sys_off_ns[fio, 293]: 0
+@sys_off_ns[fio, 286]: 0
+@sys_off_ns[fio, 99]: 0
+@sys_off_ns[fio, 204]: 0
+@sys_off_ns[fio, 12]: 0
+@sys_off_ns[fio, 318]: 0
+@sys_off_ns[fio, 81]: 0
+@sys_off_ns[fio, 28]: 0
+@sys_off_ns[fio, 218]: 0
+@sys_off_ns[fio, 217]: 0
+@sys_off_ns[fio, 13]: 0
+@sys_off_ns[fio, 302]: 0
+@sys_off_ns[fio, 158]: 0
+@sys_off_ns[fio, 14]: 0
+@sys_off_ns[fio, 141]: 0
+@sys_off_ns[fio, 273]: 0
+@sys_off_ns[fio, 31]: 0
+@sys_off_ns[fio, 29]: 0
+@sys_off_ns[fio, 10]: 0
+@sys_off_ns[fio, 67]: 0
+@sys_off_ns[fio, 30]: 0
+@sys_off_ns[fio, 334]: 0
+@sys_off_ns[fio, 435]: 0
+@sys_off_ns[fio, 21]: 498628
+@sys_off_ns[fio, 137]: 983896
+@sys_off_ns[fio, 262]: 3677487
+@sys_off_ns[fio, 3]: 25415687
+@sys_off_ns[fio, 202]: 118289234
+@sys_off_ns[fio, 257]: 130129758
+@sys_off_ns[fio, 0]: 390185699
+@sys_off_ns[fio, 230]: 583079698
+@sys_off_ns[fio, 270]: 625036394
+@sys_off_ns[server, 426]: 2943413396
+@user_ns[server]: 82677309
+@user_ns[fio]: 584927043
+@wakeups[kworker/2:0, 2]: 1
+@wakeups[tokio-rt-worker, 2]: 1
+@wakeups[kworker/2:0, 1]: 1
+@wakeups[fuser-ring-0, 0]: 44
+@wakeups[fuser-ring-3, 3]: 87
+@wakeups[fio, 0]: 88
+@wakeups[fuser-ring-1, 1]: 146
+@wakeups[swapper/3, 3]: 150
+@wakeups[fio, 3]: 187
+@wakeups[swapper/0, 0]: 209
+@wakeups[fuser-ring-2, 2]: 235
+@wakeups[swapper/2, 2]: 245
+@wakeups[fio, 1]: 289
+@wakeups[swapper/1, 1]: 426
+@wakeups[fio, 2]: 469

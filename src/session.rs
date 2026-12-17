@@ -26,6 +26,8 @@ use log::warn;
 use nix::unistd::Uid;
 use nix::unistd::geteuid;
 use parking_lot::Mutex;
+use parking_lot::RwLock;
+use parking_lot::RwLockReadGuard;
 
 use crate::Errno;
 use crate::Filesystem;
@@ -36,6 +38,7 @@ use crate::Request;
 use crate::channel::Channel;
 use crate::channel::ChannelSender;
 use crate::dev_fuse::DevFuse;
+use crate::interrupt::InFlight;
 use crate::ll;
 use crate::ll::Operation;
 use crate::ll::ResponseErrno;
@@ -44,6 +47,7 @@ use crate::ll::flags::init_flags::InitFlags;
 use crate::ll::fuse_abi as abi;
 use crate::ll::reply::Response;
 use crate::mnt::Mount;
+use crate::mnt::Unmount;
 use crate::mnt::mount_options::Config;
 use crate::mnt::mount_options::IoUringMode;
 use crate::mnt::mount_options::check_option_conflicts;
@@ -77,6 +81,16 @@ thread_local! {
     static CURRENT_SESSION: Cell<u64> = const { Cell::new(0) };
 }
 
+/// The spawned session this thread runs, or 0
+pub(crate) fn current_session() -> u64 {
+    CURRENT_SESSION.get()
+}
+
+/// Has this thread, which runs filesystem callbacks, count as one of the session `id`'s own
+pub(crate) fn set_current_session(id: u64) {
+    CURRENT_SESSION.set(id);
+}
+
 /// The minimum write size the kernel will honor: process_init_reply() in the
 /// kernel's fs/fuse/inode.c clamps a smaller negotiated max_write up to 4096,
 /// so advertising less would not stop larger write requests from arriving.
@@ -85,14 +99,68 @@ pub(crate) const MIN_WRITE_SIZE: usize = 4096;
 /// The error `run` ends with when a session thread panicked.
 const THREAD_PANICKED: &str = "event loop thread panicked";
 
+/// The error of a session that a panic ended at once, with the other threads left running
+#[derive(Debug)]
+struct Panicked;
+
+impl std::fmt::Display for Panicked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(THREAD_PANICKED)
+    }
+}
+
+impl std::error::Error for Panicked {}
+
+/// Whether a panic ended the session that `reply` is the end of
+fn panicked(reply: &io::Result<()>) -> bool {
+    reply
+        .as_ref()
+        .is_err_and(|err| err.get_ref().is_some_and(|err| err.is::<Panicked>()))
+}
+
 #[derive(Default, Debug, Eq, PartialEq, Clone, Copy)]
 /// How requests should be filtered based on the calling UID.
+///
+/// # macOS
+///
+/// With macFUSE, nothing below fuser keeps other users out: its FSKit backend implements
+/// neither `allow_other` nor `allow_root`. [`Owner`](Self::Owner) is therefore enforced by
+/// fuser alone, as [`RootAndOwner`](Self::RootAndOwner) is, so it allows root too and has the
+/// same limits. The requests that macFUSE makes itself, as when it mounts, read as root's.
+///
+/// macFUSE's FSKit backend says who makes a request on macOS 27 or later only. Before macOS 27
+/// every request reads as root's, and mounting fails unless the session allows
+/// [`All`](Self::All).
 pub enum SessionACL {
     /// Allow requests from any user. Corresponds to the `allow_other` mount option.
     All,
     /// Allow requests from root. Corresponds to the `allow_root` mount option.
+    ///
+    /// The kernel has no such option, so this mounts with `allow_other` and fuser refuses
+    /// requests from other users itself, as libfuse does. Requests on a handle that is
+    /// already open (reads, writes, releases and the like) are let through whoever sends
+    /// them, since the open was checked.
+    ///
+    /// Only requests reach fuser, though, and the kernel answers some from its caches, which
+    /// every user can then see: names and attributes within their TTLs, and file data and
+    /// directory listings once opened. If [`open()`](crate::Filesystem::open) or
+    /// [`opendir()`](crate::Filesystem::opendir) replies `ENOSYS`, the kernel stops sending
+    /// opens, so those are never checked either. To keep other users out, use
+    /// [`MountOption::DefaultPermissions`](crate::MountOption::DefaultPermissions) with
+    /// accurate permissions, so that the kernel checks every access itself.
+    ///
+    /// That is no remedy with macFUSE on macOS, which mounts with `noowners`: macOS ignores
+    /// the owner that a filesystem reports, so permissions do not tell users apart. macFUSE
+    /// may also answer requests from its own caches, and let a process that opens a file share
+    /// a handle that another process opened, without an open that fuser could refuse. To keep
+    /// other users out there, mount where they cannot reach the mount point, as in a directory
+    /// that only its owner may enter (mode 0700).
     RootAndOwner,
-    /// Allow requests from the owning UID. This is FUSE's default mode of operation.
+    /// Allow requests from the owning UID. This is FUSE's default mode of operation, in which
+    /// the kernel itself keeps other users out.
+    ///
+    /// Not with macFUSE on macOS: there this allows root too, and is enforced by fuser alone,
+    /// with the limits of [`RootAndOwner`](Self::RootAndOwner).
     #[default]
     Owner,
 }
@@ -110,16 +178,48 @@ impl SessionACL {
     }
 }
 
-/// Calls `destroy` on drop.
+/// Holds the filesystem and calls its `destroy` exactly once: on `FUSE_DESTROY`, or else
+/// when the session ends or is dropped. No other method runs during or after it: every
+/// dispatch, and every interrupt passed on, holds `destroyed` for reading, and `destroy` holds
+/// it for writing.
 #[derive(Debug)]
 pub(crate) struct FilesystemHolder<FS: Filesystem> {
     pub(crate) fs: Option<FS>,
+    destroyed: RwLock<bool>,
 }
 
 impl<FS: Filesystem> FilesystemHolder<FS> {
-    fn destroy(&mut self) {
-        if let Some(mut fs) = self.fs.take() {
-            fs.destroy();
+    pub(crate) fn new(fs: FS) -> Self {
+        Self {
+            fs: Some(fs),
+            destroyed: RwLock::new(false),
+        }
+    }
+
+    /// Held while a request is dispatched, which holds off `destroy` until it returns.
+    /// None once `destroy` has been called, when requests are no longer dispatched.
+    pub(crate) fn begin_dispatch(&self) -> Option<RwLockReadGuard<'_, bool>> {
+        let destroyed = self.destroyed.read();
+        (!*destroyed).then_some(destroyed)
+    }
+
+    /// Held while an interrupt is passed to the filesystem. Unlike `begin_dispatch`, not held
+    /// off by a `destroy` that waits for the requests being dispatched, so that one waiting
+    /// for its interrupt can return. None once `destroy` has been called
+    pub(crate) fn begin_interrupt(&self) -> Option<RwLockReadGuard<'_, bool>> {
+        let destroyed = self.destroyed.read_recursive();
+        (!*destroyed).then_some(destroyed)
+    }
+
+    /// Waits for requests being dispatched to return, then calls `destroy` unless it
+    /// already has been
+    pub(crate) fn destroy(&self) {
+        let mut destroyed = self.destroyed.write();
+        if !*destroyed {
+            *destroyed = true;
+            if let Some(fs) = &self.fs {
+                fs.destroy();
+            }
         }
     }
 }
@@ -137,19 +237,30 @@ struct UmountOnDrop {
 
 impl UmountOnDrop {
     fn umount(&self) -> io::Result<()> {
-        if let Some(mount) = self.mount.lock().take() {
-            mount.umount()?;
-        }
-        Ok(())
+        try_umount(&self.mount)
     }
 }
 
 impl Drop for UmountOnDrop {
     fn drop(&mut self) {
-        if let Err(e) = self.umount() {
-            warn!("Failed to umount filesystem: {}", e);
+        // The last try
+        if let Some(mount) = self.mount.lock().take() {
+            if let Err(e) = mount.umount(Unmount::Final) {
+                warn!("Failed to umount filesystem: {}", e);
+            }
         }
     }
+}
+
+/// Unmounts a session's mount, unless that was done already. A mount that could not be
+/// unmounted is kept: for another try, and for the session's end
+fn try_umount(mount: &Mutex<Option<Mount>>) -> io::Result<()> {
+    let mut mount = mount.lock();
+    if let Some(mounted) = mount.as_mut() {
+        mounted.try_umount()?;
+        *mount = None;
+    }
+    Ok(())
 }
 
 /// The session data structure
@@ -184,6 +295,12 @@ pub struct Session<FS: Filesystem> {
 }
 
 impl<FS: Filesystem> AsFd for Session<FS> {
+    /// The FUSE device fd the session reads requests from, e.g. to pass it to another
+    /// process.
+    ///
+    /// On macOS there is no such fd: macFUSE's FSKit backend connects through its MFMount
+    /// framework, and the NFS backend within the process. This returns a placeholder
+    /// (`/dev/null`) that is not connected to the session, so do not poll or read it.
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.ch.as_fd()
     }
@@ -201,31 +318,27 @@ impl<FS: Filesystem> Session<FS> {
         check_option_conflicts(options)?;
         validate_transport(options)?;
 
+        crate::mnt::check_auto_unmount(&options.mount_options, options.acl)?;
+
         let mountpoint = mountpoint.as_ref();
         info!("Mounting {}", mountpoint.display());
-        // If AutoUnmount is requested, but not AllowRoot or AllowOther, return an error
-        // because fusermount needs allow_root or allow_other to handle the auto_unmount option
-        if options.mount_options.contains(&MountOption::AutoUnmount)
-            && options.acl == SessionACL::Owner
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("auto_unmount requires acl != Owner, got: {:?}", options.acl),
-            ));
-        }
         let (file, mount) = Mount::new(mountpoint, &options.mount_options, options.acl)?;
+        #[allow(unused_mut)]
+        let mut allowed = options.acl;
+        #[cfg(fuser_macfuse_fskit)]
+        if file.mf_channel.is_some() {
+            allowed = crate::mnt::mfmount::filtered_acl(allowed);
+        }
 
         let ch = Channel::new(file);
 
         let mut session = Session {
-            filesystem: FilesystemHolder {
-                fs: Some(filesystem),
-            },
+            filesystem: FilesystemHolder::new(filesystem),
             ch,
             mount: UmountOnDrop {
                 mount: Arc::new(Mutex::new(Some(mount))),
             },
-            allowed: options.acl,
+            allowed,
             session_owner: geteuid(),
             proto_version: None,
             negotiated: InitFlags::empty(),
@@ -242,18 +355,33 @@ impl<FS: Filesystem> Session<FS> {
 
     /// Wrap an existing /dev/fuse file descriptor. This doesn't mount the
     /// filesystem anywhere; that must be done separately.
+    ///
+    /// Not supported on macOS, which has no FUSE device to wrap: macFUSE's FSKit backend
+    /// connects through its MFMount framework, and the NFS backend within the process.
     pub fn from_fd(
         filesystem: FS,
         fd: OwnedFd,
         acl: SessionACL,
         config: Config,
     ) -> io::Result<Self> {
+        Self::from_channel(
+            filesystem,
+            Channel::new(Arc::new(DevFuse::new(File::from(fd)))),
+            acl,
+            config,
+        )
+    }
+
+    /// A session over a connection that is not mounted here
+    pub(crate) fn from_channel(
+        filesystem: FS,
+        ch: Channel,
+        acl: SessionACL,
+        config: Config,
+    ) -> io::Result<Self> {
         validate_transport(&config)?;
-        let ch = Channel::new(Arc::new(DevFuse(File::from(fd))));
         let mut session = Session {
-            filesystem: FilesystemHolder {
-                fs: Some(filesystem),
-            },
+            filesystem: FilesystemHolder::new(filesystem),
             ch,
             mount: UmountOnDrop {
                 mount: Arc::new(Mutex::new(None)),
@@ -291,7 +419,7 @@ impl<FS: Filesystem> Session<FS> {
                 CURRENT_SESSION.set(id);
                 self.run()
             })?;
-        Ok(BackgroundSession {
+        let session = BackgroundSession {
             id,
             guard: Some(guard),
             sender,
@@ -299,20 +427,31 @@ impl<FS: Filesystem> Session<FS> {
             mount,
             kernel_capabilities,
             kernel_abi,
-        })
+        };
+        // A mount that completes in the background must be done before the caller uses it.
+        // If it fails, dropping the session unmounts what there is and waits for it to end
+        if let Some(mount) = &session.mount {
+            mount.wait_mounted()?;
+        }
+        Ok(session)
     }
 
     /// Run the session loop that receives kernel requests and dispatches them to method
-    /// calls into the filesystem. This read-dispatch-loop is non-concurrent to prevent
-    /// having multiple buffers (which take up much memory), but the filesystem methods
-    /// may run concurrent by spawning threads.
+    /// calls into the filesystem, and return when the session ends.
+    ///
+    /// [`Config::n_threads`](crate::Config::n_threads) event loops run this, each on its own
+    /// thread with its own request buffer, so filesystem methods may be called concurrently.
+    /// With one thread, the default, requests are dispatched one at a time, but a method may
+    /// still reply later from a thread of its own. More than one thread is supported on
+    /// Linux and macOS.
     /// # Errors
     /// Returns any final error when the session comes to an end.
     pub fn run(self) -> io::Result<()> {
         let Session {
             filesystem,
             ch,
-            mount: _do_not_umount_yet,
+            // Not unmounted until this returns
+            mount,
             allowed,
             session_owner,
             proto_version,
@@ -323,17 +462,20 @@ impl<FS: Filesystem> Session<FS> {
             ring,
         } = self;
 
-        let mut filesystem = Arc::new(filesystem);
-        let event_loop = |thread_name: String, ch: Channel| SessionEventLoop {
-            thread_name,
-            filesystem: filesystem.clone(),
-            ch,
-            allowed,
-            session_owner,
-            negotiated,
-            kernel_capabilities,
-            kernel_abi: proto_version,
-        };
+        let filesystem = Arc::new(filesystem);
+        let event_loop =
+            |thread_name: String, ch: Channel, in_flight: &Arc<InFlight>, index| SessionEventLoop {
+                thread_name,
+                filesystem: filesystem.clone(),
+                ch,
+                allowed,
+                session_owner,
+                negotiated,
+                kernel_capabilities,
+                kernel_abi: proto_version,
+                in_flight: in_flight.clone(),
+                index,
+            };
 
         #[cfg(all(feature = "io-uring", target_os = "linux"))]
         let reply = match ring {
@@ -343,18 +485,23 @@ impl<FS: Filesystem> Session<FS> {
         #[cfg(not(all(feature = "io-uring", target_os = "linux")))]
         let reply = serve_channels(ch, &config, event_loop);
 
-        let Some(filesystem) = Arc::get_mut(&mut filesystem) else {
-            // Only a panic ends the join early; the threads still running hold references
-            // and destroy runs when the last of them exits
-            reply?;
-            return Err(io::Error::other(
-                "BUG: must have one refcount for filesystem",
-            ));
-        };
-
+        if panicked(&reply) {
+            // The threads still running hold the filesystem, and destroy() runs when the
+            // last of them exits
+            return reply;
+        }
+        // Unless FUSE_DESTROY already did. The filesystem itself is dropped with the last
+        // reference to it, normally here
         filesystem.destroy();
 
-        reply
+        // A mount that completes in the background ends the session when it fails. Why it
+        // failed is then what to report, rather than the end of the connection that the
+        // event loop saw
+        let mounted = match &*mount.mount.lock() {
+            Some(mount) => mount.outcome(),
+            None => Ok(()),
+        };
+        mounted.and(reply)
     }
 
     fn handshake(&mut self) -> io::Result<()> {
@@ -512,15 +659,14 @@ impl<FS: Filesystem> Session<FS> {
             // Log capability status for debugging
             for bit in 0..64 {
                 let bitflags = InitFlags::from_bits_retain(1 << bit);
+                #[cfg(not(target_os = "macos"))]
                 if bitflags == InitFlags::FUSE_INIT_EXT {
                     continue;
                 }
                 let bitflag_is_known = InitFlags::all().contains(bitflags);
                 let kernel_supports = init.capabilities().contains(bitflags);
                 let we_requested = config.requested.contains(bitflags);
-                // On macOS, there's a clash between linux and macOS constants,
-                // so we pick macOS ones (last).
-                let name = if let Some((name, _)) = bitflags.iter_names().last() {
+                let name = if let Some((name, _)) = bitflags.iter_names().next() {
                     Cow::Borrowed(name)
                 } else {
                     Cow::Owned(format!("(1 << {bit})"))
@@ -598,6 +744,9 @@ impl<FS: Filesystem> Session<FS> {
     }
 
     /// Unmount the filesystem
+    ///
+    /// # Errors
+    /// The unmount's error if it failed: see [`SessionUnmounter::unmount()`].
     pub fn unmount(&mut self) -> io::Result<()> {
         self.mount.umount()
     }
@@ -715,14 +864,14 @@ fn validate_transport(config: &Config) -> io::Result<()> {
 fn serve_channels<FS: Filesystem>(
     ch: Channel,
     config: &Config,
-    event_loop: impl Fn(String, Channel) -> SessionEventLoop<FS>,
+    event_loop: impl Fn(String, Channel, &Arc<InFlight>, usize) -> SessionEventLoop<FS>,
 ) -> io::Result<()> {
     let n_threads = config.n_threads.unwrap_or(1);
 
-    if !cfg!(target_os = "linux") && n_threads != 1 {
-        // TODO: check whether it works on macOS/FreeBSD and enable if it works.
+    if !cfg!(any(target_os = "linux", target_os = "macos")) && n_threads != 1 {
+        // TODO: check whether it works on the BSDs and enable if it works.
         return Err(io::Error::other(
-            "n_threads != 1 is only supported on Linux",
+            "n_threads != 1 is only supported on Linux and macOS",
         ));
     }
 
@@ -749,13 +898,19 @@ fn serve_channels<FS: Filesystem>(
     }
     channels.push(ch);
 
+    let in_flight = Arc::new(InFlight::new(channels.iter().map(Channel::sender)));
     let threads = spawn_named(channels.into_iter().enumerate().map(|(i, ch)| {
         let thread_name = format!("fuser-{i}");
-        let event_loop = event_loop(thread_name.clone(), ch);
+        let event_loop = event_loop(thread_name.clone(), ch, &in_flight, i);
         (thread_name, move || event_loop.event_loop())
     }))?;
 
-    join_all(threads)
+    let reply = join_all(threads);
+    if !panicked(&reply) {
+        // No interrupt is passed on to the filesystem any longer, nor holds on to it
+        in_flight.end();
+    }
+    reply
 }
 
 /// What a thread of a ring session tells `serve_ring`.
@@ -828,17 +983,27 @@ fn serve_ring<FS: Filesystem>(
     mut ring: RingSet,
     ch: Channel,
     config: &Config,
-    event_loop: impl Fn(String, Channel) -> SessionEventLoop<FS>,
+    event_loop: impl Fn(String, Channel, &Arc<InFlight>, usize) -> SessionEventLoop<FS>,
 ) -> io::Result<()> {
     const DEV: usize = 0;
     if config.clone_fd {
         debug!("clone_fd has no effect with io_uring");
     }
+    // The reader first, then the rings, as `threads` has them. Interrupts come only over
+    // `/dev/fuse`, and are answered there, whichever loop has their request
+    let in_flight = Arc::new(InFlight::new(
+        std::iter::repeat_with(|| ch.sender()).take(1 + ring.len()),
+    ));
     let (events_tx, events) = std::sync::mpsc::channel();
     let session = CURRENT_SESSION.get();
     ring.serve(|index| {
         Box::new(RingHandler {
-            ctx: event_loop(format!("fuser-ring-{index}"), ch.clone()),
+            ctx: event_loop(
+                format!("fuser-ring-{index}"),
+                ch.clone(),
+                &in_flight,
+                index + 1,
+            ),
             session,
             exit: ExitNotice {
                 events: events_tx.clone(),
@@ -848,7 +1013,7 @@ fn serve_ring<FS: Filesystem>(
         })
     })?;
     let dev = spawn_named([("fuser-dev".to_string(), {
-        let event_loop = event_loop("fuser-dev".to_string(), ch);
+        let event_loop = event_loop("fuser-dev".to_string(), ch, &in_flight, DEV);
         let exit = ExitNotice {
             events: events_tx,
             thread: DEV,
@@ -868,11 +1033,14 @@ fn serve_ring<FS: Filesystem>(
             .recv()
             .map_err(|_| io::Error::other("BUG: every session thread exited unnoticed"))?;
         match event {
-            Event::Panicked => return Err(io::Error::other(THREAD_PANICKED)),
+            Event::Panicked => return Err(io::Error::other(Panicked)),
             Event::Exited(DEV) => {
                 join_all(threads[DEV].take())?;
                 ring.shutdown();
-                return join_all(threads.into_iter().flatten());
+                join_all(threads.into_iter().flatten())?;
+                // No interrupt is passed on to the filesystem any longer, nor holds on to it
+                in_flight.end();
+                return Ok(());
             }
             // A ring leaving cleanly before the reader means the connection is ending
             Event::Exited(thread) => join_all(threads[thread].take())?,
@@ -907,7 +1075,7 @@ fn join_all(threads: impl IntoIterator<Item = JoinHandle<io::Result<()>>>) -> io
         let res = match thread.join() {
             Ok(res) => res,
             Err(_) => {
-                return Err(io::Error::other(THREAD_PANICKED));
+                return Err(io::Error::other(Panicked));
             }
         };
         if let Err(e) = res {
@@ -927,11 +1095,14 @@ pub struct SessionUnmounter {
 
 impl SessionUnmounter {
     /// Unmount the filesystem
+    ///
+    /// # Errors
+    /// The unmount's error if it failed, as it does with `EBUSY` for a filesystem in use
+    /// where unmounting is eager, as on macOS and the BSDs. The filesystem is then still
+    /// mounted and served, and this can be called again. On macOS, what is still mounted
+    /// when the session ends or is dropped is unmounted by force.
     pub fn unmount(&mut self) -> io::Result<()> {
-        if let Some(mount) = std::mem::take(&mut *self.mount.lock()) {
-            mount.umount()?;
-        }
-        Ok(())
+        try_umount(&self.mount)
     }
 }
 
@@ -945,6 +1116,10 @@ pub(crate) struct SessionEventLoop<FS: Filesystem> {
     pub(crate) negotiated: InitFlags,
     pub(crate) kernel_capabilities: InitFlags,
     pub(crate) kernel_abi: Option<Version>,
+    /// The requests being handled, shared by the session's event loops
+    pub(crate) in_flight: Arc<InFlight>,
+    /// Which of them this is, as `in_flight` knows them
+    pub(crate) index: usize,
 }
 
 impl<FS: Filesystem> SessionEventLoop<FS> {
@@ -963,7 +1138,14 @@ impl<FS: Filesystem> SessionEventLoop<FS> {
                         // Dispatch request
                         Some(req) => {
                             if let Ok(Operation::Destroy(_)) = req.request.operation() {
-                                req.reply::<ReplyEmpty>().ok();
+                                // As libfuse does, finish destroy() before replying: the
+                                // kernel completes umount once it has the reply, and on a
+                                // fuseblk mount releases the block device with it. The reply
+                                // exists first, so that a panic in destroy() still sends EIO
+                                // rather than leaving umount waiting
+                                let reply: ReplyEmpty = req.reply();
+                                self.filesystem.destroy();
+                                reply.ok();
                                 return Ok(());
                             } else {
                                 req.dispatch(self)
@@ -1001,9 +1183,12 @@ impl<FS: Filesystem> SessionEventLoop<FS> {
             }
         };
         let req =
-            RequestWithSender::from_request(ReplySender::Ring(commit), request, self.negotiated);
+            RequestWithSender::from_request(ReplySender::ring(commit), request, self.negotiated);
         if let Ok(Operation::Destroy(_)) = req.request.operation() {
-            req.reply::<ReplyEmpty>().ok();
+            // As over `/dev/fuse`: destroy() is done before the kernel has the reply
+            let reply: ReplyEmpty = req.reply();
+            self.filesystem.destroy();
+            reply.ok();
         } else {
             req.dispatch(self)
         }
@@ -1026,6 +1211,11 @@ impl<FS: Filesystem> SessionEventLoop<FS> {
 /// unmount fails, or when the kernel connection is still alive a few seconds
 /// after a successful unmount request (e.g. a lazily unmounted filesystem that
 /// is still in use, or an unmount helper that failed without reporting it).
+///
+/// On macOS a filesystem cannot be unmounted lazily. One that is still in use
+/// when this is dropped is unmounted by force, which fails whatever its users
+/// do from then on. Not on one of the session's own threads, which a forced
+/// unmount could wait for: dropped there, a filesystem in use stays mounted.
 #[derive(Debug)]
 pub struct BackgroundSession {
     /// Which spawned session this is, as recorded in `CURRENT_SESSION`
@@ -1061,10 +1251,11 @@ impl BackgroundSession {
     /// `EBUSY` if the filesystem is still in use a few seconds after a lazy unmount
     /// detached it. Either way the session thread is left detached, as waiting for
     /// it could block indefinitely; a detached filesystem's session ends once it is
-    /// no longer in use.
+    /// no longer in use. On macOS a filesystem in use is unmounted by force instead,
+    /// as when the session is dropped.
     pub fn umount_and_join(mut self) -> io::Result<()> {
         if let Some(mount) = self.mount.take() {
-            if let Err(err) = mount.umount() {
+            if let Err(err) = mount.umount(self.last_unmount()) {
                 // The filesystem is still mounted and the session still running,
                 // so joining would block indefinitely; leave the thread detached,
                 // as before
@@ -1117,6 +1308,17 @@ impl BackgroundSession {
         CURRENT_SESSION.get() == self.id
     }
 
+    /// How the mount is unmounted when it is given up. Not by force on one of the session's
+    /// own threads: where an orderly unmount fails, a forced one may ask something of the
+    /// filesystem, which this thread would be the one to answer
+    fn last_unmount(&self) -> Unmount {
+        if self.on_session_thread() {
+            Unmount::Orderly
+        } else {
+            Unmount::Final
+        }
+    }
+
     fn own_thread_error() -> io::Error {
         io::Error::new(
             io::ErrorKind::Deadlock,
@@ -1150,7 +1352,7 @@ impl Drop for BackgroundSession {
             // session, so joining could block forever; leave the thread detached
             return;
         };
-        if let Err(err) = mount.umount() {
+        if let Err(err) = mount.umount(self.last_unmount()) {
             // Still mounted, so the session is still running and joining would
             // block indefinitely
             warn!("Failed to unmount filesystem during drop: {err}");
@@ -2132,6 +2334,310 @@ mod test {
         );
     }
 
+    /// A request blocked in the filesystem is interrupted by a signal, which the kernel
+    /// reports as FUSE_INTERRUPT. It is sent with uid 0, and reaches the filesystem though
+    /// the session only allows its owner. The first time it is answered with `EAGAIN`, and
+    /// passed on again a little later; the second time it is acted on by replying `EINTR` to
+    /// the blocked request, the interrupt itself getting no reply.
+    #[test]
+    fn interrupt_reaches_the_filesystem() {
+        check_interrupt_reaches_the_filesystem(&Config::default());
+    }
+
+    /// `interrupt_reaches_the_filesystem` over the transport that `config` asks for
+    pub(super) fn check_interrupt_reaches_the_filesystem(config: &Config) {
+        use std::collections::HashMap;
+        use std::sync::atomic::AtomicU32;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        use crate::ReplyAttr;
+        use crate::RequestId;
+
+        struct InterruptFs {
+            /// Replies of requests that were left unanswered
+            pending: Arc<Mutex<HashMap<RequestId, ReplyAttr>>>,
+            calls: Arc<AtomicUsize>,
+            /// Thread id of the process making the request that is held
+            caller: Arc<AtomicU32>,
+        }
+        impl Filesystem for InterruptFs {
+            fn getattr(
+                &self,
+                req: &Request,
+                _ino: crate::INodeNo,
+                _fh: Option<crate::FileHandle>,
+                reply: ReplyAttr,
+            ) {
+                // Only the thread the test signals is held; the mount's own lookups are not
+                if req.pid() == self.caller.load(Ordering::SeqCst) {
+                    self.pending.lock().insert(req.unique(), reply);
+                } else {
+                    reply.error(Errno::EIO);
+                }
+            }
+
+            fn interrupt(&self, _req: &Request, unique: RequestId) -> Result<(), Errno> {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err(Errno::EAGAIN);
+                }
+                let Some(reply) = self.pending.lock().remove(&unique) else {
+                    return Err(Errno::EAGAIN);
+                };
+                reply.error(Errno::EINTR);
+                Ok(())
+            }
+        }
+
+        extern "C" fn on_signal(_: libc::c_int) {}
+
+        let tmp = ManuallyDrop::new(tempfile::tempdir().unwrap());
+        let mountpoint = tmp.path().canonicalize().unwrap();
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let caller_tid = Arc::new(AtomicU32::new(0));
+        let session = Session::new(
+            InterruptFs {
+                pending: pending.clone(),
+                calls: calls.clone(),
+                caller: caller_tid.clone(),
+            },
+            &mountpoint,
+            config,
+        )
+        .unwrap();
+        assert_eq!(session.io_uring_rings() > 0, config.io_uring);
+        let bg = session.spawn().unwrap();
+
+        // A handled signal without SA_RESTART interrupts the wait for the reply
+        // SAFETY: the handler does nothing, so it is async-signal-safe
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as usize;
+            libc::sigemptyset(&mut action.sa_mask);
+            assert_eq!(
+                libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut()),
+                0
+            );
+        }
+
+        let path = mountpoint.clone();
+        let tid_slot = caller_tid.clone();
+        let caller = std::thread::spawn(move || {
+            // The test runner may have inherited the signal blocked
+            // SAFETY: only changes this thread's signal mask
+            unsafe {
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut set);
+                libc::sigaddset(&mut set, libc::SIGUSR1);
+                libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+            }
+            tid_slot.store(nix::unistd::gettid().as_raw() as u32, Ordering::SeqCst);
+            std::fs::metadata(&path)
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while pending.lock().is_empty() {
+            assert!(
+                !caller.is_finished() && std::time::Instant::now() < deadline,
+                "the caller's getattr is held"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // SAFETY: plain syscall, signalling a thread of this process
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_tgkill,
+                libc::getpid(),
+                caller_tid.load(Ordering::SeqCst),
+                libc::SIGUSR1,
+            )
+        };
+        assert_eq!(rc, 0);
+
+        while !caller.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // Should the interrupt not be passed on again, so that the test fails rather than hangs
+        for (_, reply) in pending.lock().drain() {
+            reply.error(Errno::EIO);
+        }
+        let result = caller.join().unwrap();
+        let calls = calls.load(Ordering::SeqCst);
+        drop(bg);
+        ManuallyDrop::into_inner(tmp);
+
+        assert!(calls >= 2, "EAGAIN must have the interrupt passed on again");
+        assert_eq!(
+            result
+                .expect_err("the request was interrupted")
+                .raw_os_error(),
+            Some(libc::EINTR)
+        );
+    }
+
+    /// The kernel would send an interrupt answered `EAGAIN` again at once, ahead of every
+    /// other request, so that the session thread reading it could do nothing else. fuser
+    /// passes it on again itself instead, a little later each time: while the filesystem
+    /// answers `EAGAIN`, as for a request that it has not recorded yet, the session's other
+    /// thread goes on serving other requests, and the filesystem is not asked over and over
+    #[test]
+    fn an_interrupt_answered_eagain_holds_up_no_other_request() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::AtomicU32;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+        use std::time::Instant;
+
+        use crate::RequestId;
+
+        /// How long interrupts are answered `EAGAIN` for
+        const RECORDING: Duration = Duration::from_millis(300);
+
+        #[derive(Default)]
+        struct Shared {
+            /// Thread id of the process whose request is held
+            caller: AtomicU32,
+            /// That request is held, and its session thread with it
+            holding: AtomicBool,
+            interrupted: Mutex<bool>,
+            wake: parking_lot::Condvar,
+            /// When interrupt() was first called, and how often it has been
+            first: Mutex<Option<Instant>>,
+            calls: AtomicUsize,
+        }
+        struct SlowToRecordFs(Arc<Shared>);
+        impl Filesystem for SlowToRecordFs {
+            fn getattr(
+                &self,
+                req: &Request,
+                _ino: crate::INodeNo,
+                _fh: Option<crate::FileHandle>,
+                reply: crate::ReplyAttr,
+            ) {
+                if req.pid() != self.0.caller.load(Ordering::SeqCst) {
+                    reply.error(Errno::EIO);
+                    return;
+                }
+                self.0.holding.store(true, Ordering::SeqCst);
+                let mut interrupted = self.0.interrupted.lock();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !*interrupted
+                    && !self
+                        .0
+                        .wake
+                        .wait_until(&mut interrupted, deadline)
+                        .timed_out()
+                {}
+                reply.error(if *interrupted {
+                    Errno::EINTR
+                } else {
+                    Errno::ETIMEDOUT
+                });
+            }
+
+            fn interrupt(&self, _req: &Request, _unique: RequestId) -> Result<(), Errno> {
+                self.0.calls.fetch_add(1, Ordering::SeqCst);
+                let first = *self.0.first.lock().get_or_insert_with(Instant::now);
+                if first.elapsed() < RECORDING {
+                    return Err(Errno::EAGAIN);
+                }
+                *self.0.interrupted.lock() = true;
+                self.0.wake.notify_all();
+                Ok(())
+            }
+        }
+
+        extern "C" fn on_signal(_: libc::c_int) {}
+
+        let tmp = ManuallyDrop::new(tempfile::tempdir().unwrap());
+        let mountpoint = tmp.path().canonicalize().unwrap();
+        let config = Config {
+            n_threads: Some(2),
+            ..Config::default()
+        };
+        let fs = Arc::new(Shared::default());
+        let bg = Session::new(SlowToRecordFs(fs.clone()), &mountpoint, &config)
+            .unwrap()
+            .spawn()
+            .unwrap();
+
+        // A handled signal without SA_RESTART interrupts the wait for the reply
+        // SAFETY: the handler does nothing, so it is async-signal-safe
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as usize;
+            libc::sigemptyset(&mut action.sa_mask);
+            assert_eq!(
+                libc::sigaction(libc::SIGUSR2, &action, std::ptr::null_mut()),
+                0
+            );
+        }
+        let (tid_sender, tid) = std::sync::mpsc::channel();
+        let caller = std::thread::spawn({
+            let path = mountpoint.clone();
+            let fs = fs.clone();
+            move || {
+                // SAFETY: only changes this thread's signal mask
+                unsafe {
+                    let mut set: libc::sigset_t = std::mem::zeroed();
+                    libc::sigemptyset(&mut set);
+                    libc::sigaddset(&mut set, libc::SIGUSR2);
+                    libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+                }
+                // Known before it asks, so that its request is the one held
+                let tid = nix::unistd::gettid().as_raw() as u32;
+                fs.caller.store(tid, Ordering::SeqCst);
+                tid_sender.send(tid).unwrap();
+                std::fs::metadata(&path)
+            }
+        });
+        let caller_tid = tid.recv().unwrap();
+        while !fs.holding.load(Ordering::SeqCst) && !caller.is_finished() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            fs.holding.load(Ordering::SeqCst),
+            "the caller's getattr is held"
+        );
+        // SAFETY: plain syscall, signalling a thread of this process
+        let rc =
+            unsafe { libc::syscall(libc::SYS_tgkill, libc::getpid(), caller_tid, libc::SIGUSR2) };
+        assert_eq!(rc, 0);
+        // Its getattr gives up after a while
+        while fs.calls.load(Ordering::SeqCst) == 0 && !caller.is_finished() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            fs.calls.load(Ordering::SeqCst) > 0,
+            "the interrupt reached the filesystem"
+        );
+
+        // Another request, while the interrupt is answered EAGAIN
+        let asked = Instant::now();
+        let other = std::fs::metadata(&mountpoint);
+        let took = asked.elapsed();
+        let still_eagain = fs.first.lock().unwrap().elapsed() < RECORDING;
+
+        let result = caller.join().unwrap();
+        let calls = fs.calls.load(Ordering::SeqCst);
+        drop(bg);
+        ManuallyDrop::into_inner(tmp);
+
+        assert_eq!(other.unwrap_err().raw_os_error(), Some(libc::EIO));
+        assert!(
+            still_eagain && took < RECORDING / 2,
+            "another request took {took:?} while an interrupt was answered EAGAIN"
+        );
+        assert_eq!(
+            result
+                .expect_err("the request was interrupted")
+                .raw_os_error(),
+            Some(libc::EINTR)
+        );
+        assert!(calls < 20, "interrupt() was called {calls} times");
+    }
+
     /// Dropping a BackgroundSession must unmount the filesystem and wait for the
     /// session to end, so that Filesystem::destroy has run when drop returns.
     #[test]
@@ -2140,7 +2646,7 @@ mod test {
             destroyed: Arc<std::sync::atomic::AtomicBool>,
         }
         impl Filesystem for DestroyFs {
-            fn destroy(&mut self) {
+            fn destroy(&self) {
                 // Give drop a chance to return early: without the join, drop
                 // consistently wins this race and the assertion below fails
                 std::thread::sleep(std::time::Duration::from_millis(200));
@@ -2249,7 +2755,7 @@ mod test {
             ) {
                 panic!("deliberate panic from a test filesystem's getattr()");
             }
-            fn destroy(&mut self) {
+            fn destroy(&self) {
                 self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
         }
@@ -2315,7 +2821,7 @@ mod test {
     }
 
     impl Filesystem for FillFs {
-        fn destroy(&mut self) {
+        fn destroy(&self) {
             self.destroyed
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
@@ -3028,7 +3534,7 @@ mod test {
             );
         }
 
-        fn destroy(&mut self) {
+        fn destroy(&self) {
             // Whatever is still held is dropped here, on the session's own thread
             drop(self.session.lock().take());
             self.results.send(Ok(())).unwrap();
@@ -3259,7 +3765,7 @@ mod test {
                 );
             }
 
-            fn destroy(&mut self) {
+            fn destroy(&self) {
                 let _ = self.destroyed.send(());
             }
         }
@@ -3318,6 +3824,268 @@ mod test {
         }
         let path = std::path::PathBuf::from(format!("/sys/fs/fuse/connections/{}/abort", device?));
         path.exists().then_some(path)
+    }
+
+    /// As in libfuse, `destroy` finishes before FUSE_DESTROY is answered, since the kernel
+    /// completes umount, and on fuseblk releases the device, once it has the reply. It runs
+    /// once: ending the session afterwards does not call it again
+    #[test]
+    fn destroy_runs_before_the_destroy_reply_and_only_once() {
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+
+        struct ReplyCheckingFs {
+            kernel: UnixStream,
+            calls: AtomicU64,
+        }
+        impl Filesystem for ReplyCheckingFs {
+            fn destroy(&self) {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let mut byte = [0u8; 1];
+                assert_eq!(
+                    (&self.kernel).read(&mut byte).unwrap_err().kind(),
+                    io::ErrorKind::WouldBlock,
+                    "FUSE_DESTROY was answered before destroy() ran"
+                );
+            }
+        }
+
+        let (kernel, device) = UnixStream::pair().unwrap();
+        kernel.set_nonblocking(true).unwrap();
+        let ch = Channel::new(Arc::new(DevFuse::new(File::from(OwnedFd::from(device)))));
+        let se = SessionEventLoop {
+            thread_name: "test".to_string(),
+            in_flight: Arc::new(InFlight::new([ch.sender()])),
+            index: 0,
+            ch,
+            filesystem: Arc::new(FilesystemHolder::new(ReplyCheckingFs {
+                kernel: kernel.try_clone().unwrap(),
+                calls: AtomicU64::new(0),
+            })),
+            allowed: SessionACL::All,
+            session_owner: geteuid(),
+            negotiated: InitFlags::empty(),
+            kernel_capabilities: InitFlags::empty(),
+            kernel_abi: None,
+        };
+
+        let unique: u64 = 4;
+        let mut destroy = [0u8; 40];
+        destroy[0..4].copy_from_slice(&40u32.to_ne_bytes());
+        destroy[4..8].copy_from_slice(&(abi::fuse_opcode::FUSE_DESTROY as u32).to_ne_bytes());
+        destroy[8..16].copy_from_slice(&unique.to_ne_bytes());
+        (&kernel).write_all(&destroy).unwrap();
+        se.event_loop().unwrap();
+
+        let mut reply = [0u8; 16];
+        kernel.set_nonblocking(false).unwrap();
+        (&kernel).read_exact(&mut reply).unwrap();
+        let error = i32::from_ne_bytes(reply[4..8].try_into().unwrap());
+        let reply_unique = u64::from_ne_bytes(reply[8..16].try_into().unwrap());
+        assert_eq!((error, reply_unique), (0, unique));
+
+        // What run() does once the event loops have ended
+        se.filesystem.destroy();
+        let calls = &se.filesystem.fs.as_ref().unwrap().calls;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// A panic in `destroy` still answers FUSE_DESTROY, with EIO: otherwise umount, and the
+    /// other workers waiting for it to finish, would wait forever
+    #[test]
+    fn destroy_reply_is_sent_when_destroy_panics() {
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+
+        struct PanickingFs;
+        impl Filesystem for PanickingFs {
+            fn destroy(&self) {
+                panic!("destroy failed");
+            }
+        }
+
+        let (kernel, device) = UnixStream::pair().unwrap();
+        // Without a reply this would wait forever, as umount would
+        kernel
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let ch = Channel::new(Arc::new(DevFuse::new(File::from(OwnedFd::from(device)))));
+        let se = SessionEventLoop {
+            thread_name: "test".to_string(),
+            in_flight: Arc::new(InFlight::new([ch.sender()])),
+            index: 0,
+            ch,
+            filesystem: Arc::new(FilesystemHolder::new(PanickingFs)),
+            allowed: SessionACL::All,
+            session_owner: geteuid(),
+            negotiated: InitFlags::empty(),
+            kernel_capabilities: InitFlags::empty(),
+            kernel_abi: None,
+        };
+
+        let unique: u64 = 4;
+        let mut destroy = [0u8; 40];
+        destroy[0..4].copy_from_slice(&40u32.to_ne_bytes());
+        destroy[4..8].copy_from_slice(&(abi::fuse_opcode::FUSE_DESTROY as u32).to_ne_bytes());
+        destroy[8..16].copy_from_slice(&unique.to_ne_bytes());
+        (&kernel).write_all(&destroy).unwrap();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| se.event_loop()));
+        assert!(result.is_err(), "destroy() should have panicked");
+
+        let mut reply = [0u8; 16];
+        (&kernel).read_exact(&mut reply).unwrap();
+        let error = i32::from_ne_bytes(reply[4..8].try_into().unwrap());
+        let reply_unique = u64::from_ne_bytes(reply[8..16].try_into().unwrap());
+        assert_eq!((error, reply_unique), (-libc::EIO, unique));
+    }
+
+    #[repr(C, align(8))]
+    struct AlignedRequest([u8; 48]);
+
+    /// A request with no body beyond `extra`, as the kernel would send it
+    fn raw_request(opcode: abi::fuse_opcode, unique: u64, extra: &[u8]) -> AlignedRequest {
+        let len = 40 + extra.len();
+        let mut data = AlignedRequest([0; 48]);
+        data.0[0..4].copy_from_slice(&(len as u32).to_ne_bytes());
+        data.0[4..8].copy_from_slice(&(opcode as u32).to_ne_bytes());
+        data.0[8..16].copy_from_slice(&unique.to_ne_bytes());
+        data.0[16..24].copy_from_slice(&1u64.to_ne_bytes());
+        data.0[40..len].copy_from_slice(extra);
+        data
+    }
+
+    /// The methods an `OrderFs` ran, in order
+    type Events = Arc<std::sync::Mutex<Vec<&'static str>>>;
+
+    /// Records which methods ran, in order. `statfs` waits for `release_statfs` once it has
+    /// recorded that it started
+    struct OrderFs {
+        events: Events,
+        release_statfs: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    impl Filesystem for OrderFs {
+        fn statfs(&self, _req: &Request, _ino: crate::INodeNo, reply: crate::ReplyStatfs) {
+            self.events.lock().unwrap().push("statfs start");
+            let _ = self
+                .release_statfs
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(10));
+            self.events.lock().unwrap().push("statfs end");
+            reply.error(Errno::ENOSYS);
+        }
+        fn forget(&self, _req: &Request, _ino: crate::INodeNo, _nlookup: u64) {
+            self.events.lock().unwrap().push("forget");
+        }
+        fn destroy(&self) {
+            self.events.lock().unwrap().push("destroy");
+        }
+    }
+
+    fn order_fs_session() -> (
+        Arc<SessionEventLoop<OrderFs>>,
+        std::os::unix::net::UnixStream,
+        Events,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (kernel, device) = std::os::unix::net::UnixStream::pair().unwrap();
+        kernel
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (release, release_statfs) = std::sync::mpsc::channel();
+        let ch = Channel::new(Arc::new(DevFuse::new(File::from(OwnedFd::from(device)))));
+        let se = Arc::new(SessionEventLoop {
+            thread_name: "test".to_string(),
+            in_flight: Arc::new(InFlight::new([ch.sender()])),
+            index: 0,
+            ch,
+            filesystem: Arc::new(FilesystemHolder::new(OrderFs {
+                events: events.clone(),
+                release_statfs: std::sync::Mutex::new(release_statfs),
+            })),
+            allowed: SessionACL::All,
+            session_owner: geteuid(),
+            negotiated: InitFlags::empty(),
+            kernel_capabilities: InitFlags::empty(),
+            kernel_abi: None,
+        });
+        (se, kernel, events, release)
+    }
+
+    /// What the kernel still sends after destroy() has been called is not dispatched:
+    /// requests are answered EIO, and forgets, which take no reply, are dropped
+    #[test]
+    fn requests_after_destroy_are_not_dispatched() {
+        use std::io::Read;
+
+        let (se, kernel, events, _release) = order_fs_session();
+        se.filesystem.destroy();
+
+        let forget = raw_request(abi::fuse_opcode::FUSE_FORGET, 6, &1u64.to_ne_bytes());
+        RequestWithSender::new(
+            ReplySender::Channel(se.ch.sender()),
+            &forget.0,
+            se.negotiated,
+        )
+        .unwrap()
+        .dispatch(&se);
+        let statfs = raw_request(abi::fuse_opcode::FUSE_STATFS, 8, &[]);
+        RequestWithSender::new(
+            ReplySender::Channel(se.ch.sender()),
+            &statfs.0[..40],
+            se.negotiated,
+        )
+        .unwrap()
+        .dispatch(&se);
+
+        // The only reply is the statfs one: the forget got none
+        let mut reply = [0u8; 16];
+        (&kernel).read_exact(&mut reply).unwrap();
+        let error = i32::from_ne_bytes(reply[4..8].try_into().unwrap());
+        let reply_unique = u64::from_ne_bytes(reply[8..16].try_into().unwrap());
+        assert_eq!((error, reply_unique), (-libc::EIO, 8));
+        assert_eq!(*events.lock().unwrap(), vec!["destroy"]);
+    }
+
+    /// destroy() waits for a request another worker is still handling to return
+    #[test]
+    fn destroy_waits_for_requests_being_dispatched() {
+        let (se, _kernel, events, release) = order_fs_session();
+        let dispatcher = {
+            let se = se.clone();
+            std::thread::spawn(move || {
+                let statfs = raw_request(abi::fuse_opcode::FUSE_STATFS, 4, &[]);
+                RequestWithSender::new(
+                    ReplySender::Channel(se.ch.sender()),
+                    &statfs.0[..40],
+                    se.negotiated,
+                )
+                .unwrap()
+                .dispatch(&se);
+            })
+        };
+        while events.lock().unwrap().is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let destroyer = {
+            let se = se.clone();
+            std::thread::spawn(move || se.filesystem.destroy())
+        };
+
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["statfs start"],
+            "destroy() ran while statfs was still being handled"
+        );
+        release.send(()).unwrap();
+        dispatcher.join().unwrap();
+        destroyer.join().unwrap();
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["statfs start", "statfs end", "destroy"]
+        );
     }
 }
 
@@ -3662,7 +4430,7 @@ pub(crate) mod uring_test {
             }
             Ok(())
         }
-        fn destroy(&mut self) {
+        fn destroy(&self) {
             self.destroyed.fetch_add(1, Ordering::SeqCst);
         }
         fn lookup(&self, _req: &Request, _parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
@@ -4356,11 +5124,14 @@ pub(crate) mod uring_test {
             }
         }
         fn event_loop<FS: Filesystem>(fs: FS) -> SessionEventLoop<FS> {
-            let device = Arc::new(DevFuse(File::open("/dev/null").unwrap()));
+            let device = Arc::new(DevFuse::new(File::open("/dev/null").unwrap()));
+            let ch = Channel::new(device);
             SessionEventLoop {
                 thread_name: "test".into(),
-                ch: Channel::new(device),
-                filesystem: Arc::new(FilesystemHolder { fs: Some(fs) }),
+                in_flight: Arc::new(InFlight::new([ch.sender()])),
+                index: 0,
+                ch,
+                filesystem: Arc::new(FilesystemHolder::new(fs)),
                 allowed: SessionACL::All,
                 session_owner: geteuid(),
                 negotiated: InitFlags::empty(),
@@ -4425,12 +5196,13 @@ pub(crate) mod uring_test {
             }
         }
         let kept = |opt_in: bool, access: i32| -> bool {
+            let ch = Channel::new(Arc::new(DevFuse::new(File::open("/dev/null").unwrap())));
             let se = SessionEventLoop {
                 thread_name: "test".into(),
-                ch: Channel::new(Arc::new(DevFuse(File::open("/dev/null").unwrap()))),
-                filesystem: Arc::new(FilesystemHolder {
-                    fs: Some(Opens(opt_in)),
-                }),
+                in_flight: Arc::new(InFlight::new([ch.sender()])),
+                index: 0,
+                ch,
+                filesystem: Arc::new(FilesystemHolder::new(Opens(opt_in))),
                 allowed: SessionACL::All,
                 session_owner: geteuid(),
                 negotiated: InitFlags::empty(),
@@ -4465,6 +5237,236 @@ pub(crate) mod uring_test {
                 assert_eq!(kept(opt_in, access), opt_in, "access {access}");
             }
         }
+    }
+
+    /// An event loop of a session that is not connected to a kernel, for requests that tests
+    /// hand to `handle_fetch` from made-up ring commits
+    fn unconnected_event_loop<FS: Filesystem>(fs: FS) -> SessionEventLoop<FS> {
+        let device = Arc::new(DevFuse::new(File::open("/dev/null").unwrap()));
+        let ch = Channel::new(device);
+        SessionEventLoop {
+            thread_name: "test".into(),
+            in_flight: Arc::new(InFlight::new([ch.sender()])),
+            index: 0,
+            ch,
+            filesystem: Arc::new(FilesystemHolder::new(fs)),
+            allowed: SessionACL::All,
+            session_owner: geteuid(),
+            negotiated: InitFlags::empty(),
+            kernel_capabilities: InitFlags::empty(),
+            kernel_abi: None,
+        }
+    }
+
+    /// Every way of answering a ring request takes it out of those its event loop tracks for
+    /// interrupts: `data()`, `fill()`, `read_from()` and a zero-copied write's `write_to()` and
+    /// `copy_to_write()`. One left in would never be let go of
+    #[test]
+    fn every_ring_answer_untracks_its_request() {
+        use std::sync::OnceLock;
+
+        use zerocopy::IntoBytes;
+
+        use crate::ZeroCopyWrite;
+        use crate::ll::fuse_abi::fuse_opcode;
+        use crate::ll::fuse_abi::fuse_read_in;
+        use crate::uring::fetch::SplitRequest;
+        use crate::uring::ring::test::fetched_header;
+        use crate::uring::ring::test::release;
+        use crate::uring::ring::test::zero_copied_write_commit;
+        use crate::uring::ring::test::zero_copy_queue_commit;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Answer {
+            Data,
+            Fill,
+            ReadFrom,
+            WriteTo,
+            CopyToWrite,
+        }
+        struct Answers {
+            answer: Answer,
+            in_flight: Arc<OnceLock<Arc<InFlight>>>,
+            /// What the session tracked while the handler ran
+            tracked: Arc<Mutex<Vec<u64>>>,
+        }
+        impl Answers {
+            fn record(&self) {
+                *self.tracked.lock() = self.in_flight.get().unwrap().tracked(0);
+            }
+        }
+        impl Filesystem for Answers {
+            fn zero_copy_writes(&self) -> bool {
+                true
+            }
+            fn read(
+                &self,
+                _req: &Request,
+                _ino: INodeNo,
+                _fh: FileHandle,
+                _offset: u64,
+                _size: u32,
+                _flags: crate::OpenFlags,
+                _lock_owner: Option<crate::LockOwner>,
+                reply: ReplyData,
+            ) {
+                self.record();
+                match self.answer {
+                    Answer::Data => reply.data(b"abc"),
+                    Answer::Fill => reply.fill(3, |buf| {
+                        buf.copy_from_slice(b"abc");
+                        Ok(3)
+                    }),
+                    Answer::ReadFrom => reply.read_from(File::open("/dev/zero").unwrap(), 0, 3),
+                    Answer::WriteTo | Answer::CopyToWrite => unreachable!(),
+                }
+            }
+            fn write(
+                &self,
+                _req: &Request,
+                _ino: INodeNo,
+                _fh: FileHandle,
+                _offset: u64,
+                _data: &[u8],
+                _write_flags: crate::WriteFlags,
+                _flags: crate::OpenFlags,
+                _lock_owner: Option<crate::LockOwner>,
+                reply: ReplyWrite,
+            ) {
+                reply.error(Errno::EROFS);
+            }
+            fn write_zero_copy(
+                &self,
+                _req: &Request,
+                _ino: INodeNo,
+                _fh: FileHandle,
+                offset: u64,
+                data: ZeroCopyWrite,
+                _write_flags: crate::WriteFlags,
+                _flags: crate::OpenFlags,
+                _lock_owner: Option<crate::LockOwner>,
+                reply: ReplyWrite,
+            ) {
+                self.record();
+                match self.answer {
+                    Answer::WriteTo => {
+                        data.write_to(File::open("/dev/null").unwrap(), offset, reply)
+                    }
+                    Answer::CopyToWrite => data.copy_to_write(reply),
+                    Answer::Data | Answer::Fill | Answer::ReadFrom => unreachable!(),
+                }
+            }
+        }
+
+        const UNIQUE: u64 = 11;
+        for answer in [
+            Answer::Data,
+            Answer::Fill,
+            Answer::ReadFrom,
+            Answer::WriteTo,
+            Answer::CopyToWrite,
+        ] {
+            let in_flight = Arc::new(OnceLock::new());
+            let tracked = Arc::new(Mutex::new(Vec::new()));
+            let se = unconnected_event_loop(Answers {
+                answer,
+                in_flight: in_flight.clone(),
+                tracked: tracked.clone(),
+            });
+            in_flight.set(se.in_flight.clone()).unwrap();
+            let (commit, zero_copy_write) = match answer {
+                Answer::Data | Answer::Fill | Answer::ReadFrom => {
+                    let read_in = fuse_read_in {
+                        fh: 1,
+                        offset: 0,
+                        size: 3,
+                        read_flags: 0,
+                        lock_owner: 0,
+                        flags: libc::O_RDONLY,
+                        padding: 0,
+                    };
+                    let opcode = fuse_opcode::FUSE_READ as u32;
+                    (
+                        zero_copy_queue_commit(UNIQUE, opcode, read_in.as_bytes()),
+                        None,
+                    )
+                }
+                Answer::WriteTo | Answer::CopyToWrite => {
+                    (zero_copied_write_commit(UNIQUE, 0, 3000), Some(3000))
+                }
+            };
+            let header = fetched_header(&commit);
+            let request = SplitRequest {
+                in_out: &header.in_out,
+                op_in: &header.op_in,
+                payload: &[],
+                zero_copy_write,
+            };
+            se.handle_fetch(commit.clone(), request);
+            release(&commit);
+            assert_eq!(
+                *tracked.lock(),
+                [UNIQUE],
+                "{answer:?}: tracked while handled"
+            );
+            assert!(
+                se.in_flight.tracked(0).is_empty(),
+                "{answer:?}: still tracked once answered"
+            );
+        }
+    }
+
+    /// A DESTROY fetched over a ring is answered once `destroy()` returned, as over `/dev/fuse`:
+    /// the kernel completes the unmount once it has the reply
+    #[test]
+    fn a_ring_destroy_is_answered_after_destroy() {
+        use std::sync::OnceLock;
+
+        use crate::ll::fuse_abi::fuse_opcode;
+        use crate::uring::fetch::SplitRequest;
+        use crate::uring::ring::RingCommit;
+        use crate::uring::ring::test::entry_state;
+        use crate::uring::ring::test::fetched_header;
+        use crate::uring::ring::test::release;
+        use crate::uring::ring::test::zero_copy_queue_commit;
+
+        struct Destroyed {
+            commit: Arc<OnceLock<RingCommit>>,
+            /// The state of the DESTROY's entry as `destroy()` ran
+            seen: Arc<Mutex<Option<&'static str>>>,
+        }
+        impl Filesystem for Destroyed {
+            fn destroy(&self) {
+                if let Some(commit) = self.commit.get() {
+                    *self.seen.lock() = Some(entry_state(commit));
+                }
+            }
+        }
+
+        let commit = zero_copy_queue_commit(13, fuse_opcode::FUSE_DESTROY as u32, &[]);
+        let slot = Arc::new(OnceLock::new());
+        let seen = Arc::new(Mutex::new(None));
+        let se = unconnected_event_loop(Destroyed {
+            commit: slot.clone(),
+            seen: seen.clone(),
+        });
+        slot.set(commit.clone()).unwrap();
+        let header = fetched_header(&commit);
+        let request = SplitRequest {
+            in_out: &header.in_out,
+            op_in: &header.op_in,
+            payload: &[],
+            zero_copy_write: None,
+        };
+        se.handle_fetch(commit.clone(), request);
+        let after = entry_state(&commit);
+        release(&commit);
+        assert_eq!(
+            *seen.lock(),
+            Some("Dispatched"),
+            "not answered during destroy()"
+        );
+        assert_eq!(after, "Pending", "answered after destroy()");
     }
 
     /// Writes over rings in whichever mode the kernel and the caller's privileges give, and as
@@ -5183,7 +6185,12 @@ pub(crate) mod uring_test {
         }
         let tmp = ManuallyDrop::new(tempfile::tempdir().unwrap());
         let mountpoint = tmp.path().canonicalize().unwrap();
-        let device = DevFuse::open().unwrap();
+        // A plain file rather than a `DevFuse`, so that the session takes the only descriptor
+        let device = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(DevFuse::PATH)
+            .unwrap();
         let options = format!(
             "fd={},rootmode=40000,user_id={},group_id={}",
             std::os::fd::AsRawFd::as_raw_fd(&device),
@@ -5199,7 +6206,7 @@ pub(crate) mod uring_test {
         )
         .unwrap();
         let detach = Detach(mountpoint.clone());
-        let fd = OwnedFd::from(device.0);
+        let fd = OwnedFd::from(device);
         let session =
             Session::from_fd(RingFs::default(), fd, SessionACL::Owner, ring_config()).unwrap();
         assert!(session.ring.is_some());
@@ -5540,7 +6547,7 @@ pub(crate) mod uring_test {
         let _serial = serial();
         let send = |conn_dead: bool| {
             let commit = crate::uring::ring::test::refused_commit(conn_dead);
-            <ReplyRaw as Reply>::new(ll::RequestId(7), ReplySender::Ring(commit))
+            <ReplyRaw as Reply>::new(ll::RequestId(7), ReplySender::ring(commit))
                 .send_ll(&ResponseEmpty);
         };
         // Scoped to the ring's causes: a /dev/fuse test running alongside may log the same
@@ -5590,6 +6597,18 @@ pub(crate) mod uring_test {
         // The dead mount stays in the table after an abort, as after any abort
         let _ = nix::mount::umount2(&m.mountpoint, nix::mount::MntFlags::MNT_DETACH);
         m.finish();
+    }
+
+    /// The kernel sends the interrupt of a request that came over a ring through `/dev/fuse`,
+    /// and it reaches the filesystem as it does over `/dev/fuse` alone
+    #[test]
+    fn interrupt_of_a_ring_request_reaches_the_filesystem() {
+        let _serial = serial();
+        if let Some(why) = uring_unavailable() {
+            eprintln!("skipping interrupt_of_a_ring_request_reaches_the_filesystem: {why}");
+            return;
+        }
+        super::test::check_interrupt_reaches_the_filesystem(&ring_config());
     }
 
     /// Where the kernel advertises the transport the runtime tests must have run, not skipped
