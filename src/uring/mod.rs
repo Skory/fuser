@@ -138,10 +138,10 @@ pub(crate) enum NewError {
 }
 
 impl NewError {
-    /// A refusal with `err`'s errno, `EIO` when it has none.
+    /// A refusal with the errno of `err`, its OS error or else that of its kind.
     pub(crate) fn refused(err: io::Error) -> Self {
         NewError::Refused {
-            errno: err.raw_os_error().unwrap_or(libc::EIO),
+            errno: crate::Errno::of_io_error(&err).code(),
             err,
         }
     }
@@ -255,8 +255,12 @@ impl RingSet {
             let (sq, cq) = ring_sizes(qids.len() * depth as usize);
             // Once a ring pinned its pools, falling back would drop what was asked for
             let fail = |err| NewError::after_registration(set.pools_registered, err);
-            let mut io = RingIo::open(sq, cq)
-                .map_err(|err| fail(io::Error::other(format!("io_uring_setup failed ({err})"))))?;
+            let mut io = RingIo::open(sq, cq).map_err(|err| {
+                fail(io::Error::new(
+                    err.kind(),
+                    format!("io_uring_setup failed ({err})"),
+                ))
+            })?;
             let ring =
                 Ring::new(index, mounted, device.clone(), &qids, depth, buf).map_err(fail)?;
             // One table per ring: the pools, then an empty slot per entry for zero-copy
@@ -295,7 +299,10 @@ impl RingSet {
         set.threads = spawn_named(bodies).map_err(|err| {
             NewError::after_registration(
                 set.pools_registered,
-                io::Error::other(format!("creating the ring threads failed ({err})")),
+                io::Error::new(
+                    err.kind(),
+                    format!("creating the ring threads failed ({err})"),
+                ),
             )
         })?;
         if let (true, Some(bufs)) = (set.pools_registered, set.pool_bufs) {

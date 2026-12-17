@@ -155,6 +155,11 @@ Bug fixes:
 * Android: `XattrFlags` and `FallocateFlags` have their named flags, as on Linux
 * A WRITE whose size disagrees with the data that follows it is refused as malformed instead of
   panicking
+* An `io::Error` without an OS error converts to the `Errno` of its kind (`InvalidInput` is
+  `EINVAL`, `NotFound` is `ENOENT`, `Unsupported` is `EOPNOTSUPP`, ...) instead of always to
+  `EIO`, and so does an `io::ErrorKind`. An `init()` that fails with such an error, and an
+  io_uring setup refused before the session starts, answer the kernel's INIT with that errno
+  rather than `EIO`
 * The `simple` example serves one request at a time with `--n-threads` above 1, as its async
   API mode does. Concurrent creates used to give files the same inode number, and could panic
   the server

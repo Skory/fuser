@@ -603,7 +603,7 @@ impl<FS: Filesystem> Session<FS> {
             };
             let res = filesystem.init(Request::ref_cast(request.header()), &mut config);
             if let Err(error) = res {
-                let errno = Errno::from_i32(error.raw_os_error().unwrap_or(0));
+                let errno = Errno::of_io_error(&error);
                 <ReplyRaw as Reply>::new(request.unique(), ReplySender::Channel(self.ch.sender()))
                     .send_ll(&ResponseErrno(errno));
                 return Err(error);

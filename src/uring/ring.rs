@@ -1760,7 +1760,7 @@ impl Ring {
                 ),
             };
             NewError::Refused {
-                errno: err.raw_os_error().unwrap_or(libc::EIO),
+                errno: crate::Errno::of_io_error(&err).code(),
                 err: io::Error::new(
                     err.kind(),
                     format!(
