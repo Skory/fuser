@@ -20,8 +20,7 @@
   `n_threads`, and `Session::io_uring_rings()`, the number of rings serving a session, 0 over
   `/dev/fuse`
 * Add `InitFlags::FUSE_HAS_IO_URING_BUFPOOL` and, with the `io-uring` feature,
-  `FopenFlags::FOPEN_IO_URING_ZERO_COPY` (FUSE ABI 7.46, Linux 7.3). fuser does not act on
-  either yet: the kernel copies as before for a file opened with the flag
+  `FopenFlags::FOPEN_IO_URING_ZERO_COPY` (FUSE ABI 7.46, Linux 7.3)
 * Add `Config::io_uring_bufpool` (default true) and `Config::io_uring_bufpool_buffers`: on a
   kernel with `FUSE_HAS_IO_URING_BUFPOOL` (Linux 7.3), each io_uring queue shares a pool of
   payload buffers that the kernel lends to requests, instead of a buffer per entry, so a
@@ -33,6 +32,16 @@
   io_uring fixed buffers, so the kernel copies payloads through their pinned pages. The pools
   are then pinned in full, against `RLIMIT_MEMLOCK` without `CAP_IPC_LOCK`; if registration
   is refused the session does not start, and the error names the limit
+* Add zero-copy reads (Linux 7.3): with `Config::io_uring_zero_copy` the io_uring queues are
+  created zero-copy, and a read of a file opened with `FOPEN_IO_URING_ZERO_COPY` arrives as
+  the reader's own pages. `ReplyData::read_from(file, offset, len)` fills them straight from
+  a file with `IORING_OP_READ_FIXED`, with no copy in userspace; on every other request and
+  transport it `pread`s into the reply buffer. `data()` and `fill()` still work on a
+  zero-copied read, through a slower bounce copy. Zero-copy needs `CAP_SYS_ADMIN`; without it
+  the session warns and runs plain buffer pools (`IoUringMode::ZeroCopy` or `Bufpool`).
+  Open and create replies drop `FOPEN_IO_URING_ZERO_COPY` unless the queue is zero-copy and
+  the file is opened read-only, so a filesystem may set it on every open. Add
+  `ReplyData::is_zero_copy()` and the `zc_passthrough` example
 
 ## 0.19.0 - 2026-11-20
 

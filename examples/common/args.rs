@@ -46,6 +46,9 @@ pub struct CommonArgs {
     /// Register the buffer pools as io_uring fixed buffers (pins them; RLIMIT_MEMLOCK)
     #[clap(long)]
     pub io_uring_register_bufpool: bool,
+    /// Ask for zero-copy queues (Linux 7.3, CAP_SYS_ADMIN; buffer pools otherwise)
+    #[clap(long)]
+    pub io_uring_zero_copy: bool,
 }
 
 impl CommonArgs {
@@ -69,6 +72,7 @@ impl CommonArgs {
         config.io_uring_bufpool = !self.no_io_uring_bufpool;
         config.io_uring_bufpool_buffers = self.io_uring_bufpool_buffers;
         config.io_uring_register_bufpool = self.io_uring_register_bufpool;
+        config.io_uring_zero_copy = self.io_uring_zero_copy;
         config
     }
 }

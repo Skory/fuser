@@ -49,12 +49,21 @@ impl PayloadBuf {
 
 /// One queue's buffer pool, as handed to the kernel with `ADD_BUFPOOL`: `nr_bufs` buffers of
 /// `buf` bytes at `base`. The kernel cuts the pool at its own payload size, so `buf` must
-/// be exactly that size.
+/// be exactly that size. `zero_copy` when the queue was created with `FUSE_URING_ZERO_COPY`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Pool {
     pub(crate) base: NonNull<u8>,
     pub(crate) buf: usize,
     pub(crate) nr_bufs: u32,
+    pub(crate) zero_copy: bool,
+}
+
+/// A zero-copied `FUSE_READ`: the reader's `len` bytes of pages sit in the entry's slot of the
+/// ring's fixed-buffer table, where only fixed-buffer operations can reach them, and the
+/// request has no payload buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ZeroCopyRead {
+    pub(crate) len: u32,
 }
 
 /// Where a fetch's payload buffer comes from.
@@ -87,6 +96,8 @@ pub(crate) struct Fetched {
     /// Bytes of the request's arguments in `payload`; the reply reuses the buffer.
     pub(crate) payload_sz: usize,
     pub(crate) payload: PayloadBuf,
+    /// Set when the kernel registered the reader's pages instead of lending a buffer.
+    pub(crate) zero_copy: Option<ZeroCopyRead>,
 }
 
 impl Fetched {
@@ -132,8 +143,9 @@ impl<'a> SplitRequest<'a> {
 /// # Errors
 ///
 /// [`FetchError::ZeroCommitId`] for `commit_id` 0, otherwise [`FetchError::Malformed`] for
-/// flags this transport never asked for, a pool offset that names no buffer, or a
-/// `payload_sz` larger than the buffer.
+/// flags this transport never asked for (`FUSE_URING_ENT_ZERO_COPY` is accepted only for a
+/// READ on a zero-copy queue), a pool offset that names no buffer, or a `payload_sz` larger
+/// than the buffer.
 pub(crate) fn fetch(
     header: &abi::fuse_uring_req_header,
     source: PayloadSource,
@@ -149,11 +161,15 @@ pub(crate) fn fetch(
         offset: trailer.offset,
         flags: trailer.flags,
     };
-    // Only zero-copy queues get flags, and their requests carry bytes outside the buffer
-    if trailer.flags != 0 {
-        return Err(malformed);
-    }
+    let zero_copy = match trailer.flags {
+        0 => None,
+        abi::FUSE_URING_ENT_ZERO_COPY => Some(zero_copy_read(header, source).ok_or(malformed)?),
+        _ => return Err(malformed),
+    };
     let payload = match source {
+        // A zero-copied READ gets no buffer, though READ has out-arguments: buffer 0 may
+        // belong to another entry
+        _ if zero_copy.is_some() => PayloadBuf::NONE,
         PayloadSource::Own(buf) => buf,
         PayloadSource::Pool(pool) => {
             match pool_offset(&pool, opcode(header), trailer.payload_sz, trailer.offset) {
@@ -174,7 +190,44 @@ pub(crate) fn fetch(
         commit_id,
         payload_sz,
         payload,
+        zero_copy,
     })
+}
+
+/// The registered length of a fetch flagged `FUSE_URING_ENT_ZERO_COPY`, `None` when the flag
+/// cannot be right for it.
+///
+/// The kernel zero-copies READ and WRITE on a queue created with `FUSE_URING_ZERO_COPY`
+/// (`can_zero_copy_req`). A zero-copied READ has no payload and no buffer
+/// (`fuse_uring_req_has_copyable_payload`), so `payload_sz` and `offset` are 0, and its
+/// pages hold exactly `fuse_read_in.size` bytes. Zero-copied WRITEs are refused: their bytes
+/// are only in the slot, and the open replies keep `FOPEN_IO_URING_ZERO_COPY` off writable
+/// files, so none should arrive.
+fn zero_copy_read(
+    header: &abi::fuse_uring_req_header,
+    source: PayloadSource,
+) -> Option<ZeroCopyRead> {
+    let PayloadSource::Pool(Pool {
+        zero_copy: true, ..
+    }) = source
+    else {
+        return None;
+    };
+    let trailer = &header.ring_ent_in_out;
+    if opcode(header) != fuse_opcode::FUSE_READ as u32
+        || trailer.payload_sz != 0
+        || trailer.offset != 0
+    {
+        return None;
+    }
+    let (read_in, _) = zerocopy::FromBytes::read_from_prefix(&header.op_in[..]).ok()?;
+    let read_in: abi::fuse_read_in = read_in;
+    // The kernel's reads are at most `max_pages`, which a pool buffer holds; anything larger
+    // could not be bounced or answered
+    let PayloadSource::Pool(pool) = source else {
+        return None;
+    };
+    (read_in.size as usize <= pool.buf).then_some(ZeroCopyRead { len: read_in.size })
 }
 
 /// The byte offset in `pool` of the buffer the kernel gave a request, `None` when it gave
@@ -327,6 +380,15 @@ pub(crate) mod test {
                 base: self.base(),
                 buf: self.buf,
                 nr_bufs: self.nr_bufs,
+                zero_copy: false,
+            }
+        }
+
+        /// The pool of a queue created with `FUSE_URING_ZERO_COPY`
+        fn zero_copy_pool(&self) -> Pool {
+            Pool {
+                zero_copy: true,
+                ..self.pool()
             }
         }
 
@@ -680,6 +742,112 @@ pub(crate) mod test {
                     assert_eq!(commit_id, unique);
                 }
                 Err(e) => panic!("round {round}: {e:?}"),
+            }
+        }
+    }
+
+    /// `fuse_read_in` bytes asking for `size` bytes at `offset`
+    pub(crate) fn read_in(offset: u64, size: u32) -> [u8; 40] {
+        let mut arg = [0u8; 40];
+        arg[8..16].copy_from_slice(&offset.to_ne_bytes());
+        arg[16..20].copy_from_slice(&size.to_ne_bytes());
+        arg
+    }
+
+    /// A zero-copied READ on a zero-copy queue gets no buffer, though READ has out-arguments
+    /// and its offset 0 names buffer 0, and it carries the registered length
+    #[test]
+    fn zero_copied_read_gets_no_buffer() {
+        let fake = FakePool::new(8192, 2);
+        let zc = PayloadSource::Pool(fake.zero_copy_pool());
+        let read = fuse_opcode::FUSE_READ as u32;
+        let mut header = fetch_header(11, read, &read_in(4096, 8192), 0, 0);
+        header.ring_ent_in_out.flags = abi::FUSE_URING_ENT_ZERO_COPY;
+        let f = fetch(&header, zc).unwrap();
+        assert_eq!(f.commit_id, 11);
+        assert_eq!(f.payload.cap(), 0, "no buffer");
+        assert_eq!(f.payload_sz, 0);
+        assert_eq!(f.zero_copy, Some(ZeroCopyRead { len: 8192 }));
+        // SAFETY: nothing writes the pool while the request is live.
+        let split = unsafe { f.request(&header) };
+        match split.parse().unwrap().operation().unwrap() {
+            Operation::Read(r) => {
+                assert_eq!(r.size(), 8192);
+                assert_eq!(r.offset().unwrap(), 4096);
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // The same READ without the flag is copied: buffer 0, as on any pool queue
+        header.ring_ent_in_out.flags = 0;
+        let f = fetch(&header, zc).unwrap();
+        assert_eq!(f.payload.ptr(), fake.base());
+        assert_eq!(f.payload.cap(), 8192);
+        assert_eq!(f.zero_copy, None);
+    }
+
+    /// `FUSE_URING_ENT_ZERO_COPY` is honoured only where the kernel can set it for a read
+    #[test]
+    fn zero_copy_flag_refusals() {
+        let fake = FakePool::new(8192, 2);
+        let zc = PayloadSource::Pool(fake.zero_copy_pool());
+        let plain = PayloadSource::Pool(fake.pool());
+        let mut words = [0u64; 1024];
+        let own = PayloadSource::Own(PayloadBuf::new(NonNull::from(&mut words).cast(), 8192));
+        let read = fuse_opcode::FUSE_READ as u32;
+        let write = fuse_opcode::FUSE_WRITE as u32;
+        let getattr = fuse_opcode::FUSE_GETATTR as u32;
+        let flagged = |opcode: u32, op_in: &[u8], payload_sz: usize, offset: u32, flags: u64| {
+            let mut header = fetch_header(12, opcode, op_in, payload_sz, offset);
+            header.ring_ent_in_out.flags = flags;
+            header
+        };
+        let zc_flag = abi::FUSE_URING_ENT_ZERO_COPY;
+        let cases = [
+            // A queue that never asked for zero-copy
+            (
+                flagged(read, &read_in(0, 4096), 0, 0, zc_flag),
+                plain,
+                "pool queue",
+            ),
+            (
+                flagged(read, &read_in(0, 4096), 0, 0, zc_flag),
+                own,
+                "own-buffer queue",
+            ),
+            // A zero-copied WRITE: its bytes are only in the slot (E5)
+            (flagged(write, &[0; 40], 4096, 0, zc_flag), zc, "write"),
+            // Only READ and WRITE are ever zero-copied
+            (flagged(getattr, &[0; 16], 0, 0, zc_flag), zc, "getattr"),
+            // A zero-copied READ has no payload and no buffer
+            (
+                flagged(read, &read_in(0, 4096), 8, 0, zc_flag),
+                zc,
+                "payload",
+            ),
+            (
+                flagged(read, &read_in(0, 4096), 0, 8192, zc_flag),
+                zc,
+                "buffer",
+            ),
+            // Larger than the kernel's reads can be
+            (flagged(read, &read_in(0, 8193), 0, 0, zc_flag), zc, "size"),
+            // Unknown bits
+            (
+                flagged(read, &read_in(0, 4096), 0, 0, zc_flag | 2),
+                zc,
+                "bit 1",
+            ),
+            (
+                flagged(read, &read_in(0, 4096), 0, 0, 1 << 63),
+                zc,
+                "bit 63",
+            ),
+        ];
+        for (header, source, case) in cases {
+            match fetch(&header, source) {
+                Err(FetchError::Malformed { commit_id, .. }) => assert_eq!(commit_id, 12, "{case}"),
+                other => panic!("{case}: {other:?}"),
             }
         }
     }

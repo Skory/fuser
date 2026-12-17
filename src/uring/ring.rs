@@ -4,12 +4,22 @@
 //! writing the entry's buffers under the entry state machine, queueing the entry in
 //! `Live::pending` and waking the ring thread through an eventfd. Lock order is an entry's
 //! `state`, then `live`; neither is held while buffers are written or the io_uring is used.
+//!
+//! On a zero-copy queue the kernel puts a reader's pages in the entry's slot of the ring's
+//! fixed-buffer table instead of lending a buffer. A reply then reaches them only through a
+//! `READ_FIXED` on this ring, from a file or from the ring's bounce memfd, and the entry's
+//! COMMIT_AND_FETCH is pushed only after that read's last CQE (`EntryState::Io`): the commit
+//! wakes the reader and releases the pages.
 
 use std::fmt;
+use std::fs::File;
 use std::io;
 use std::io::IoSlice;
 use std::mem::ManuallyDrop;
+use std::num::NonZeroUsize;
+use std::os::fd::AsFd;
 use std::os::fd::AsRawFd;
+use std::os::fd::RawFd;
 use std::ptr;
 use std::ptr::NonNull;
 use std::slice;
@@ -31,6 +41,9 @@ use log::error;
 use log::warn;
 use nix::sys::eventfd::EfdFlags;
 use nix::sys::eventfd::EventFd;
+use nix::sys::mman::MapFlags;
+use nix::sys::mman::MmapAdvise;
+use nix::sys::mman::ProtFlags;
 use parking_lot::Mutex;
 use smallvec::SmallVec;
 use zerocopy::IntoBytes;
@@ -44,6 +57,7 @@ use crate::uring::fetch::PayloadBuf;
 use crate::uring::fetch::PayloadSource;
 use crate::uring::fetch::Pool;
 use crate::uring::fetch::SplitRequest;
+use crate::uring::fetch::ZeroCopyRead;
 use crate::uring::fetch::fetch;
 use crate::uring::mem::FLAGS_OFFSET;
 use crate::uring::mem::HEADER_SZ;
@@ -54,6 +68,15 @@ use crate::uring::mem::RingMemory;
 pub(crate) const WAKE: u64 = u64::MAX;
 /// `user_data` of a setup command (ADD_QUEUE, ADD_BUFPOOL), which runs alone on the ring.
 const SETUP: u64 = u64::MAX - 1;
+/// Set in the `user_data` of an entry's fixed-buffer read, beside its `qid << 32 | idx`; the
+/// two constants above have it too and are matched first.
+const FIXED_READ: u64 = 1 << 62;
+/// How often in a row a fixed read answered `-EAGAIN` or `-EINTR` is resubmitted before it is
+/// answered with what landed: io_uring punts or polls regular files, pipes and sockets instead
+/// of returning `-EAGAIN`, so reaching this means a source that never makes progress.
+const READ_RETRIES: u32 = 1000;
+/// Slots of an io_uring fixed-buffer table (`IORING_MAX_REG_BUFFERS`, `io_uring/rsrc.c`).
+pub(crate) const IORING_MAX_REG_BUFFERS: usize = 1 << 14;
 /// How often a setup command answered `-EAGAIN` is retried, 1 ms apart: the kernel says
 /// that until it has processed the INIT reply, which it does before the reply's write returns.
 const SETUP_RETRIES: u32 = 100;
@@ -84,8 +107,14 @@ pub(crate) enum Payloads {
     /// to each request that needs it until the request is committed. A `registered` pool is
     /// an io_uring fixed buffer, so the kernel copies payloads through its pinned pages
     /// instead of mapping user memory per request; every SQE that imports a payload must then
-    /// name the pool's slot in the ring's buffer table.
-    Pool { nr_bufs: u32, registered: bool },
+    /// name the pool's slot in the ring's buffer table. With `zero_copy` the queues were
+    /// created with `FUSE_URING_ZERO_COPY`, and reads of files opened with
+    /// `FOPEN_IO_URING_ZERO_COPY` arrive as the reader's pages in the entry's zero-copy slot.
+    Pool {
+        nr_bufs: u32,
+        registered: bool,
+        zero_copy: bool,
+    },
 }
 
 /// What a ring thread sets up once released.
@@ -94,8 +123,10 @@ pub(crate) enum Setup {
     /// Register the queues with these payloads.
     Use(Payloads),
     /// Try pools of `nr_bufs` buffers; the first `ADD_QUEUE` tells whether the kernel has them,
-    /// and a kernel that refuses it with `EINVAL` gets per-entry buffers instead.
-    Probe { nr_bufs: u32 },
+    /// and a kernel that refuses it with `EINVAL` gets per-entry buffers instead. With
+    /// `zero_copy` that `ADD_QUEUE` asks for zero-copy too, and a refusal (`EPERM` without
+    /// `CAP_SYS_ADMIN`) gets plain pools.
+    Probe { nr_bufs: u32, zero_copy: bool },
 }
 
 /// Submission and completion queue sizes for a ring of `entries` entries. The kernel needs
@@ -251,12 +282,103 @@ pub(crate) struct Ring {
     /// Set by the ring thread before its first REGISTER.
     payloads: OnceLock<Payloads>,
     /// The queues' pools are in the ring's buffer table, at their queues' slots
-    /// (`register_pools`); only the pools' setup decides whether the queues use it.
+    /// (`register_buffer_table`); only the pools' setup decides whether the queues use it.
     pools_registered: AtomicBool,
+    /// The ring's buffer table has an empty zero-copy slot per entry after the pools' slots.
+    zero_copy_slots: AtomicBool,
+    /// Set by the ring thread before its first REGISTER when its queues are zero-copy.
+    zero_copy: OnceLock<ZeroCopy>,
+    /// Queues this ring serves; slots `[0, queues)` of its buffer table are the pools'.
+    queues: usize,
     /// Dropped only when `live.in_kernel` is zero; otherwise leaked, see `Drop`.
     mem: ManuallyDrop<RingMemory>,
     #[cfg(test)]
     hooks: test::RingHooks,
+}
+
+/// What a zero-copy ring adds to its queues: slot `queues + idx` of the ring's fixed-buffer
+/// table is entry `idx`'s, where the kernel registers a zero-copied request's pages, and
+/// the bounce file through which a zero-copied read answered with bytes reaches them.
+#[derive(Debug)]
+struct ZeroCopy {
+    bounce: Bounce,
+    /// A zero-copied read was answered through the bounce file; warned once.
+    bounced: AtomicBool,
+}
+
+/// A memfd of one payload-sized region per entry, mapped once. A zero-copied read answered
+/// with bytes has them written into the entry's region, then `READ_FIXED` from the memfd into
+/// the reader's pages: no fixed-buffer operation copies memory to memory.
+#[derive(Debug)]
+struct Bounce {
+    file: File,
+    base: NonNull<u8>,
+    len: usize,
+    /// Bytes of one entry's region.
+    region: usize,
+}
+
+// SAFETY: the mapping is plain shared memory owned by this value; entry `e`'s region is written
+// only by the thread that holds entry `e` in `Committing`, and read by the kernel only through
+// the entry's own fixed read.
+unsafe impl Send for Bounce {}
+unsafe impl Sync for Bounce {}
+
+impl Bounce {
+    /// `entries` regions of `region` bytes, sparse until written.
+    fn new(entries: usize, region: usize) -> io::Result<Self> {
+        let len = entries
+            .checked_mul(region)
+            .and_then(NonZeroUsize::new)
+            .ok_or_else(|| io::Error::other("the bounce file size overflows"))?;
+        let fd = nix::sys::memfd::memfd_create(
+            c"fuser-zero-copy-bounce",
+            nix::sys::memfd::MFdFlags::MFD_CLOEXEC,
+        )
+        .map_err(|err| io::Error::other(format!("memfd_create failed ({err})")))?;
+        let file = File::from(fd);
+        file.set_len(len.get() as u64)?;
+        // SAFETY: a shared mapping of a file this value owns, at a kernel-chosen address,
+        // aliases nothing.
+        let base = unsafe {
+            nix::sys::mman::mmap(
+                None,
+                len,
+                ProtFlags::PROT_READ | ProtFlags::PROT_WRITE,
+                MapFlags::MAP_SHARED,
+                &file,
+                0,
+            )
+        }
+        .map_err(|err| io::Error::other(format!("mapping the bounce file failed ({err})")))?;
+        let bounce = Self {
+            file,
+            base: base.cast(),
+            len: len.get(),
+            region,
+        };
+        // The regions hold earlier replies' file data, which a forked child has no business
+        // seeing; the kernel reads the file, not this mapping, so the parent loses nothing
+        // SAFETY: the range is the mapping just created.
+        unsafe { nix::sys::mman::madvise(base, bounce.len, MmapAdvise::MADV_DONTFORK)? };
+        Ok(bounce)
+    }
+
+    /// Entry `idx`'s region: its offset in the file, and its address.
+    fn region(&self, idx: u32) -> (u64, NonNull<u8>) {
+        let offset = idx as usize * self.region;
+        assert!(offset + self.region <= self.len, "bounce region {idx}");
+        // SAFETY: inside the mapping, checked above.
+        (offset as u64, unsafe { self.base.add(offset) })
+    }
+}
+
+impl Drop for Bounce {
+    fn drop(&mut self) {
+        // SAFETY: base/len describe the mapping created in `new`; a fixed read from the file
+        // reads the file, not this mapping, so no kernel access depends on it.
+        let _ = unsafe { nix::sys::mman::munmap(self.base.cast(), self.len) };
+    }
 }
 
 /// Exit decision, in-kernel accounting and the commit queue, under one lock.
@@ -359,6 +481,14 @@ enum EntryState {
     Committing,
     /// Buffers written, `idx` is in `live.pending`, awaiting the ring thread's push.
     Pending { commit_id: u64 },
+    /// A zero-copied read's reply is being read into the reader's pages, counted in
+    /// `in_kernel`: queued in `live.pending` for the ring thread to push, or pushed and
+    /// awaiting its CQE. The commit follows the last CQE.
+    Io {
+        commit_id: u64,
+        read: FixedRead,
+        pushed: bool,
+    },
     /// Not in the kernel and not coming back: before REGISTER, after ENOTCONN, a fatal
     /// error, or ring exit.
     Dead,
@@ -375,6 +505,46 @@ impl EntryState {
                 | Self::Committing
         )
     }
+}
+
+/// A `READ_FIXED` into a zero-copied request's pages: `len` bytes of `source` from `offset`,
+/// of which `done` landed so far.
+#[derive(Debug)]
+struct FixedRead {
+    source: ReadSource,
+    offset: u64,
+    len: u32,
+    done: u32,
+    /// `-EAGAIN`/`-EINTR` results in a row, bounded by `READ_RETRIES`.
+    retries: u32,
+}
+
+/// What a fixed read reads from; it stays open until the read's last CQE.
+enum ReadSource {
+    /// The filesystem's file.
+    File(Box<dyn AsFd + Send>),
+    /// The entry's region of the ring's bounce file, holding the reply's bytes.
+    Bounce,
+}
+
+impl fmt::Debug for ReadSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::File(file) => write!(f, "File({})", file.as_fd().as_raw_fd()),
+            Self::Bounce => f.write_str("Bounce"),
+        }
+    }
+}
+
+/// What a fixed read's CQE leads to.
+enum ReadStep {
+    /// Read the rest: the read came back short, or `EAGAIN`/`EINTR`.
+    Again(squeue::Entry128),
+    /// Reply with `done` bytes, or with the error when nothing landed.
+    Reply {
+        commit_id: u64,
+        outcome: Result<u32, Errno>,
+    },
 }
 
 /// A stashed reply; `Debug` prints only its length because the bytes are file data.
@@ -396,6 +566,8 @@ pub(crate) struct RingCommit {
     commit_id: u64,
     /// The fetch's payload buffer, which the reply's payload goes into.
     payload: PayloadBuf,
+    /// Set for a zero-copied READ, whose reply goes into the reader's pages instead.
+    zero_copy: Option<ZeroCopyRead>,
 }
 
 impl fmt::Debug for RingCommit {
@@ -405,6 +577,7 @@ impl fmt::Debug for RingCommit {
             .field("idx", &self.idx)
             .field("commit_id", &self.commit_id)
             .field("payload_cap", &self.payload.cap())
+            .field("zero_copy", &self.zero_copy)
             .finish()
     }
 }
@@ -512,13 +685,147 @@ impl RingCommit {
             return self.commit(&[IoSlice::new(header.as_bytes())]);
         }
         if let Begun::Direct = self.begin(Some(iov))? {
-            // SAFETY: `Committing` makes this thread the only writer; a request slice can
-            // only be live if the request had no payload, and it never covers the header
-            // or the payload area.
-            unsafe { self.entry().write_reply(self.commit_id, self.payload, iov) };
-            self.ring.hand_off(self.entry(), self.commit_id);
+            let has_payload = iov.iter().skip(1).any(|s| !s.is_empty());
+            match self.zero_copy {
+                Some(zero_copy) if has_payload => self.bounce(zero_copy, iov),
+                _ => {
+                    // SAFETY: `Committing` makes this thread the only writer; a request slice
+                    // can only be live if the request had no payload, and it never covers the
+                    // header or the payload area.
+                    unsafe { self.entry().write_reply(self.commit_id, self.payload, iov) };
+                    self.ring.hand_off(self.entry(), self.commit_id);
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Whether the kernel registered the reader's pages for this fetch.
+    pub(crate) fn is_zero_copy(&self) -> bool {
+        self.zero_copy.is_some()
+    }
+
+    /// Whether the fetch came over a zero-copy queue.
+    pub(crate) fn zero_copy_queue(&self) -> bool {
+        self.ring.zero_copy.get().is_some()
+    }
+
+    /// Replies to a zero-copied READ with up to `len` bytes of `file` from `offset`: the ring
+    /// thread reads them straight into the reader's pages, then commits with the count. The
+    /// file stays open until the read is done. `len` is capped at the read's size.
+    ///
+    /// # Errors
+    ///
+    /// `NotConnected` when the connection ended, `Other` for a duplicate reply, as `commit`;
+    /// `InvalidInput` for a fetch that is not zero-copied, which `ReplyData` never makes.
+    pub(crate) fn read_from(
+        &self,
+        file: Box<dyn AsFd + Send>,
+        offset: u64,
+        len: u32,
+    ) -> io::Result<()> {
+        let Some(zero_copy) = self.zero_copy else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "read_from on a request that is not zero-copied",
+            ));
+        };
+        let len = len.min(zero_copy.len);
+        // io_uring reads at the file position for an offset of -1; the copied path's pread
+        // refuses this range too (`rw_verify_area`)
+        if offset
+            .checked_add(u64::from(len))
+            .is_none_or(|end| end > i64::MAX as u64)
+        {
+            self.commit_errno(Errno::EINVAL);
+            return Ok(());
+        }
+        if len == 0 {
+            let header = success_header(self.commit_id, 0);
+            return self.commit(&[IoSlice::new(header.as_bytes())]);
+        }
+        match self.begin(None)? {
+            Begun::Dropped => {}
+            // A zero-copied READ has no payload, so it is never borrowed
+            Begun::Deferred => {
+                error!(
+                    "io_uring: zero-copied read for unique {} has a borrowed payload; replying \
+                     EIO",
+                    self.commit_id
+                );
+                self.commit_errno(Errno::EIO);
+            }
+            Begun::Direct => self.ring.hand_off_io(
+                self.entry(),
+                self.commit_id,
+                FixedRead {
+                    source: ReadSource::File(file),
+                    offset,
+                    len,
+                    done: 0,
+                    retries: 0,
+                },
+            ),
+        }
+        Ok(())
+    }
+
+    /// Entry `idx`'s bounce region for a zero-copied reply of `len` bytes, `None` (logged)
+    /// when the reply is larger than the read, as the kernel would refuse it.
+    fn bounce_region(&self, zero_copy: ZeroCopyRead, len: usize) -> Option<(u64, NonNull<u8>)> {
+        let Some(zc) = self.ring.zero_copy.get() else {
+            error!(
+                "io_uring: zero-copied read for unique {} on a ring without zero-copy",
+                self.commit_id
+            );
+            return None;
+        };
+        if len > zero_copy.len as usize || len > zc.bounce.region {
+            error!(
+                "io_uring: reply of {len} bytes for unique {} exceeds the {} byte read; \
+                 replying EIO",
+                self.commit_id, zero_copy.len
+            );
+            return None;
+        }
+        if !zc.bounced.swap(true, Ordering::Relaxed) {
+            warn!(
+                "io_uring: a zero-copied read was answered with bytes, not ReplyData::read_from; \
+                 they are copied through ring {}'s bounce file",
+                self.ring.index
+            );
+        }
+        Some(zc.bounce.region(self.idx))
+    }
+
+    /// Writes a zero-copied READ's reply payload into the entry's bounce region and queues
+    /// the fixed read that takes it to the reader. The entry is `Committing`.
+    fn bounce(&self, zero_copy: ZeroCopyRead, iov: &[IoSlice<'_>]) {
+        let len: usize = iov.iter().skip(1).map(|s| s.len()).sum();
+        let Some((offset, at)) = self.bounce_region(zero_copy, len) else {
+            return self.write_errno_and_hand_off(Errno::EIO);
+        };
+        // SAFETY: `Committing` makes this thread the only writer of the entry's region, which
+        // `bounce_region` checked holds `len` bytes.
+        unsafe {
+            let mut at = at.as_ptr();
+            for chunk in iov.iter().skip(1) {
+                ptr::copy_nonoverlapping(chunk.as_ptr(), at, chunk.len());
+                at = at.add(chunk.len());
+            }
+        }
+        self.ring.hand_off_io(
+            self.entry(),
+            self.commit_id,
+            FixedRead {
+                source: ReadSource::Bounce,
+                offset,
+                // At most the read's `u32` size
+                len: len as u32,
+                done: 0,
+                retries: 0,
+            },
+        );
     }
 
     /// Commits a reply whose payload `f` writes into the entry's payload buffer itself.
@@ -529,13 +836,15 @@ impl RingCommit {
     where
         F: FnOnce(&mut [u8]) -> Result<usize, Errno>,
     {
-        let e = self.entry();
-        if max_len > self.payload.cap() {
+        // A zero-copied READ's reply goes into the entry's bounce region, of the read's size
+        let cap = self
+            .zero_copy
+            .map_or(self.payload.cap(), |zc| zc.len as usize);
+        if max_len > cap {
             error!(
-                "io_uring: reply buffer of {max_len} bytes for unique {} exceeds the {} byte \
+                "io_uring: reply buffer of {max_len} bytes for unique {} exceeds the {cap} byte \
                  payload buffer; replying EINVAL",
                 self.commit_id,
-                self.payload.cap()
             );
             let header = errno_header(self.commit_id, Errno::EINVAL);
             return self
@@ -551,28 +860,79 @@ impl RingCommit {
                     .hooks
                     .direct_fills
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let guard = FillGuard(self);
-                // SAFETY: `Committing` makes this thread the only writer, and a request slice
-                // can only be live if the request had no payload, so it does not cover the
-                // payload buffer; `max_len <= cap` keeps the slice inside it.
-                let res = unsafe { e.with_payload(self.payload, max_len, f) };
-                std::mem::forget(guard);
-                match self.checked(res, max_len) {
-                    Ok(n) => {
-                        let header = abi::fuse_out_header {
-                            len: OUT_HEADER_SZ as u32 + n,
-                            error: 0,
-                            unique: self.commit_id,
-                        };
-                        // SAFETY: as above; `checked` bounded `n` by the payload.
-                        unsafe { e.write_header(header.as_bytes(), n) }
-                    }
-                    // SAFETY: as above.
-                    Err(errno) => unsafe { e.write_errno(self.commit_id, errno) },
+                match self.zero_copy {
+                    Some(zero_copy) => self.fill_bounce(zero_copy, max_len, f),
+                    None => self.fill_payload(max_len, f),
                 }
-                self.ring.hand_off(e, self.commit_id);
                 Ok(None)
             }
+        }
+    }
+
+    /// `fill` into the fetch's payload buffer. The entry is `Committing`.
+    fn fill_payload<F>(&self, max_len: usize, f: F)
+    where
+        F: FnOnce(&mut [u8]) -> Result<usize, Errno>,
+    {
+        let e = self.entry();
+        // `fill` refused this already; checked again beside the write it guards
+        if max_len > self.payload.cap() {
+            return self.write_errno_and_hand_off(Errno::EINVAL);
+        }
+        let guard = FillGuard(self);
+        // SAFETY: `Committing` makes this thread the only writer, and a request slice can only
+        // be live if the request had no payload, so it does not cover the payload buffer;
+        // `max_len <= cap` keeps the slice inside it.
+        let res = unsafe { e.with_payload(self.payload, max_len, f) };
+        std::mem::forget(guard);
+        match self.checked(res, max_len) {
+            Ok(n) => {
+                let header = success_header(self.commit_id, n);
+                // SAFETY: as above; `checked` bounded `n` by the payload.
+                unsafe { e.write_header(header.as_bytes(), n) }
+            }
+            // SAFETY: as above.
+            Err(errno) => unsafe { e.write_errno(self.commit_id, errno) },
+        }
+        self.ring.hand_off(e, self.commit_id);
+    }
+
+    /// `fill` of a zero-copied READ: `f` writes into the entry's bounce region, and a fixed
+    /// read takes what it wrote to the reader. The entry is `Committing`.
+    fn fill_bounce<F>(&self, zero_copy: ZeroCopyRead, max_len: usize, f: F)
+    where
+        F: FnOnce(&mut [u8]) -> Result<usize, Errno>,
+    {
+        let Some((offset, at)) = self.bounce_region(zero_copy, max_len) else {
+            return self.write_errno_and_hand_off(Errno::EIO);
+        };
+        let guard = FillGuard(self);
+        // SAFETY: `Committing` makes this thread the only writer of the entry's region, which
+        // holds `max_len` bytes; nothing else references it.
+        let res = unsafe {
+            self.entry()
+                .with_payload(PayloadBuf::new(at, max_len), max_len, f)
+        };
+        std::mem::forget(guard);
+        match self.checked(res, max_len) {
+            Ok(0) => {
+                let header = success_header(self.commit_id, 0);
+                // SAFETY: `Committing`; an empty reply writes no payload.
+                unsafe { self.entry().write_header(header.as_bytes(), 0) };
+                self.ring.hand_off(self.entry(), self.commit_id);
+            }
+            Ok(len) => self.ring.hand_off_io(
+                self.entry(),
+                self.commit_id,
+                FixedRead {
+                    source: ReadSource::Bounce,
+                    offset,
+                    len,
+                    done: 0,
+                    retries: 0,
+                },
+            ),
+            Err(errno) => self.write_errno_and_hand_off(errno),
         }
     }
 
@@ -637,6 +997,21 @@ fn errno_header(unique: u64, errno: Errno) -> abi::fuse_out_header {
     abi::fuse_out_header {
         len: OUT_HEADER_SZ as u32,
         error: -errno.code(),
+        unique,
+    }
+}
+
+/// A read's reply once it stops: the `done` bytes that landed, as `pread(2)` reports a read
+/// that failed after some, else `errno`.
+fn partial_or(done: u32, errno: Errno) -> Result<u32, Errno> {
+    if done > 0 { Ok(done) } else { Err(errno) }
+}
+
+/// The out header of a successful reply with `payload` bytes after it.
+fn success_header(unique: u64, payload: u32) -> abi::fuse_out_header {
+    abi::fuse_out_header {
+        len: OUT_HEADER_SZ as u32 + payload,
+        error: 0,
         unique,
     }
 }
@@ -789,10 +1164,9 @@ fn check_setup(res: i32, what: &str, qid: u16) -> io::Result<()> {
 /// `RLIMIT_MEMLOCK`, per user across processes, and the kernel gives `ENOMEM` past it (a
 /// zero limit included). `EPERM` gets the same advice, as a refusal to pin; other errors
 /// are not about the limit.
-fn registration_hint(err: &io::Error) -> String {
+fn registration_hint(err: &io::Error, option: &str) -> String {
     if !matches!(err.raw_os_error(), Some(libc::ENOMEM | libc::EPERM)) {
-        return "the kernel refused the buffer table; turn off io_uring_register_bufpool"
-            .to_owned();
+        return format!("the kernel refused the buffer table; turn off {option}");
     }
     let limit = match nix::sys::resource::getrlimit(nix::sys::resource::Resource::RLIMIT_MEMLOCK) {
         Ok((soft, _)) if soft == nix::sys::resource::RLIM_INFINITY => "unlimited".to_owned(),
@@ -803,7 +1177,7 @@ fn registration_hint(err: &io::Error) -> String {
         "the pinned pages exceed the locked-memory limit or the memory available: \
          RLIMIT_MEMLOCK is {limit}, shared by all of the user's processes; raise it \
          (ulimit -l, LimitMEMLOCK=), grant CAP_IPC_LOCK, lower max_write or \
-         io_uring_bufpool_buffers, or turn off io_uring_register_bufpool"
+         io_uring_bufpool_buffers, or turn off {option}"
     )
 }
 
@@ -896,6 +1270,9 @@ impl Ring {
             entries,
             payloads: OnceLock::new(),
             pools_registered: AtomicBool::new(false),
+            zero_copy_slots: AtomicBool::new(false),
+            zero_copy: OnceLock::new(),
+            queues: qids.len(),
             mem: ManuallyDrop::new(mem),
             #[cfg(test)]
             hooks: test::RingHooks::default(),
@@ -917,10 +1294,13 @@ impl Ring {
     fn payload_source(&self, e: &RingEntry) -> PayloadSource {
         match self.payloads() {
             Payloads::PerEntry => PayloadSource::Own(e.own),
-            Payloads::Pool { nr_bufs, .. } => PayloadSource::Pool(Pool {
+            Payloads::Pool {
+                nr_bufs, zero_copy, ..
+            } => PayloadSource::Pool(Pool {
                 base: e.block.0,
                 buf: self.mem.buf_size(),
                 nr_bufs,
+                zero_copy,
             }),
         }
     }
@@ -955,6 +1335,19 @@ impl Ring {
         self.live.lock().abandon = true;
     }
 
+    /// Slot `queues + idx` of the ring's buffer table, after the pools' slots, where the
+    /// kernel registers the pages of entry `idx`'s zero-copied requests. Below the table size,
+    /// which `RingSet::new` checked.
+    fn zero_copy_slot(&self, e: &RingEntry) -> u16 {
+        (self.queues + e.idx as usize) as u16
+    }
+
+    /// Slots of a zero-copy ring's buffer table: one per queue for its pool, registered or
+    /// empty, then one per entry.
+    fn zero_copy_table_len(&self) -> usize {
+        self.queues + self.entries.len()
+    }
+
     /// The buffer-table slot that REGISTER and COMMIT_AND_FETCH of `e` must name: the kernel
     /// imports a registered pool's payloads through the command's fixed buffer and refuses a
     /// command without it (`fuse_uring_cmd_index_ok`).
@@ -968,15 +1361,23 @@ impl Ring {
     }
 
     fn register_sqe(&self, e: &RingEntry) -> squeue::Entry128 {
-        let iov = match self.payloads() {
-            Payloads::PerEntry => &e.iov.own,
-            Payloads::Pool { .. } => &e.iov.pooled,
+        let (iov, arg) = match self.payloads() {
+            Payloads::PerEntry => (&e.iov.own, abi::fuse_uring_cmd_arg::NONE),
+            Payloads::Pool {
+                zero_copy: false, ..
+            } => (&e.iov.pooled, abi::fuse_uring_cmd_arg::NONE),
+            Payloads::Pool {
+                zero_copy: true, ..
+            } => (
+                &e.iov.pooled,
+                abi::fuse_uring_cmd_arg::ent_zero_copy_buf_index(self.zero_copy_slot(e)),
+            ),
         };
         let sqe = opcode::UringCmd80::new(
             types::Fd(self.device.as_raw_fd()),
             abi::fuse_uring_cmd::FUSE_IO_URING_CMD_REGISTER as u32,
         )
-        .cmd(cmd_bytes(e.qid, 0, abi::fuse_uring_cmd_arg::NONE))
+        .cmd(cmd_bytes(e.qid, 0, arg))
         .addr(Some(iov.as_ptr() as u64))
         .buf_index(self.pool_index(e))
         .build()
@@ -995,14 +1396,50 @@ impl Ring {
         .user_data(user_data(e.qid, e.idx))
     }
 
-    fn add_queue_sqe(&self, qid: u16) -> squeue::Entry128 {
+    fn add_queue_sqe(&self, qid: u16, zero_copy: bool) -> squeue::Entry128 {
+        let mut cmd = cmd_bytes(qid, 0, abi::fuse_uring_cmd_arg::NONE);
+        if zero_copy {
+            cmd[..size_of::<u64>()].copy_from_slice(&abi::FUSE_URING_ZERO_COPY.to_ne_bytes());
+        }
         opcode::UringCmd80::new(
             types::Fd(self.device.as_raw_fd()),
             abi::fuse_uring_cmd::FUSE_IO_URING_CMD_ADD_QUEUE as u32,
         )
-        .cmd(cmd_bytes(qid, 0, abi::fuse_uring_cmd_arg::NONE))
+        .cmd(cmd)
         .build()
         .user_data(SETUP)
+    }
+
+    /// The `READ_FIXED` of what is left of `read` into entry `e`'s slot. A kernel buffer's
+    /// addresses are byte offsets into the registered pages (`io_import_kbuf`).
+    fn read_sqe(&self, e: &RingEntry, read: &FixedRead) -> io::Result<squeue::Entry128> {
+        let (fd, offset): (RawFd, u64) = match &read.source {
+            ReadSource::File(file) => (file.as_fd().as_raw_fd(), read.offset),
+            ReadSource::Bounce => {
+                let bounce = &self
+                    .zero_copy
+                    .get()
+                    .ok_or_else(|| io::Error::other("a bounced read on a ring without zero-copy"))?
+                    .bounce;
+                (bounce.file.as_raw_fd(), read.offset)
+            }
+        };
+        let offset = offset
+            .checked_add(u64::from(read.done))
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+        let addr = u64::from(read.done);
+        #[cfg(test)]
+        let addr = addr + self.hooks.slot_base.load(Ordering::SeqCst);
+        Ok(opcode::ReadFixed::new(
+            types::Fd(fd),
+            addr as *mut u8,
+            read.len - read.done,
+            self.zero_copy_slot(e),
+        )
+        .offset(offset)
+        .build()
+        .user_data(user_data(e.qid, e.idx) | FIXED_READ)
+        .into())
     }
 
     /// `ADD_BUFPOOL` of `e`'s queue's pool, the first `nr_bufs` buffers of its queue block.
@@ -1040,38 +1477,90 @@ impl Ring {
             })
     }
 
-    /// Registers each queue's pool of `nr_bufs` buffers as the io_uring fixed buffer at the
-    /// queue's slot, in one buffer table of one slot per queue, registered in a single
-    /// all-or-nothing call. Runs before the ring is enabled, so on any thread. The kernel pins the pools' pages for as long as the
-    /// io_uring exists, so the error names `RLIMIT_MEMLOCK`, which the pinning counts against
-    /// for a process without `CAP_IPC_LOCK`.
+    /// Registers the ring's buffer table in one all-or-nothing call, before the ring is
+    /// enabled (so on any thread). Slot `k < queues` holds queue `k`'s pool of `nr_bufs`
+    /// buffers when `pools` is `Some(nr_bufs)`, and is empty otherwise; with `zero_copy` an
+    /// empty slot per entry follows (`zero_copy_slot`), where the kernel registers zero-copied
+    /// requests' pages. The kernel pins the pools' pages for as long as the io_uring exists, so
+    /// the error names `RLIMIT_MEMLOCK`, which the pinning counts against for a process without
+    /// `CAP_IPC_LOCK`; empty slots pin nothing.
     /// Returns the bytes pinned. A refusal keeps the kernel's errno for the INIT reply.
-    pub(crate) fn register_pools(&self, io: &mut RingIo, nr_bufs: u32) -> Result<usize, NewError> {
-        let len = self.pool_len(nr_bufs).map_err(NewError::refused)? as usize;
-        let pools: Vec<libc::iovec> = self
+    pub(crate) fn register_buffer_table(
+        &self,
+        io: &mut RingIo,
+        pools: Option<u32>,
+        zero_copy: bool,
+    ) -> Result<usize, NewError> {
+        let len = match pools {
+            Some(nr_bufs) => self.pool_len(nr_bufs).map_err(NewError::refused)? as usize,
+            None => 0,
+        };
+        let empty = libc::iovec {
+            iov_base: ptr::null_mut(),
+            iov_len: 0,
+        };
+        let mut table: Vec<libc::iovec> = self
             .entries
             .chunk_by(|a, b| a.qid == b.qid)
-            .map(|queue| libc::iovec {
-                iov_base: queue[0].block.0.as_ptr().cast(),
-                iov_len: len,
+            .map(|queue| match pools {
+                Some(_) => libc::iovec {
+                    iov_base: queue[0].block.0.as_ptr().cast(),
+                    iov_len: len,
+                },
+                None => empty,
             })
             .collect();
-        let bytes = pools.len() * len;
-        io.register_table(&pools).map_err(|err| NewError::Refused {
-            errno: err.raw_os_error().unwrap_or(libc::EIO),
-            err: io::Error::new(
-                err.kind(),
-                format!(
-                    "io_uring: registering ring {}'s {} buffer pools ({bytes} bytes, pinned) \
-                     failed ({err}); {}",
-                    self.index,
-                    pools.len(),
-                    registration_hint(&err)
+        let queues = table.len();
+        if zero_copy {
+            table.resize(self.zero_copy_table_len(), empty);
+        }
+        let bytes = if pools.is_some() { queues * len } else { 0 };
+        io.register_table(&table).map_err(|err| {
+            let (what, option) = match (pools.is_some(), zero_copy) {
+                (true, false) => (
+                    format!("{queues} buffer pools ({bytes} bytes, pinned)"),
+                    "io_uring_register_bufpool",
                 ),
-            ),
+                (true, true) => (
+                    format!(
+                        "{queues} buffer pools ({bytes} bytes, pinned) and {} zero-copy slots",
+                        table.len() - queues
+                    ),
+                    "io_uring_register_bufpool or io_uring_zero_copy",
+                ),
+                (false, _) => (
+                    format!("{} zero-copy slots", table.len() - queues),
+                    "io_uring_zero_copy",
+                ),
+            };
+            NewError::Refused {
+                errno: err.raw_os_error().unwrap_or(libc::EIO),
+                err: io::Error::new(
+                    err.kind(),
+                    format!(
+                        "io_uring: registering ring {}'s {what} failed ({err}); {}",
+                        self.index,
+                        registration_hint(&err, option)
+                    ),
+                ),
+            }
         })?;
-        self.pools_registered.store(true, Ordering::Release);
+        self.pools_registered
+            .store(pools.is_some(), Ordering::Release);
+        self.zero_copy_slots.store(zero_copy, Ordering::Release);
         Ok(bytes)
+    }
+
+    /// Whether the ring's table has its zero-copy slots.
+    #[cfg(test)]
+    pub(crate) fn zero_copy_slots_registered(&self) -> bool {
+        self.zero_copy_slots.load(Ordering::Acquire)
+    }
+
+    /// `register_buffer_table` with the pools alone.
+    #[cfg(test)]
+    pub(crate) fn register_pools(&self, io: &mut RingIo, nr_bufs: u32) -> Result<usize, NewError> {
+        self.register_buffer_table(io, Some(nr_bufs), false)
     }
 
     fn wake_sqe(&self) -> squeue::Entry128 {
@@ -1168,10 +1657,15 @@ impl Ring {
     /// has pools refuses `ADD_QUEUE` only for a reason REGISTER would fail on too, so any
     /// failure but the probe's `EINVAL` is the session's.
     ///
-    /// The pools are registered when `register_pools` ran; ring 0's decision must agree.
+    /// The pools are registered when `register_buffer_table` ran; ring 0's decision must agree,
+    /// and zero-copy needs the table's zero-copy slots. The probe falls back to plain pools
+    /// when the first zero-copy `ADD_QUEUE` is refused (`EPERM` without `CAP_SYS_ADMIN`),
+    /// which leaves no queue behind, and keeps the table: its zero-copy slots stay empty.
+    /// Later failures are the session's, as above.
     fn set_up(&self, io: &mut RingIo, setup: Setup) -> io::Result<Payloads> {
         let registered = self.pools_registered.load(Ordering::Acquire);
-        let (nr_bufs, probe) = match setup {
+        let slots = self.zero_copy_slots.load(Ordering::Acquire);
+        let (nr_bufs, mut zero_copy, probe) = match setup {
             Setup::Use(Payloads::PerEntry) => {
                 self.drop_table(io);
                 return Ok(self.fix_payloads(Payloads::PerEntry));
@@ -1179,20 +1673,44 @@ impl Ring {
             Setup::Use(Payloads::Pool {
                 nr_bufs,
                 registered: decided,
-            }) if decided == registered => (nr_bufs, false),
+                zero_copy,
+            }) if decided == registered && (slots || !zero_copy) => (nr_bufs, zero_copy, false),
             Setup::Use(payloads) => {
                 return Err(io::Error::other(format!(
-                    "io_uring: ring {} has registered={registered} pools, ring 0 set up \
-                     {payloads:?}",
+                    "io_uring: ring {} has registered={registered} pools and zero-copy \
+                     slots={slots}, ring 0 set up {payloads:?}",
                     self.index
                 )));
             }
-            Setup::Probe { nr_bufs } => (nr_bufs, true),
+            Setup::Probe { nr_bufs, zero_copy } => (nr_bufs, zero_copy && slots, true),
         };
+        let mut bounce = None;
+        if zero_copy {
+            match self.set_up_zero_copy() {
+                Ok(b) => bounce = Some(b),
+                Err(err) if probe => {
+                    warn!("io_uring: zero-copy is unavailable ({err}); using buffer pools");
+                    zero_copy = false;
+                }
+                Err(err) => return Err(err),
+            }
+        }
         // Entries are numbered queue by queue
         for (n, queue) in self.entries.chunk_by(|a, b| a.qid == b.qid).enumerate() {
             let e = &queue[0];
-            let res = self.setup_command(io, &self.add_queue_sqe(e.qid))?;
+            let mut res = self.setup_command(io, &self.add_queue_sqe(e.qid, zero_copy))?;
+            if probe && n == 0 && zero_copy && matches!(-res, libc::EPERM | libc::EINVAL) {
+                let why = if res == -libc::EPERM {
+                    "needs CAP_SYS_ADMIN"
+                } else {
+                    "is refused by the kernel"
+                };
+                warn!("io_uring: zero-copy {why}; using buffer pools");
+                zero_copy = false;
+                bounce = None;
+                // The table stays: its pool slots may be in use, its zero-copy slots pin nothing
+                res = self.setup_command(io, &self.add_queue_sqe(e.qid, false))?;
+            }
             if probe && n == 0 && res == -libc::EINVAL {
                 debug!(
                     "io_uring: ring {} has no ADD_QUEUE (EINVAL); using a payload buffer per \
@@ -1206,16 +1724,31 @@ impl Ring {
             let res = self.setup_command(io, &self.add_bufpool_sqe(e, nr_bufs, registered)?)?;
             check_setup(res, "ADD_BUFPOOL", e.qid)?;
         }
+        if let Some(bounce) = bounce {
+            self.zero_copy
+                .set(ZeroCopy {
+                    bounce,
+                    bounced: AtomicBool::new(false),
+                })
+                .map_err(|_| io::Error::other("io_uring: zero-copy set up twice"))?;
+        }
         Ok(self.fix_payloads(Payloads::Pool {
             nr_bufs,
             registered,
+            zero_copy,
         }))
     }
 
-    /// Unpins registered pools that per-entry queues will not use. Best effort: a table
-    /// left in place only costs the pinned memory.
+    /// The bounce file of a zero-copy ring; its buffer table was registered before INIT.
+    fn set_up_zero_copy(&self) -> io::Result<Bounce> {
+        Bounce::new(self.entries.len(), self.mem.buf_size())
+    }
+
+    /// Unpins registered pools, and drops the zero-copy slots, that per-entry queues will not
+    /// use. Best effort: a table left in place only costs the pinned memory.
     fn drop_table(&self, io: &mut RingIo) {
-        if self.pools_registered.swap(false, Ordering::AcqRel) {
+        let slots = self.zero_copy_slots.swap(false, Ordering::AcqRel);
+        if self.pools_registered.swap(false, Ordering::AcqRel) || slots {
             if let Err(err) = io.unregister_table() {
                 warn!(
                     "io_uring: ring {} keeps its unused pools pinned ({err})",
@@ -1266,44 +1799,202 @@ impl Ring {
         }
     }
 
-    /// Pushes the COMMIT_AND_FETCH of every `Pending` entry. `Err` only for a ring-level
-    /// failure; a per-entry failure retires the entry and continues.
+    /// Pushes the COMMIT_AND_FETCH of every `Pending` entry and the fixed read of every
+    /// queued `Io` one, until none is left. `Err` only for a ring-level failure; a per-entry
+    /// failure retires the entry, or answers its read, and continues.
     fn flush_pending(&self, io: &mut RingIo) -> io::Result<()> {
         #[cfg(test)]
         self.hooks.inject(io)?;
-        let pending = std::mem::take(&mut self.live.lock().pending);
-        for idx in pending {
-            let e = &self.entries[idx as usize];
-            let commit_id = {
-                let mut state = e.state.lock();
-                match *state {
-                    EntryState::Pending { commit_id } => {
-                        *state = EntryState::InKernel { last: commit_id };
-                        commit_id
-                    }
-                    ref other => panic!(
-                        "io_uring: entry {idx} queued in pending is {other:?}; every queued index \
-                         is Pending (the ring thread stops; the mapping is leaked if any command \
-                         is still counted)"
-                    ),
-                }
-            };
-            if let Err(err) = io.push_or_submit(&self.commit_sqe(e, commit_id)) {
-                if is_ring_failure(&err) {
-                    return Err(err);
-                }
-                error!(
-                    "io_uring: could not submit commit for unique {commit_id} on qid {}: {err}; \
-                     the kernel request will not complete",
-                    e.qid
-                );
-                self.retire(e, Some(err));
-                continue;
+        loop {
+            let pending = std::mem::take(&mut self.live.lock().pending);
+            if pending.is_empty() {
+                return Ok(());
             }
-            #[cfg(test)]
-            self.hooks.flushed(idx);
+            for idx in pending {
+                self.flush_one(io, idx)?;
+            }
         }
+    }
+
+    fn flush_one(&self, io: &mut RingIo, idx: u32) -> io::Result<()> {
+        let e = &self.entries[idx as usize];
+        let commit_id = {
+            let mut state = e.state.lock();
+            match &mut *state {
+                EntryState::Pending { commit_id } => {
+                    let commit_id = *commit_id;
+                    *state = EntryState::InKernel { last: commit_id };
+                    commit_id
+                }
+                EntryState::Io {
+                    commit_id,
+                    read,
+                    pushed: pushed @ false,
+                } => {
+                    let commit_id = *commit_id;
+                    let sqe = self.read_sqe(e, read);
+                    *pushed = true;
+                    drop(state);
+                    return self.push_read(io, e, commit_id, sqe);
+                }
+                other => panic!(
+                    "io_uring: entry {idx} queued in pending is {other:?}; every queued index is \
+                     Pending or an unpushed Io (the ring thread stops; the mapping is leaked if \
+                     any command is still counted)"
+                ),
+            }
+        };
+        if let Err(err) = io.push_or_submit(&self.commit_sqe(e, commit_id)) {
+            if is_ring_failure(&err) {
+                return Err(err);
+            }
+            error!(
+                "io_uring: could not submit commit for unique {commit_id} on qid {}: {err}; the \
+                 kernel request will not complete",
+                e.qid
+            );
+            self.retire(e, Some(err));
+            return Ok(());
+        }
+        #[cfg(test)]
+        self.hooks.flushed(idx);
         Ok(())
+    }
+
+    /// Pushes a fixed read of entry `e`, which is `Io` and marked pushed. A read that cannot be
+    /// pushed is answered with what landed so far, or `EIO`.
+    fn push_read(
+        &self,
+        io: &mut RingIo,
+        e: &RingEntry,
+        commit_id: u64,
+        sqe: io::Result<squeue::Entry128>,
+    ) -> io::Result<()> {
+        #[cfg(test)]
+        if let Ok(sqe) = &sqe {
+            self.hooks
+                .read_sqes
+                .lock()
+                .push(test::sqe_bytes(sqe.clone()));
+        }
+        let err = match sqe.and_then(|sqe| io.push_or_submit(&sqe)) {
+            Ok(()) => {
+                #[cfg(test)]
+                self.hooks.event(e.idx, test::Event::ReadPushed);
+                return Ok(());
+            }
+            Err(err) if is_ring_failure(&err) => return Err(err),
+            Err(err) => err,
+        };
+        error!(
+            "io_uring: could not submit the zero-copy read for unique {commit_id} on qid {}: \
+             {err}",
+            e.qid
+        );
+        let done = match &*e.state.lock() {
+            EntryState::Io { read, .. } => read.done,
+            _ => 0,
+        };
+        self.answer_read(e, commit_id, partial_or(done, Errno::EIO));
+        Ok(())
+    }
+
+    /// The CQE of entry `e`'s fixed read: reads on until the request's bytes are in, the
+    /// source ends or fails, then queues the commit.
+    fn read_done(&self, io: &mut RingIo, e: &RingEntry, res: i32) -> io::Result<()> {
+        #[cfg(test)]
+        self.hooks.event(e.idx, test::Event::ReadDone(res));
+        let step = {
+            let mut state = e.state.lock();
+            let EntryState::Io {
+                commit_id,
+                read,
+                pushed: true,
+            } = &mut *state
+            else {
+                error!(
+                    "io_uring: fixed-read CQE for qid {} entry {} which is {:?}",
+                    e.qid, e.idx, *state
+                );
+                return Ok(());
+            };
+            let commit_id = *commit_id;
+            let reply = |outcome| ReadStep::Reply { commit_id, outcome };
+            match res {
+                n if n > 0 => {
+                    read.retries = 0;
+                    // The kernel never reads more than asked; a larger count is clamped
+                    read.done = read.done.saturating_add(n as u32).min(read.len);
+                    if read.done < read.len {
+                        match self.read_sqe(e, read) {
+                            Ok(sqe) => ReadStep::Again(sqe),
+                            Err(err) => {
+                                error!("io_uring: zero-copy read for unique {commit_id}: {err}");
+                                reply(Ok(read.done))
+                            }
+                        }
+                    } else {
+                        reply(Ok(read.done))
+                    }
+                }
+                0 => reply(Ok(read.done)),
+                r if (r == -libc::EAGAIN || r == -libc::EINTR) && read.retries < READ_RETRIES => {
+                    read.retries += 1;
+                    match self.read_sqe(e, read) {
+                        Ok(sqe) => ReadStep::Again(sqe),
+                        Err(_) => reply(partial_or(read.done, Errno::EIO)),
+                    }
+                }
+                r if r == -libc::EAGAIN || r == -libc::EINTR => {
+                    error!(
+                        "io_uring: zero-copy read for unique {commit_id} made no progress in \
+                         {READ_RETRIES} retries; replying with what landed"
+                    );
+                    reply(partial_or(read.done, Errno::EIO))
+                }
+                r => {
+                    let errno = Errno::from_i32(-r);
+                    debug!("io_uring: zero-copy read for unique {commit_id} failed: {errno:?}");
+                    reply(partial_or(read.done, errno))
+                }
+            }
+        };
+        match step {
+            ReadStep::Again(sqe) => {
+                let commit_id = match &*e.state.lock() {
+                    EntryState::Io { commit_id, .. } => *commit_id,
+                    _ => return Ok(()),
+                };
+                self.push_read(io, e, commit_id, Ok(sqe))
+            }
+            ReadStep::Reply { commit_id, outcome } => {
+                self.answer_read(e, commit_id, outcome);
+                Ok(())
+            }
+        }
+    }
+
+    /// Writes the reply of entry `e`'s finished fixed read and queues its commit; the read's
+    /// source is closed here. Only the ring thread writes an `Io` entry.
+    fn answer_read(&self, e: &RingEntry, commit_id: u64, outcome: Result<u32, Errno>) {
+        // SAFETY: the entry is `Io` and its read is not in flight, so the ring thread is its
+        // only writer and nothing references its header.
+        unsafe {
+            match outcome {
+                Ok(n) => e.write_header(success_header(commit_id, n).as_bytes(), n),
+                Err(errno) => e.write_errno(commit_id, errno),
+            }
+        }
+        let read = {
+            let mut state = e.state.lock();
+            let read = std::mem::replace(&mut *state, EntryState::Pending { commit_id });
+            // Still counted in `in_kernel`, as `Io` was
+            self.live.lock().pending.push(e.idx);
+            read
+        };
+        #[cfg(test)]
+        self.hooks.queued(e);
+        drop(read);
     }
 
     /// The command an `InKernel` entry has pending: `Some(0)` for REGISTER, else the
@@ -1345,6 +2036,22 @@ impl Ring {
 
     /// The buffers are written; queues the entry for the ring thread.
     fn hand_off(&self, e: &RingEntry, commit_id: u64) {
+        self.queue(e, commit_id, EntryState::Pending { commit_id });
+    }
+
+    /// Queues a fixed read into a zero-copied request's pages for the ring thread, which
+    /// commits after it. The entry is `Committing`.
+    fn hand_off_io(&self, e: &RingEntry, commit_id: u64, read: FixedRead) {
+        let io = EntryState::Io {
+            commit_id,
+            read,
+            pushed: false,
+        };
+        self.queue(e, commit_id, io);
+    }
+
+    /// Moves a `Committing` entry to `next`, counted in `in_kernel` and queued in `pending`.
+    fn queue(&self, e: &RingEntry, commit_id: u64, next: EntryState) {
         {
             let mut state = e.state.lock();
             let mut live = self.live.lock();
@@ -1359,7 +2066,7 @@ impl Ring {
                 return;
             }
             dec(&mut live.outstanding, e, "outstanding");
-            *state = EntryState::Pending { commit_id };
+            *state = next;
             live.in_kernel += 1;
             live.pending.push(e.idx);
         }
@@ -1460,7 +2167,7 @@ impl Ring {
                     }
                     continue;
                 }
-                let (qid, idx) = decode(ud);
+                let (qid, idx) = decode(ud & !FIXED_READ);
                 let Some(e) = self.entries.get(idx as usize).filter(|e| e.qid == qid) else {
                     error!("io_uring: CQE for unknown entry qid={qid} idx={idx}");
                     #[cfg(test)]
@@ -1469,6 +2176,10 @@ impl Ring {
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     continue;
                 };
+                if ud & FIXED_READ != 0 {
+                    self.read_done(io, e, res)?;
+                    continue;
+                }
                 let Some(last) = Self::last_command(e) else {
                     #[cfg(test)]
                     self.hooks
@@ -1585,6 +2296,7 @@ impl Ring {
                 idx: e.idx,
                 commit_id,
                 payload: fetched.payload,
+                zero_copy: fetched.zero_copy,
             };
             handler.handle(commit, request);
         }
@@ -1613,8 +2325,9 @@ impl Ring {
                     *state = EntryState::Dispatched { commit_id };
                     None
                 }
-                // A reply already happened, or another thread is writing one right now
-                EntryState::Pending { .. } | EntryState::Committing => None,
+                // A reply already happened, is being read into the reader's pages, or another
+                // thread is writing one right now
+                EntryState::Pending { .. } | EntryState::Io { .. } | EntryState::Committing => None,
                 other @ (EntryState::InKernel { .. }
                 | EntryState::Dispatched { .. }
                 | EntryState::Dead) => panic!(
@@ -1733,6 +2446,20 @@ pub(crate) mod test {
         pub(super) exit_checks: AtomicUsize,
         /// `fill` replies written straight into an entry, as opposed to handed back.
         pub(super) direct_fills: AtomicUsize,
+        /// Added to the address of every fixed read: a test registers a user buffer in an
+        /// entry's slot, whose addresses are pointers, where the kernel's pages take offsets.
+        pub(super) slot_base: std::sync::atomic::AtomicU64,
+        /// What happened to each entry's fixed reads and commits, in order.
+        pub(super) events: Mutex<Vec<(u32, Event)>>,
+        /// Every fixed-read SQE pushed, as bytes.
+        pub(super) read_sqes: Mutex<Vec<[u8; 128]>>,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Event {
+        ReadPushed,
+        ReadDone(i32),
+        CommitPushed,
     }
 
     type QueuedHook = Box<dyn Fn(&RingEntry) + Send>;
@@ -1745,9 +2472,14 @@ pub(crate) mod test {
         }
 
         pub(super) fn flushed(&self, idx: u32) {
+            self.event(idx, Event::CommitPushed);
             if let Some(tx) = &*self.flushed.lock() {
                 tx.send(idx).unwrap();
             }
+        }
+
+        pub(super) fn event(&self, idx: u32, event: Event) {
+            self.events.lock().push((idx, event));
         }
 
         pub(super) fn inject(&self, io: &mut RingIo) -> io::Result<()> {
@@ -1844,6 +2576,8 @@ pub(crate) mod test {
             EntryState::Dispatched { .. } => "Dispatched",
             EntryState::Committing => "Committing",
             EntryState::Pending { .. } => "Pending",
+            EntryState::Io { pushed: false, .. } => "IoQueued",
+            EntryState::Io { pushed: true, .. } => "Io",
             EntryState::Dead => "Dead",
         }
     }
@@ -1923,6 +2657,7 @@ pub(crate) mod test {
             idx: idx as u32,
             commit_id,
             payload: ring.entries[idx].own,
+            zero_copy: None,
         }
     }
 
@@ -1943,6 +2678,24 @@ pub(crate) mod test {
             idx: 0,
             commit_id: 7,
             payload: PayloadBuf::NONE,
+            zero_copy: None,
+        }
+    }
+
+    /// A handle for a fetch over a pool queue, a zero-copy one when `zero_copy`, whose
+    /// request was zero-copied when `zero_copied`
+    pub(crate) fn pool_commit(zero_copy: bool, zero_copied: bool) -> RingCommit {
+        let ring = if zero_copy {
+            zero_copy_ring(1, 1, 1, 8192)
+        } else {
+            pool_ring(1, 1, 1)
+        };
+        RingCommit {
+            ring,
+            idx: 0,
+            commit_id: 7,
+            payload: PayloadBuf::NONE,
+            zero_copy: zero_copied.then_some(ZeroCopyRead { len: 4096 }),
         }
     }
 
@@ -2840,6 +3593,7 @@ pub(crate) mod test {
                 idx: commit.idx,
                 commit_id: 2,
                 payload: commit.ring.entries[commit.idx as usize].own,
+                zero_copy: None,
             }
             .reply_created();
             assert!(matches!(
@@ -2969,6 +3723,7 @@ pub(crate) mod test {
             idx: 0,
             commit_id: 33,
             payload: ring.entries[0].own,
+            zero_copy: None,
         };
         commit
             .commit(&[IoSlice::new(b"short"), IoSlice::new(&[0; 64])])
@@ -3061,6 +3816,7 @@ pub(crate) mod test {
         ring.fix_payloads(Payloads::Pool {
             nr_bufs,
             registered: false,
+            zero_copy: false,
         });
         ring.ring_thread.set(thread::current().id()).ok();
         ring
@@ -3331,10 +4087,19 @@ pub(crate) mod test {
         };
         let ring = two_queue_ring();
         let fd = ring.device.as_raw_fd() as u32;
-        let (res, sqes) = fake_set_up(&mut io, &ring, Setup::Probe { nr_bufs: 3 }, &[0; 4]);
+        let (res, sqes) = fake_set_up(
+            &mut io,
+            &ring,
+            Setup::Probe {
+                nr_bufs: 3,
+                zero_copy: false,
+            },
+            &[0; 4],
+        );
         let pool = Payloads::Pool {
             nr_bufs: 3,
             registered: false,
+            zero_copy: false,
         };
         assert_eq!(res.unwrap(), pool);
         assert_eq!(ring.payloads(), pool);
@@ -3376,10 +4141,14 @@ pub(crate) mod test {
         let Some(mut io) = try_ring_io(8, 16) else {
             return;
         };
-        let probe = Setup::Probe { nr_bufs: 2 };
+        let probe = Setup::Probe {
+            nr_bufs: 2,
+            zero_copy: false,
+        };
         let pool = Payloads::Pool {
             nr_bufs: 2,
             registered: false,
+            zero_copy: false,
         };
         let (eagain, eintr, einval) = (-libc::EAGAIN, -libc::EINTR, -libc::EINVAL);
 
@@ -3477,12 +4246,21 @@ pub(crate) mod test {
                 ring.entries.iter().map(|e| e.slot).collect::<Vec<_>>(),
                 [0, 0, 1, 1, 2, 2]
             );
-            let (res, setup) = fake_set_up(&mut io, &ring, Setup::Probe { nr_bufs: 2 }, &[0; 6]);
+            let (res, setup) = fake_set_up(
+                &mut io,
+                &ring,
+                Setup::Probe {
+                    nr_bufs: 2,
+                    zero_copy: false,
+                },
+                &[0; 6],
+            );
             assert_eq!(
                 res.unwrap(),
                 Payloads::Pool {
                     nr_bufs: 2,
-                    registered
+                    registered,
+                    zero_copy: false
                 }
             );
             assert_eq!(setup.len(), 6);
@@ -3542,10 +4320,12 @@ pub(crate) mod test {
         let registered = Payloads::Pool {
             nr_bufs: 2,
             registered: true,
+            zero_copy: false,
         };
         let plain = Payloads::Pool {
             nr_bufs: 2,
             registered: false,
+            zero_copy: false,
         };
         let ring = registered_ring(&mut io);
         let (res, _) = fake_set_up(&mut io, &ring, Setup::Use(plain), &[]);
@@ -3562,7 +4342,10 @@ pub(crate) mod test {
         let (res, _) = fake_set_up(
             &mut io,
             &ring,
-            Setup::Probe { nr_bufs: 2 },
+            Setup::Probe {
+                nr_bufs: 2,
+                zero_copy: false,
+            },
             &[-libc::EINVAL],
         );
         assert_eq!(res.unwrap(), Payloads::PerEntry);
@@ -3722,7 +4505,17 @@ pub(crate) mod test {
             eprintln!("skipping the RingSet case: one possible CPU, one pool");
             return;
         }
-        match crate::uring::RingSet::new(not_fuse(), false, 1, 2, MIB, Some(2), true) {
+        match crate::uring::RingSet::new(
+            not_fuse(),
+            false,
+            1,
+            2,
+            MIB,
+            Some(crate::uring::Pools {
+                register: true,
+                ..crate::uring::Pools::plain(2)
+            }),
+        ) {
             Err(err) => {
                 assert_memlock_refusal(err, limit);
             }
@@ -3781,6 +4574,843 @@ pub(crate) mod test {
         }
     }
 
+    /// `cmd` bytes of an SQE128 start at byte 48: `fuse_uring_cmd_req.flags`, then
+    /// `commit_id` at 56, `qid` at 64 and the union at 72
+    const CMD: usize = 48;
+
+    /// Whether `slot` exists in `io`'s fixed-buffer table: an update past its end is refused
+    fn slot_exists(io: &mut RingIo, slot: u32) -> bool {
+        let mut byte = [0u8; 1];
+        let iov = libc::iovec {
+            iov_base: byte.as_mut_ptr().cast(),
+            iov_len: 1,
+        };
+        // SAFETY: the stand-in buffer is removed again before `byte` goes out of scope.
+        let res = unsafe {
+            io.io
+                .submitter()
+                .register_buffers_update(slot, &[iov], None)
+        };
+        if res.is_ok() {
+            let empty = libc::iovec {
+                iov_base: ptr::null_mut(),
+                iov_len: 0,
+            };
+            // SAFETY: an empty iovec clears the slot.
+            unsafe {
+                io.io
+                    .submitter()
+                    .register_buffers_update(slot, &[empty], None)
+            }
+            .unwrap();
+        }
+        res.is_ok()
+    }
+
+    #[test]
+    fn zero_copy_set_up_registers_slots_and_asks_every_queue() {
+        let Some(mut io) = try_ring_io(8, 16) else {
+            return;
+        };
+        let ring = two_queue_ring();
+        // No pools pinned: two empty pool slots, then one slot per entry, 2 queues of 2
+        assert_eq!(ring.register_buffer_table(&mut io, None, true).unwrap(), 0);
+        assert!(!ring.pools_registered.load(Ordering::Acquire));
+        assert!(ring.zero_copy_slots.load(Ordering::Acquire));
+        assert_eq!(ring.zero_copy_table_len(), 6);
+        assert!(slot_exists(&mut io, 0) && slot_exists(&mut io, 5));
+        assert!(!slot_exists(&mut io, 6));
+        let probe = Setup::Probe {
+            nr_bufs: 2,
+            zero_copy: true,
+        };
+        let (res, sqes) = fake_set_up(&mut io, &ring, probe, &[0; 4]);
+        let zero_copy = Payloads::Pool {
+            nr_bufs: 2,
+            registered: false,
+            zero_copy: true,
+        };
+        assert_eq!(res.unwrap(), zero_copy);
+        assert_eq!(ring.payloads(), zero_copy);
+        assert!(ring.zero_copy.get().is_some());
+        assert_eq!(sqes.len(), 4);
+        for (sqe, cmd) in sqes.iter().zip([3, 4, 3, 4]) {
+            assert_eq!(u32_at(sqe, 8), cmd);
+            let flags = if cmd == 3 {
+                abi::FUSE_URING_ZERO_COPY
+            } else {
+                0
+            };
+            assert_eq!(u64_at(sqe, CMD), flags, "only ADD_QUEUE carries the flag");
+            assert_eq!(fixed_index(sqe), None, "unregistered pools");
+        }
+        for e in &ring.entries {
+            let reg = sqe_bytes(ring.register_sqe(e));
+            assert_eq!(u64_at(&reg, 16), e.iov.pooled.as_ptr() as u64);
+            assert_eq!(
+                u16_at(&reg, CMD + 24),
+                2 + e.idx as u16,
+                "ent_zero_copy_buf_index"
+            );
+            assert!(reg[CMD + 26..].iter().all(|b| *b == 0));
+            assert_eq!(u64_at(&reg, CMD), 0, "REGISTER has no flags");
+            assert_eq!(fixed_index(&reg), None);
+        }
+        // The bounce file has one region per entry, of one payload buffer
+        let bounce = &ring.zero_copy.get().unwrap().bounce;
+        assert_eq!(bounce.region, ring.buf_size());
+        assert_eq!(bounce.file.metadata().unwrap().len(), 4 * 8192);
+        let (offset, _) = bounce.region(3);
+        assert_eq!(offset, 3 * 8192);
+        let flags = crate::uring::mem::test::vm_flags(bounce.base.as_ptr() as usize);
+        assert!(
+            flags.split(' ').any(|f| f == "dc"),
+            "MADV_DONTFORK: {flags}"
+        );
+    }
+
+    /// Without CAP_SYS_ADMIN the probe's ADD_QUEUE gets EPERM before the queue exists, so it is
+    /// retried without the flag and the session runs plain pools, keeping the table, whose
+    /// zero-copy slots stay empty; only the probe may do that
+    #[test]
+    fn zero_copy_probe_falls_back_to_pools() {
+        let (eperm, einval) = (-libc::EPERM, -libc::EINVAL);
+        let probe = Setup::Probe {
+            nr_bufs: 2,
+            zero_copy: true,
+        };
+        let pools = Payloads::Pool {
+            nr_bufs: 2,
+            registered: false,
+            zero_copy: false,
+        };
+        for (first, results, want) in [
+            (eperm, vec![eperm, 0, 0, 0, 0], pools),
+            (einval, vec![einval, 0, 0, 0, 0], pools),
+            // A kernel without ADD_QUEUE refuses it both ways
+            (einval, vec![einval, einval], Payloads::PerEntry),
+        ] {
+            let Some(mut io) = try_ring_io(8, 16) else {
+                return;
+            };
+            let ring = two_queue_ring();
+            ring.register_buffer_table(&mut io, None, true).unwrap();
+            let (res, sqes) = fake_set_up(&mut io, &ring, probe, &results);
+            assert_eq!(res.unwrap(), want, "{first}");
+            assert!(ring.zero_copy.get().is_none());
+            assert_eq!(u64_at(&sqes[0], CMD), abi::FUSE_URING_ZERO_COPY);
+            assert!(
+                sqes[1..].iter().all(|sqe| u64_at(sqe, CMD) == 0),
+                "the retry and the rest ask for no zero-copy"
+            );
+            // Pool queues keep the table; per-entry queues drop it
+            let kept = want == pools;
+            assert_eq!(slot_exists(&mut io, 5), kept, "{first}");
+            let reg = sqe_bytes(ring.register_sqe(&ring.entries[3]));
+            assert_eq!(u16_at(&reg, CMD + 24), 0, "no slot index on a plain queue");
+        }
+
+        // A ring whose table has no zero-copy slots (RingSet gave up on them) asks for none
+        let Some(mut io) = try_ring_io(8, 16) else {
+            return;
+        };
+        let ring = two_queue_ring();
+        let (res, sqes) = fake_set_up(&mut io, &ring, probe, &[0; 4]);
+        assert_eq!(res.unwrap(), pools);
+        assert!(sqes.iter().all(|sqe| u64_at(sqe, CMD) == 0));
+
+        // Rings after the probe follow it: any refusal ends the session, and so does a
+        // zero-copy decision on a ring without the slots
+        let zero_copy = Setup::Use(Payloads::Pool {
+            nr_bufs: 2,
+            registered: false,
+            zero_copy: true,
+        });
+        for results in [vec![eperm], vec![0, 0, eperm]] {
+            let Some(mut io) = try_ring_io(8, 16) else {
+                return;
+            };
+            let ring = two_queue_ring();
+            ring.register_buffer_table(&mut io, None, true).unwrap();
+            let (res, _) = fake_set_up(&mut io, &ring, zero_copy, &results);
+            assert!(res.is_err(), "{results:?}");
+        }
+        let ring = two_queue_ring();
+        let (res, sqes) = fake_set_up(&mut io, &ring, zero_copy, &[]);
+        assert!(
+            res.unwrap_err()
+                .to_string()
+                .contains("zero-copy slots=false"),
+        );
+        assert!(sqes.is_empty());
+    }
+
+    /// One ring's table holds registered pools and zero-copy slots side by side: slot k is
+    /// queue k's pool and slot `queues + idx` entry idx's zero-copy slot, with no overlap.
+    /// REGISTER names both (the pool as its fixed buffer, the slot in the command), and the
+    /// kernel finds each pool at its slot and nothing in the zero-copy slots
+    #[test]
+    fn registered_pools_and_zero_copy_slots_share_one_table() {
+        let Some(mut io) = try_ring_io(16, 32) else {
+            return;
+        };
+        let ring = Ring::new(7, true, not_fuse(), &[5, 9, 11], 2, 8192).unwrap();
+        let pool_len = 2 * ring.buf_size();
+        assert_eq!(
+            ring.register_buffer_table(&mut io, Some(2), true).unwrap(),
+            3 * pool_len
+        );
+        assert!(ring.pools_registered.load(Ordering::Acquire));
+        assert!(ring.zero_copy_slots.load(Ordering::Acquire));
+        assert_eq!(ring.zero_copy_table_len(), 9);
+        let pool_slots: Vec<u16> = ring.entries.iter().map(|e| e.slot).collect();
+        let zero_copy_slots: Vec<u16> = ring
+            .entries
+            .iter()
+            .map(|e| ring.zero_copy_slot(e))
+            .collect();
+        assert_eq!(pool_slots, [0, 0, 1, 1, 2, 2]);
+        assert_eq!(zero_copy_slots, [3, 4, 5, 6, 7, 8]);
+        assert!(slot_exists(&mut io, 8) && !slot_exists(&mut io, 9));
+
+        let probe = Setup::Probe {
+            nr_bufs: 2,
+            zero_copy: true,
+        };
+        let (res, setup) = fake_set_up(&mut io, &ring, probe, &[0; 6]);
+        assert_eq!(
+            res.unwrap(),
+            Payloads::Pool {
+                nr_bufs: 2,
+                registered: true,
+                zero_copy: true,
+            }
+        );
+        for (n, sqe) in setup.iter().enumerate() {
+            let slot = (n / 2) as u16;
+            match u32_at(sqe, 8) {
+                3 => {
+                    assert_eq!(u64_at(sqe, CMD), abi::FUSE_URING_ZERO_COPY, "ADD_QUEUE {n}");
+                    assert_eq!(fixed_index(sqe), None, "ADD_QUEUE {n}");
+                }
+                4 => assert_eq!(fixed_index(sqe), Some(slot), "ADD_BUFPOOL {n}"),
+                other => panic!("setup command {other}"),
+            }
+        }
+        for e in ring.entries.iter() {
+            let reg = sqe_bytes(ring.register_sqe(e));
+            assert_eq!(fixed_index(&reg), Some(e.slot), "entry {}", e.idx);
+            assert_eq!(
+                u16_at(&reg, CMD + 24),
+                ring.zero_copy_slot(e),
+                "entry {}",
+                e.idx
+            );
+            let commit = sqe_bytes(ring.commit_sqe(e, 9));
+            assert_eq!(fixed_index(&commit), Some(e.slot));
+            assert_eq!(
+                u16_at(&commit, CMD + 24),
+                0,
+                "COMMIT names no zero-copy slot"
+            );
+        }
+
+        // Through the kernel: one-byte READ_FIXEDs from /dev/zero
+        io.enable().unwrap();
+        let zero = File::open("/dev/zero").unwrap();
+        let mut read_fixed = |at: *mut u8, slot: u16| -> i32 {
+            let sqe = opcode::ReadFixed::new(types::Fd(zero.as_raw_fd()), at, 1, slot)
+                .build()
+                .user_data(77)
+                .into();
+            // SAFETY: `at` is a byte that stays alive for the whole test.
+            unsafe { io.io.submission().push(&sqe) }.unwrap();
+            io.io.submit_and_wait(1).unwrap();
+            io.io.completion().next().unwrap().result()
+        };
+        for (k, e) in ring.entries.chunks(2).map(|q| &q[0]).enumerate() {
+            // SAFETY: inside queue k's pool, in the ring's mapping; no command is pending.
+            let last = unsafe { e.block.0.as_ptr().add(pool_len - 1) };
+            assert_eq!(read_fixed(last, k as u16), 1, "pool {k} at slot {k}");
+            for slot in 3..9 {
+                assert_eq!(
+                    read_fixed(last, slot),
+                    -libc::EFAULT,
+                    "zero-copy slot {slot} is empty"
+                );
+            }
+        }
+    }
+
+    /// A ring of `queues` queues of `depth` entries on zero-copy pool queues of `nr_bufs`
+    /// buffers of `buf` bytes, as if setup had made them, owned by the calling thread
+    fn zero_copy_ring(queues: u16, depth: u32, nr_bufs: u32, buf: usize) -> Arc<Ring> {
+        let qids: Vec<u16> = (0..queues).collect();
+        let ring = Ring::new(7, true, not_fuse(), &qids, depth, buf).unwrap();
+        ring.fix_payloads(Payloads::Pool {
+            nr_bufs,
+            registered: false,
+            zero_copy: true,
+        });
+        ring.ring_thread.set(thread::current().id()).ok();
+        let bounce = Bounce::new(ring.entries.len(), ring.buf_size()).unwrap();
+        ring.zero_copy
+            .set(ZeroCopy {
+                bounce,
+                bounced: AtomicBool::new(false),
+            })
+            .unwrap();
+        ring
+    }
+
+    /// What the kernel writes for a zero-copied READ of `size` bytes: no payload, no buffer
+    fn fake_zero_copied_read(e: &RingEntry, unique: u64, size: u32) {
+        let op_in = crate::uring::fetch::test::read_in(0, size);
+        fake_fetch_pooled(e, unique, fuse_opcode::FUSE_READ, &op_in, &[], 0);
+        // SAFETY: test-owned entry with no command pending.
+        unsafe {
+            ptr::write_unaligned(
+                e.header.0.as_ptr().add(FLAGS_OFFSET).cast::<u64>(),
+                abi::FUSE_URING_ENT_ZERO_COPY,
+            );
+        }
+    }
+
+    fn queued_read(e: &RingEntry) -> Option<(String, u64, u32)> {
+        match &*e.state.lock() {
+            EntryState::Io {
+                read,
+                pushed: false,
+                ..
+            } => Some((format!("{:?}", read.source), read.offset, read.len)),
+            _ => None,
+        }
+    }
+
+    /// Every reply to a zero-copied READ ends in the reader's pages or in a header-only commit:
+    /// `read_from` and bytes queue a fixed read, errors and empty replies commit at once, and
+    /// nothing is written into the pool, whose buffer 0 another entry may hold
+    #[test]
+    fn zero_copied_read_replies_queue_a_fixed_read() {
+        let ring = zero_copy_ring(1, 4, 4, 8192);
+        let buf = ring.buf_size();
+        let pool0 = ring.entries[0].own.ptr();
+        // SAFETY: test-owned pool buffer with no command pending.
+        unsafe { ptr::write_bytes(pool0.as_ptr(), 0xEE, buf) };
+        let file = Arc::new(tempfile::tempfile().unwrap());
+        let reply_with =
+            |idx: usize, unique: u64, size: u32, f: &mut (dyn FnMut(RingCommit) + Send)| {
+                let e = &ring.entries[idx];
+                fake_zero_copied_read(e, unique, size);
+                set_in_kernel(&ring, idx, 0);
+                ring.handle_fetch(e, &mut |commit: RingCommit, request: SplitRequest<'_>| {
+                    assert!(commit.is_zero_copy());
+                    assert!(commit.zero_copy_queue());
+                    assert_eq!(commit.payload.cap(), 0, "no buffer");
+                    assert!(request.payload.is_empty());
+                    f(commit);
+                });
+                e
+            };
+
+        // read_from: the file, capped at the read's size
+        let e = reply_with(0, 70, 4096, &mut |commit| {
+            let file: Box<dyn AsFd + Send> = Box::new(Arc::clone(&file));
+            commit.read_from(file, 12288, 1 << 20).unwrap();
+        });
+        let (source, offset, len) = queued_read(e).unwrap();
+        assert!(source.starts_with("File("), "{source}");
+        assert_eq!((offset, len), (12288, 4096));
+        assert_eq!(ring.live.lock().pending, [0]);
+
+        // Bytes from data(): into the entry's bounce region, then a fixed read from there
+        let e = reply_with(1, 71, 4096, &mut |commit| {
+            let header = success_header(71, 100);
+            let data = [7u8; 100];
+            commit
+                .commit(&[IoSlice::new(header.as_bytes()), IoSlice::new(&data)])
+                .unwrap();
+        });
+        let (source, offset, len) = queued_read(e).unwrap();
+        assert_eq!((source.as_str(), offset, len), ("Bounce", 8192, 100));
+        let (_, at) = ring.zero_copy.get().unwrap().bounce.region(1);
+        assert_eq!(bytes_at(addr(at), 100), [7; 100]);
+        assert!(
+            ring.zero_copy
+                .get()
+                .unwrap()
+                .bounced
+                .load(Ordering::Relaxed)
+        );
+
+        // fill(): the closure writes the bounce region, and only its count is read
+        let e = reply_with(2, 72, 4096, &mut |commit| {
+            let fill = commit.fill(4096, |out: &mut [u8]| {
+                assert_eq!(out.len(), 4096);
+                out[..300].fill(9);
+                Ok(300)
+            });
+            assert!(fill.unwrap().is_none());
+        });
+        let (source, offset, len) = queued_read(e).unwrap();
+        assert_eq!((source.as_str(), offset, len), ("Bounce", 2 * 8192, 300));
+        let (_, at) = ring.zero_copy.get().unwrap().bounce.region(2);
+        assert_eq!(bytes_at(addr(at), 300), [9; 300]);
+
+        // Header-only replies are committed at once: an error, an empty fill, read_from of 0
+        let header_only = |idx: usize, f: &mut (dyn FnMut(RingCommit) + Send), error: i32| {
+            for (n, idx) in [idx].into_iter().enumerate() {
+                std::mem::take(&mut ring.live.lock().pending);
+                let e = reply_with(idx, 80 + n as u64, 4096, f);
+                assert_eq!(state_name(e), "Pending");
+                let bytes = header_bytes(e);
+                assert_eq!(u32_at(&bytes, 0), 16);
+                assert_eq!(u32_at(&bytes, 4) as i32, error);
+                assert_eq!(u32_at(&bytes, PAYLOAD_SZ_OFFSET), 0);
+                *e.state.lock() = EntryState::Dead;
+                ring.live.lock().in_kernel -= 1;
+            }
+        };
+        header_only(
+            3,
+            &mut |commit| commit.commit_errno(Errno::ENOENT),
+            -libc::ENOENT,
+        );
+        header_only(
+            3,
+            &mut |commit| {
+                assert!(commit.fill(10, |_| Ok(0)).unwrap().is_none());
+            },
+            0,
+        );
+        header_only(
+            3,
+            &mut |commit| {
+                let file: Box<dyn AsFd + Send> = Box::new(Arc::clone(&file));
+                commit.read_from(file, 0, 0).unwrap();
+            },
+            0,
+        );
+        // An offset io_uring would take as "the file position", or past the largest offset
+        for offset in [u64::MAX, i64::MAX as u64] {
+            header_only(
+                3,
+                &mut |commit| {
+                    let file: Box<dyn AsFd + Send> = Box::new(Arc::clone(&file));
+                    commit.read_from(file, offset, 10).unwrap();
+                },
+                -libc::EINVAL,
+            );
+        }
+        // More bytes than the read asked for, or a fill larger than it: refused
+        header_only(
+            3,
+            &mut |commit| {
+                let header = success_header(80, 4097);
+                let data = vec![1u8; 4097];
+                commit
+                    .commit(&[IoSlice::new(header.as_bytes()), IoSlice::new(&data)])
+                    .unwrap();
+            },
+            -libc::EIO,
+        );
+        header_only(
+            3,
+            &mut |commit| {
+                assert!(commit.fill(4097, |_| Ok(1)).unwrap().is_none());
+            },
+            -libc::EINVAL,
+        );
+        header_only(
+            3,
+            &mut |commit| {
+                assert!(commit.fill(4096, |_| Err(Errno::EROFS)).unwrap().is_none());
+            },
+            -libc::EROFS,
+        );
+
+        // A second reply finds the fixed read queued
+        let commit = RingCommit {
+            ring: Arc::clone(&ring),
+            idx: 0,
+            commit_id: 70,
+            payload: PayloadBuf::NONE,
+            zero_copy: Some(ZeroCopyRead { len: 4096 }),
+        };
+        let file2: Box<dyn AsFd + Send> = Box::new(Arc::clone(&file));
+        assert!(commit.read_from(file2, 0, 1).is_err(), "duplicate");
+        assert!(queued_read(&ring.entries[0]).is_some());
+
+        // The pool was never written, and the entries were counted in the kernel
+        assert_eq!(bytes_at(addr(pool0), buf), vec![0xEE; buf]);
+        {
+            let live = ring.live.lock();
+            assert_eq!(live.outstanding, 0);
+            assert_eq!(live.in_kernel, 3);
+        }
+        for e in ring.entries.iter() {
+            *e.state.lock() = EntryState::Dead;
+        }
+        let mut live = ring.live.lock();
+        live.in_kernel = 0;
+        live.pending.clear();
+    }
+
+    /// Bytes of a fixed-read SQE: `off` at 8, `addr` at 16, `len` at 24, `user_data` at 32 and
+    /// `buf_index` at 40
+    fn read_sqe_fields(sqe: &[u8; 128]) -> (u8, u64, u64, u32, u64, u16) {
+        (
+            sqe[0],
+            u64_at(sqe, 8),
+            u64_at(sqe, 16),
+            u32_at(sqe, 24),
+            u64_at(sqe, 32),
+            u16_at(sqe, 40),
+        )
+    }
+
+    /// Made-up fixed-read results through `read_done`: a short read continues at `done` in
+    /// both the pages and the source, an error after some bytes replies with them, `-EAGAIN`
+    /// and `-EINTR` resubmit the same range a bounded number of times, and only the final
+    /// result queues the commit
+    #[test]
+    fn fixed_read_results_drive_the_continuation() {
+        let Some(mut io) = try_ring_io(2048, 4096) else {
+            return;
+        };
+        let ring = zero_copy_ring(1, 2, 2, 8192);
+        let file = Arc::new(tempfile::tempfile().unwrap());
+        let e = &ring.entries[1];
+        let slot = ring.zero_copy_slot(e);
+        let in_io = |commit_id: u64, len: u32| {
+            std::mem::take(&mut *ring.hooks.read_sqes.lock());
+            std::mem::take(&mut ring.live.lock().pending);
+            ring.live.lock().in_kernel = 1;
+            let file: Box<dyn AsFd + Send> = Box::new(Arc::clone(&file));
+            *e.state.lock() = EntryState::Io {
+                commit_id,
+                read: FixedRead {
+                    source: ReadSource::File(file),
+                    offset: 1000,
+                    len,
+                    done: 0,
+                    retries: 0,
+                },
+                pushed: true,
+            };
+        };
+        let last_sqe = || {
+            *ring
+                .hooks
+                .read_sqes
+                .lock()
+                .last()
+                .expect("a read was pushed")
+        };
+        let replied = |unique: u64| -> (i32, u32) {
+            assert_eq!(state_name(e), "Pending");
+            assert_eq!(ring.live.lock().pending, [e.idx]);
+            assert_eq!(
+                ring.live.lock().in_kernel,
+                1,
+                "still counted until its commit"
+            );
+            let bytes = header_bytes(e);
+            assert_eq!(u64_at(&bytes, 8), unique);
+            let n = u32_at(&bytes, PAYLOAD_SZ_OFFSET);
+            assert_eq!(u32_at(&bytes, 0), 16 + n);
+            (u32_at(&bytes, 4) as i32, n)
+        };
+        let ud = user_data(e.qid, e.idx) | FIXED_READ;
+
+        // Short, then the rest: the continuation lands at byte 100 of the pages and reads
+        // the source from offset 1100
+        in_io(81, 300);
+        ring.read_done(&mut io, e, 100).unwrap();
+        assert_eq!(state_name(e), "Io");
+        assert_eq!(read_sqe_fields(&last_sqe()), (4, 1100, 100, 200, ud, slot));
+        ring.read_done(&mut io, e, 150).unwrap();
+        assert_eq!(read_sqe_fields(&last_sqe()), (4, 1250, 250, 50, ud, slot));
+        ring.read_done(&mut io, e, 50).unwrap();
+        assert_eq!(replied(81), (0, 300));
+        assert_eq!(ring.hooks.read_sqes.lock().len(), 2);
+
+        // An error after some bytes replies with those bytes
+        in_io(82, 300);
+        ring.read_done(&mut io, e, 100).unwrap();
+        ring.read_done(&mut io, e, -libc::EIO).unwrap();
+        assert_eq!(replied(82), (0, 100));
+
+        // An error before any byte is the reply
+        in_io(83, 300);
+        ring.read_done(&mut io, e, -libc::EBADF).unwrap();
+        assert_eq!(replied(83), (-libc::EBADF, 0));
+
+        // EAGAIN and EINTR resubmit the same range, before and after a short read
+        in_io(84, 300);
+        ring.read_done(&mut io, e, -libc::EAGAIN).unwrap();
+        assert_eq!(read_sqe_fields(&last_sqe()), (4, 1000, 0, 300, ud, slot));
+        ring.read_done(&mut io, e, 120).unwrap();
+        ring.read_done(&mut io, e, -libc::EINTR).unwrap();
+        assert_eq!(read_sqe_fields(&last_sqe()), (4, 1120, 120, 180, ud, slot));
+        ring.read_done(&mut io, e, 180).unwrap();
+        assert_eq!(replied(84), (0, 300));
+
+        // A source that never makes progress is given up on, with what landed
+        // A fresh ring each time, since the pushed SQEs are never submitted
+        let mut io = try_ring_io(2048, 4096).unwrap();
+        in_io(85, 300);
+        ring.read_done(&mut io, e, 10).unwrap();
+        for _ in 0..READ_RETRIES {
+            ring.read_done(&mut io, e, -libc::EAGAIN).unwrap();
+            assert_eq!(state_name(e), "Io");
+        }
+        ring.read_done(&mut io, e, -libc::EAGAIN).unwrap();
+        assert_eq!(replied(85), (0, 10));
+        // A fresh ring each time, since the pushed SQEs are never submitted
+        let mut io = try_ring_io(2048, 4096).unwrap();
+        in_io(86, 300);
+        for _ in 0..=READ_RETRIES {
+            ring.read_done(&mut io, e, -libc::EINTR).unwrap();
+        }
+        assert_eq!(replied(86), (-libc::EIO, 0));
+        // Progress resets the count
+        // A fresh ring each time, since the pushed SQEs are never submitted
+        let mut io = try_ring_io(2048, 4096).unwrap();
+        in_io(87, 3000);
+        for _ in 0..READ_RETRIES {
+            ring.read_done(&mut io, e, -libc::EAGAIN).unwrap();
+        }
+        ring.read_done(&mut io, e, 1).unwrap();
+        for _ in 0..READ_RETRIES {
+            ring.read_done(&mut io, e, -libc::EAGAIN).unwrap();
+        }
+        assert_eq!(state_name(e), "Io", "the count started over after the byte");
+
+        // A CQE for an entry that is not reading is ignored
+        *e.state.lock() = EntryState::Dead;
+        ring.read_done(&mut io, e, 5).unwrap();
+        assert_eq!(state_name(e), "Dead");
+        ring.live.lock().in_kernel = 0;
+        ring.live.lock().pending.clear();
+    }
+
+    /// A stand-in for the pages the kernel registers in an entry's slot: a user buffer in
+    /// the same slot, whose fixed-read addresses are pointers instead of offsets
+    /// (`RingHooks::slot_base`)
+    struct StandIn {
+        pages: Vec<u8>,
+    }
+
+    impl StandIn {
+        /// Registers `len` poisoned bytes in `ring`'s slot of entry `idx`; `io` must not be
+        /// enabled yet, since then only the ring thread may register
+        fn new(io: &mut RingIo, ring: &Ring, idx: usize, len: usize) -> Self {
+            let mut pages = vec![0xEEu8; len];
+            let iov = libc::iovec {
+                iov_base: pages.as_mut_ptr().cast(),
+                iov_len: len,
+            };
+            let slot = u32::from(ring.zero_copy_slot(&ring.entries[idx]));
+            // SAFETY: `pages` outlives the registration: the test drops the RingIo first.
+            unsafe {
+                io.io
+                    .submitter()
+                    .register_buffers_update(slot, &[iov], None)
+            }
+            .unwrap();
+            ring.hooks
+                .slot_base
+                .store(pages.as_ptr() as u64, Ordering::SeqCst);
+            Self { pages }
+        }
+    }
+
+    fn zero_copy_dispatched(ring: &Arc<Ring>, idx: usize, commit_id: u64, len: u32) -> RingCommit {
+        RingCommit {
+            zero_copy: Some(ZeroCopyRead { len }),
+            payload: PayloadBuf::NONE,
+            ..fake_dispatched(ring, idx, commit_id)
+        }
+    }
+
+    fn events(ring: &Ring, idx: u32) -> Vec<Event> {
+        ring.hooks
+            .events
+            .lock()
+            .iter()
+            .filter(|(i, _)| *i == idx)
+            .map(|(_, e)| *e)
+            .collect()
+    }
+
+    /// The fixed read runs on the ring thread and the commit is pushed only after its last
+    /// CQE: reading on past a short read, stopping at the end of the file, and taking bounced
+    /// bytes from the memfd. Real READ_FIXEDs into a stand-in for the reader's pages
+    #[test]
+    fn zero_copied_read_commits_after_its_fixed_read() {
+        const PAGES: usize = 64 << 10;
+        let Some(mut io) = try_ring_io(8, 16) else {
+            return;
+        };
+        let ring = zero_copy_ring(1, 1, 1, PAGES);
+        ring.register_buffer_table(&mut io, None, true).unwrap();
+        let stand_in = StandIn::new(&mut io, &ring, 0, PAGES);
+        let pages = stand_in.pages.as_ptr() as usize;
+        let poison = || {
+            // SAFETY: no fixed read is in flight between two replies.
+            unsafe { ptr::write_bytes(pages as *mut u8, 0xEE, PAGES) }
+        };
+        let served = Served::start(io, ring, true);
+        let ring = &served.ring;
+        let content: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let mut file = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut file, &content).unwrap();
+        let file = Arc::new(file);
+        let mut unique = 100;
+        let mut read = |reply: Box<dyn FnOnce(RingCommit) + Send>| -> (Vec<u8>, u32, i32) {
+            unique += 1;
+            ring.hooks.events.lock().clear();
+            let commit = zero_copy_dispatched(ring, 0, unique, PAGES as u32);
+            thread::spawn(move || reply(commit)).join().unwrap();
+            assert_eq!(
+                served.flushed.recv_timeout(Duration::from_secs(5)).unwrap(),
+                0
+            );
+            // The commit went to a non-FUSE device and was refused, so the entry is retired
+            served.wait_retired(0);
+            let bytes = header_bytes(&ring.entries[0]);
+            assert_eq!(u64_at(&bytes, 8), unique);
+            let n = u32_at(&bytes, PAYLOAD_SZ_OFFSET);
+            assert_eq!(u32_at(&bytes, 0), 16 + n);
+            let got = bytes_at(pages, n as usize);
+            poison();
+            (got, n, u32_at(&bytes, 4) as i32)
+        };
+
+        // One read, then the commit
+        let f = Arc::clone(&file);
+        let (got, n, err) = read(Box::new(move |c| {
+            c.read_from(Box::new(f), 1000, 50_000).unwrap()
+        }));
+        assert_eq!((n, err), (50_000, 0));
+        assert_eq!(got, content[1000..51_000]);
+        assert_eq!(
+            events(ring, 0),
+            [
+                Event::ReadPushed,
+                Event::ReadDone(50_000),
+                Event::CommitPushed
+            ]
+        );
+
+        // Past the end: the short read is followed by one that finds the end
+        let f = Arc::clone(&file);
+        let (got, n, _) = read(Box::new(move |c| {
+            c.read_from(Box::new(f), 199_900, 4096).unwrap()
+        }));
+        assert_eq!(n, 100);
+        assert_eq!(got, content[199_900..]);
+        assert_eq!(
+            events(ring, 0),
+            [
+                Event::ReadPushed,
+                Event::ReadDone(100),
+                Event::ReadPushed,
+                Event::ReadDone(0),
+                Event::CommitPushed
+            ]
+        );
+
+        // Wholly past the end: an empty reply
+        let f = Arc::clone(&file);
+        let (_, n, err) = read(Box::new(move |c| {
+            c.read_from(Box::new(f), 300_000, 4096).unwrap()
+        }));
+        assert_eq!((n, err), (0, 0));
+
+        // A file that cannot be read: its errno
+        let wronly = File::options()
+            .write(true)
+            .open(format!("/proc/self/fd/{}", file.as_raw_fd()))
+            .unwrap();
+        let (_, n, err) = read(Box::new(move |c| {
+            c.read_from(Box::new(wronly), 0, 10).unwrap()
+        }));
+        assert_eq!((n, err), (0, -libc::EBADF));
+
+        // Bytes from data() and fill() arrive through the bounce file
+        let (got, n, _) = read(Box::new(|c| {
+            let header = success_header(c.commit_id, 3000);
+            let data = vec![0x42u8; 3000];
+            c.commit(&[IoSlice::new(header.as_bytes()), IoSlice::new(&data)])
+                .unwrap()
+        }));
+        assert_eq!((n, got), (3000, vec![0x42; 3000]));
+        assert_eq!(
+            events(ring, 0),
+            [
+                Event::ReadPushed,
+                Event::ReadDone(3000),
+                Event::CommitPushed
+            ]
+        );
+        let (got, n, _) = read(Box::new(|c| {
+            assert!(
+                c.fill(PAGES, |out| {
+                    out[..PAGES - 1].fill(0x24);
+                    Ok(PAGES - 1)
+                })
+                .unwrap()
+                .is_none()
+            );
+        }));
+        assert_eq!((n as usize, got), (PAGES - 1, vec![0x24; PAGES - 1]));
+
+        // A pipe filled in two writes: the first read comes back short, and its continuation,
+        // which waits for the second write, lands right after it
+        let (rx, tx) = nix::unistd::pipe().unwrap();
+        let first: Vec<u8> = (0..1000u32).map(|i| (i % 7) as u8 + 1).collect();
+        let second: Vec<u8> = (0..2000u32).map(|i| (i % 13) as u8 + 100).collect();
+        nix::unistd::write(&tx, &first).unwrap();
+        let writer = {
+            let ring = Arc::clone(ring);
+            let second = second.clone();
+            thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !events(&ring, 0).contains(&Event::ReadDone(1000)) {
+                    assert!(
+                        Instant::now() < deadline,
+                        "the first pipe read never completed"
+                    );
+                    thread::sleep(Duration::from_millis(1));
+                }
+                nix::unistd::write(&tx, &second).unwrap();
+            })
+        };
+        let (got, n, err) = read(Box::new(move |c| {
+            c.read_from(Box::new(rx), 0, 3000).unwrap()
+        }));
+        writer.join().unwrap();
+        assert_eq!((n, err), (3000, 0));
+        assert_eq!(got, [first, second].concat());
+        assert_eq!(
+            events(ring, 0),
+            [
+                Event::ReadPushed,
+                Event::ReadDone(1000),
+                Event::ReadPushed,
+                Event::ReadDone(2000),
+                Event::CommitPushed
+            ]
+        );
+
+        let (outcome, io) = served.finish();
+        outcome.unwrap();
+        drop(io);
+        drop(stand_in);
+    }
+
     #[test]
     fn late_commit_after_exit_is_dropped() {
         let Some(io) = try_ring_io(8, 16) else { return };
@@ -3790,6 +5420,7 @@ pub(crate) mod test {
             idx: 0,
             commit_id: 99,
             payload: ring.entries[0].own,
+            zero_copy: None,
         };
         let started = start(&ring, io);
         started.registered();
@@ -3956,6 +5587,7 @@ pub(crate) mod test {
             idx: 0,
             commit_id: 91,
             payload: ring.entries[0].own,
+            zero_copy: None,
         };
         commit.write_errno_and_hand_off(Errno::EIO);
         let bytes = header_bytes(e);
@@ -4214,6 +5846,7 @@ pub(crate) mod test {
                     idx: 0,
                     commit_id: 50,
                     payload: commit.ring.entries[0].own,
+                    zero_copy: None,
                 };
                 let err = stale
                     .fill(8, |_| unreachable!("refused before the closure"))
@@ -4376,10 +6009,11 @@ pub(crate) mod test {
             idx: 0,
             commit_id: 5,
             payload: PayloadBuf::NONE,
+            zero_copy: None,
         };
         assert_eq!(
             format!("{commit:?}"),
-            "RingCommit { ring: 7, idx: 0, commit_id: 5, payload_cap: 0 }"
+            "RingCommit { ring: 7, idx: 0, commit_id: 5, payload_cap: 0, zero_copy: None }"
         );
         let deferred = EntryState::Deferred {
             bytes: ReplyBytes(vec![0xAB; 4096]),

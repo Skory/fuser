@@ -278,7 +278,7 @@ impl<'a> RequestWithSender<'a> {
                     self.request.nodeid(),
                     x.flags(),
                     x.kill_suid_gid(),
-                    self.reply(),
+                    self.reply::<crate::ReplyOpen>().for_open(x.flags()),
                 );
             }
             ll::Operation::Read(x) => {
@@ -290,7 +290,7 @@ impl<'a> RequestWithSender<'a> {
                     x.size(),
                     x.flags(),
                     x.lock_owner(),
-                    self.reply(),
+                    self.reply::<crate::ReplyData>().for_read(x.size()),
                 );
             }
             ll::Operation::Write(x) => {
@@ -435,7 +435,8 @@ impl<'a> RequestWithSender<'a> {
                     x.flags(),
                     x.kill_suid_gid(),
                     self.owner(),
-                    self.reply(),
+                    self.reply::<crate::ReplyCreate>()
+                        .for_open(crate::OpenFlags(x.flags())),
                 );
             }
             ll::Operation::GetLk(x) => {

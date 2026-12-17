@@ -366,7 +366,7 @@ where
     let log = mounted.unmount().await?;
     outcome.with_context(|| format!("simple log:\n{log}"))?;
     let registered = extra.contains(&REGISTER);
-    let pools = format!("Pool {{ nr_bufs: 1, registered: {registered} }}");
+    let pools = format!("Pool {{ nr_bufs: 1, registered: {registered}, zero_copy: false }}");
     if mode == BUFPOOL && !log.contains(&pools) {
         bail!("the pools are not {pools}:\n{log}");
     }
