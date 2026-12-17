@@ -127,6 +127,13 @@ pub(crate) enum Transport {
     /// the libfuse zero-copy draft's passthrough_hp over io_uring zero-copy queues (Linux 7.3
     /// as root, --libfuse-zc-build)
     LibfuseZc,
+    /// async_zc_passthrough, an AsyncFilesystem on tokio, over zero-copy queues (Linux 7.3 as
+    /// root, needs --backing-dir): reads answered with ReadResponse::from_file and writes with
+    /// ZeroCopyWriteData::write_to
+    AsyncZc,
+    /// async_zc_passthrough over zero-copy queues answering from memory: ReadResponse::new and
+    /// the default write_zero_copy, so the pages go through the ring's bounce file
+    AsyncBounce,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -154,6 +161,8 @@ impl Transport {
             Transport::LibfuseUring => "libfuse io_uring",
             Transport::LibfuseBufpool => "libfuse bufpool",
             Transport::LibfuseZc => "libfuse zc",
+            Transport::AsyncZc => "async zc",
+            Transport::AsyncBounce => "async bounce",
         }
     }
 
@@ -162,6 +171,10 @@ impl Transport {
             self,
             Transport::LibfuseUring | Transport::LibfuseBufpool | Transport::LibfuseZc
         )
+    }
+
+    fn is_async(self) -> bool {
+        matches!(self, Transport::AsyncZc | Transport::AsyncBounce)
     }
 
     fn uses_ring(self) -> bool {
@@ -975,6 +988,8 @@ fn host_load_during(samples: &[(u64, HostLoad)], start_ms: u64, end_ms: u64) -> 
 /// How to start the filesystems, apart from the transport.
 struct Servers<'a> {
     bench_fs: &'a Path,
+    /// Built only when an async transport is measured
+    async_zc_passthrough: Option<PathBuf>,
     passthrough_hp: PathBuf,
     passthrough_hp_zc: PathBuf,
     backing_direct: bool,
@@ -991,6 +1006,10 @@ impl Servers<'_> {
         let exe = match transport {
             Transport::LibfuseZc => self.passthrough_hp_zc.as_path(),
             _ if transport.is_libfuse() => self.passthrough_hp.as_path(),
+            _ if transport.is_async() => self
+                .async_zc_passthrough
+                .as_deref()
+                .context("async_zc_passthrough was not built")?,
             _ => self.bench_fs,
         };
         let mut command = match self.cpus {
@@ -1036,6 +1055,20 @@ impl Servers<'_> {
         }
         let n_threads = self.n_threads.to_string();
         command.args([mount_path, "--n-threads", &n_threads]);
+        if transport.is_async() {
+            let backing_dir = self
+                .backing_dir
+                .context("the async transports need --backing-dir")?;
+            command.arg("--zero-copy").arg("--backing").arg(backing_dir);
+            if transport == Transport::AsyncBounce {
+                command.args(["--reply-data", "--bounce-writes"]);
+            }
+            if let Some(max_write) = self.max_write {
+                command.arg(format!("--max-write={max_write}"));
+            }
+            command.env("RUST_LOG", "warn,fuser::session=debug");
+            return Ok(command);
+        }
         match transport {
             Transport::Dev if self.n_threads > 1 => {
                 command.arg("--clone-fd");
@@ -1098,14 +1131,24 @@ impl Mount {
         let log = self.log();
         match self.transport {
             Transport::Dev => Ok(()),
-            Transport::Uring | Transport::UringEntry | Transport::UringReg | Transport::UringZc
+            Transport::Uring
+            | Transport::UringEntry
+            | Transport::UringReg
+            | Transport::UringZc
+            | Transport::AsyncZc
+            | Transport::AsyncBounce
                 if log.contains(FALLBACK) =>
             {
                 bail!("bench_fs fell back to /dev/fuse:\n{log}")
             }
-            Transport::Uring | Transport::UringEntry | Transport::UringReg | Transport::UringZc => {
+            Transport::Uring
+            | Transport::UringEntry
+            | Transport::UringReg
+            | Transport::UringZc
+            | Transport::AsyncZc
+            | Transport::AsyncBounce => {
                 let expected = match self.transport {
-                    Transport::UringZc => "ZeroCopy",
+                    Transport::UringZc | Transport::AsyncZc | Transport::AsyncBounce => "ZeroCopy",
                     Transport::Uring | Transport::UringReg if kernel_has_bufpool()? => "Bufpool",
                     _ => "PerEntry",
                 };
@@ -1234,6 +1277,12 @@ pub(crate) async fn run_transport_bench(args: TransportBenchArgs) -> anyhow::Res
     }
 
     let bench_fs = cargo_build_example_release("bench_fs", &[Feature::IoUring]).await?;
+    let async_zc_passthrough = if transports.iter().any(|t| t.is_async()) {
+        let features = [Feature::IoUring, Feature::Tokio];
+        Some(cargo_build_example_release("async_zc_passthrough", &features).await?)
+    } else {
+        None
+    };
 
     // Pinning this process also pins what it spawns, so without their own CPUs the filesystems
     // are given the mask the process started with
@@ -1254,6 +1303,7 @@ pub(crate) async fn run_transport_bench(args: TransportBenchArgs) -> anyhow::Res
     }
     let servers = Servers {
         bench_fs: &bench_fs,
+        async_zc_passthrough,
         passthrough_hp: libfuse_build.join("example/passthrough_hp"),
         passthrough_hp_zc: libfuse_zc_build.join("example/passthrough_hp"),
         backing_direct,
