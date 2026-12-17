@@ -36,9 +36,9 @@ Breaking changes:
 New features:
 * Over `/dev/fuse` on Linux, `ReplyData::read_from()` of two pages or more splices the file
   through a per-thread pipe to the device, as libfuse does, so the kernel copies the data once
-  instead of `pread` and `writev` copying it twice. Replies that do not fit the pipe
-  (`/proc/sys/fs/pipe-max-size`, 1 MiB by default, without `CAP_SYS_RESOURCE`) and files that
-  cannot be spliced are read into a buffer as before
+  instead of `pread` and `writev` copying it twice. Without `CAP_SYS_RESOURCE` the pipe grows
+  only to `/proc/sys/fs/pipe-max-size` (1 MiB by default), so replies of 1 MiB, which need
+  257 or 258 pipe pages, are read into a buffer as before, as are files that cannot be spliced
 * `ReplyData::read_from()` on a copied request no longer zeroes the reply buffer before
   reading into it, on every transport: the zeroing pass was about a tenth of the server's CPU
   time per 1 MiB read. `fill()` still hands its closure a zeroed buffer

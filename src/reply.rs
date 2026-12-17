@@ -692,6 +692,16 @@ impl ReplyData {
     /// `OwnedFd` duplicate. The file must support `read_iter` (regular files of every common
     /// filesystem, pipes and sockets do).
     ///
+    /// Over `/dev/fuse` on Linux, a read of two pages or more is spliced: the file's pages go
+    /// through a pipe of the replying thread's to the device, so the kernel copies them once,
+    /// into the reader's request. Each thread that replies this way keeps that pipe, two
+    /// descriptors, for its lifetime, and grows it to the largest reply it spliced; pipe
+    /// pages count against `/proc/sys/fs/pipe-user-pages-soft` while a reply is in it. A
+    /// reply the pipe cannot grow to hold (past `/proc/sys/fs/pipe-max-size` without
+    /// `CAP_SYS_RESOURCE`: a 1 MiB reply needs 257 or 258 pages against the default limit of
+    /// 256), and a file that cannot be spliced, is read as below. A file that splices in short
+    /// chunks has the rest read after them; the reply is never shorter than the file allows.
+    ///
     /// On any other request the file is read with `pread(2)` into the reply buffer, as with
     /// [`fill`](Self::fill), on every transport.
     ///
