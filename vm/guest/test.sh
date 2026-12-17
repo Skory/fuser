@@ -33,10 +33,21 @@ step "fuser-tests linux-io-uring" "$target/release/fuser-tests" linux-io-uring
 step "fuser-tests simple" "$target/release/fuser-tests" simple
 # Buffer pools exist from Linux 7.3 (FUSE 7.46); the session uses them by default
 pools=$(uname -r | awk -F. '{ print ($1 > 7 || ($1 == 7 && $2 >= 3)) ? "Bufpool" : "PerEntry" }')
+# The library's session tests again, with every session's pools registered as fixed buffers
+if [ "$pools" = Bufpool ]; then
+  while read -r exe; do
+    step "cargo test $(basename "$exe") (registered pools)" \
+      env FUSER_TEST_REGISTER_BUFPOOL=1 "$exe" -q
+  done < "$target/tests.list"
+fi
 if [ "${PJDFS:-1}" != 0 ]; then
   step "pjdfstest over io_uring ($pools)" env PJDFS_MODE="$pools" /work/vm/guest/pjdfs.sh
   step "pjdfstest over io_uring (PerEntry)" env PJDFS_MODE=PerEntry \
     PJDFS_ARGS=--no-io-uring-bufpool /work/vm/guest/pjdfs.sh
+  if [ "$pools" = Bufpool ]; then
+    step "pjdfstest over io_uring (Bufpool, registered)" env PJDFS_MODE=Bufpool \
+      PJDFS_REGISTERED=1 PJDFS_ARGS=--io-uring-register-bufpool /work/vm/guest/pjdfs.sh
+  fi
 fi
 dmesg | grep -E 'WARNING:|BUG:|Oops|Kernel panic|Call Trace' && failed="$failed
   dmesg has a WARNING, BUG, Oops or panic"

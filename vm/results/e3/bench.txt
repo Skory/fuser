@@ -1,0 +1,140 @@
+
+workload (rate)                                 io_uring                io_uring reg
+read 4k direct x1                     724 (664-866) MB/s          709 (648-764) MB/s
+read 4k direct x4                  2135 (1817-2275) MB/s       2120 (1871-2350) MB/s
+read 4k buffered x1                 1747 (840-1924) MB/s       1757 (1680-2022) MB/s
+read 4k buffered x4                5608 (5212-5836) MB/s       5622 (5017-6243) MB/s
+write 4k direct x1                    689 (615-713) MB/s          655 (285-701) MB/s
+write 4k direct x4                 1841 (1326-2089) MB/s       1894 (1787-2182) MB/s
+write 4k buffered x1                  590 (574-633) MB/s          604 (543-647) MB/s
+write 4k buffered x4                  380 (342-400) MB/s          394 (371-417) MB/s
+read 128k direct x1                4762 (4474-5089) MB/s       5162 (4793-5478) MB/s
+read 128k direct x4             17181 (16519-17602) MB/s    17749 (15561-19523) MB/s
+read 128k buffered x1              2258 (1874-2344) MB/s       2353 (2191-2429) MB/s
+read 128k buffered x4              6628 (5162-6796) MB/s       6711 (5999-7018) MB/s
+write 128k direct x1               4619 (3977-4903) MB/s       4804 (4244-5138) MB/s
+write 128k direct x4               8135 (7304-8522) MB/s       8104 (7838-8590) MB/s
+write 128k buffered x1             2622 (2435-2698) MB/s       2715 (2550-2789) MB/s
+write 128k buffered x4             2133 (2034-2178) MB/s       2232 (2147-2299) MB/s
+read 1M direct x1                  4710 (4474-5017) MB/s       4960 (4608-5396) MB/s
+read 1M direct x4               16519 (14128-17602) MB/s    16777 (12632-17896) MB/s
+read 1M buffered x1                2059 (1942-2139) MB/s       2198 (1799-2251) MB/s
+read 1M buffered x4                4483 (3615-4589) MB/s       4658 (4437-4751) MB/s
+write 1M direct x1                 4455 (4178-4668) MB/s       4872 (4668-5342) MB/s
+write 1M direct x4                 7983 (7354-8324) MB/s       8197 (7838-8260) MB/s
+write 1M buffered x1               2352 (2000-2397) MB/s       2466 (2418-2606) MB/s
+write 1M buffered x4               2005 (1974-2061) MB/s       2061 (1988-2187) MB/s
+randread 4k direct QD1        161918 (157538-167397) ops/s  164561 (152144-168690) ops/s
+stat (lookup+getattr) x1      121893 (107094-128304) ops/s  122409 (118286-127125) ops/s
+stat (lookup+getattr) x8      290885 (273313-304760) ops/s  298145 (278836-307503) ops/s
+pread 4k x1                   130312 (119118-142105) ops/s  129134 (116045-141936) ops/s
+pread 4k direct x8            437844 (420756-465182) ops/s  442278 (411726-514044) ops/s
+median (min-max) of 8 runs
+
+workload (server CPU)                           io_uring                io_uring reg
+read 4k direct x1              0.845 (0.719-0.914) s/GiB   0.854 (0.789-0.936) s/GiB
+read 4k direct x4              1.123 (1.046-1.319) s/GiB   1.113 (1.016-1.246) s/GiB
+read 4k buffered x1            0.259 (0.241-0.270) s/GiB   0.245 (0.218-0.255) s/GiB
+read 4k buffered x4            0.297 (0.286-0.315) s/GiB   0.283 (0.263-0.314) s/GiB
+write 4k direct x1             0.907 (0.869-1.000) s/GiB   0.929 (0.871-2.093) s/GiB
+write 4k direct x4             1.280 (1.158-1.709) s/GiB   1.259 (1.106-1.345) s/GiB
+write 4k buffered x1           0.969 (0.907-0.997) s/GiB   0.923 (0.864-1.047) s/GiB
+write 4k buffered x4           1.353 (1.285-1.499) s/GiB   1.276 (1.208-1.346) s/GiB
+read 128k direct x1            0.188 (0.177-0.200) s/GiB   0.172 (0.162-0.184) s/GiB
+read 128k direct x4            0.203 (0.194-0.208) s/GiB   0.194 (0.177-0.216) s/GiB
+read 128k buffered x1          0.249 (0.239-0.299) s/GiB   0.231 (0.224-0.248) s/GiB
+read 128k buffered x4          0.302 (0.299-0.378) s/GiB   0.288 (0.283-0.311) s/GiB
+write 128k direct x1           0.196 (0.186-0.225) s/GiB   0.187 (0.175-0.207) s/GiB
+write 128k direct x4           0.464 (0.413-0.490) s/GiB   0.449 (0.432-0.482) s/GiB
+write 128k buffered x1         0.201 (0.194-0.213) s/GiB   0.186 (0.181-0.197) s/GiB
+write 128k buffered x4         0.238 (0.232-0.249) s/GiB   0.218 (0.210-0.226) s/GiB
+read 1M direct x1              0.206 (0.194-0.216) s/GiB   0.193 (0.178-0.209) s/GiB
+read 1M direct x4              0.227 (0.215-0.257) s/GiB   0.221 (0.209-0.257) s/GiB
+read 1M buffered x1            0.282 (0.271-0.298) s/GiB   0.250 (0.244-0.305) s/GiB
+read 1M buffered x4            0.481 (0.464-0.539) s/GiB   0.451 (0.443-0.459) s/GiB
+write 1M direct x1             0.209 (0.200-0.222) s/GiB   0.188 (0.172-0.196) s/GiB
+write 1M direct x4             0.448 (0.411-0.493) s/GiB   0.418 (0.401-0.453) s/GiB
+write 1M buffered x1           0.236 (0.232-0.274) s/GiB   0.215 (0.205-0.219) s/GiB
+write 1M buffered x4           0.268 (0.259-0.272) s/GiB   0.248 (0.236-0.254) s/GiB
+randread 4k direct QD1               3.6 (3.5-3.7) us/op         3.5 (3.4-3.8) us/op
+stat (lookup+getattr) x1             4.6 (4.4-5.3) us/op         4.5 (4.4-4.8) us/op
+stat (lookup+getattr) x8             8.0 (7.5-8.4) us/op         7.5 (7.2-8.0) us/op
+pread 4k x1                          4.3 (4.0-4.7) us/op         4.3 (4.0-4.8) us/op
+pread 4k direct x8                   5.5 (5.1-5.6) us/op         5.4 (4.8-5.9) us/op
+median (min-max) of 8 runs
+
+workload (server RSS after)                     io_uring                io_uring reg
+read 4k direct x1                    10.1 (2.2-12.1) MiB        34.3 (34.3-34.6) MiB
+read 4k direct x4                    10.1 (2.0-12.1) MiB        34.3 (34.3-34.3) MiB
+read 4k buffered x1                  10.1 (4.0-12.1) MiB        34.3 (34.3-34.3) MiB
+read 4k buffered x4                  10.1 (4.0-12.1) MiB        34.3 (34.3-34.3) MiB
+write 4k direct x1                   10.1 (4.0-12.1) MiB        34.3 (34.3-34.3) MiB
+write 4k direct x4                   10.1 (4.0-12.1) MiB        34.3 (34.3-34.3) MiB
+write 4k buffered x1                 10.1 (4.2-12.1) MiB        34.3 (34.3-34.4) MiB
+write 4k buffered x4                 10.1 (4.0-12.1) MiB        34.3 (34.3-34.3) MiB
+read 128k direct x1                  10.1 (4.0-12.1) MiB        34.3 (34.3-34.3) MiB
+read 128k direct x4                  10.1 (4.0-12.1) MiB        34.3 (34.3-34.3) MiB
+read 128k buffered x1                10.1 (4.0-12.1) MiB        34.3 (34.3-34.3) MiB
+read 128k buffered x4                10.1 (4.0-12.1) MiB        34.3 (34.3-34.3) MiB
+write 128k direct x1                 10.1 (4.0-12.1) MiB        34.3 (34.3-34.3) MiB
+write 128k direct x4                 10.1 (4.0-12.3) MiB        34.3 (34.3-34.3) MiB
+write 128k buffered x1               10.1 (4.0-12.3) MiB        34.3 (34.3-34.3) MiB
+write 128k buffered x4               10.1 (4.0-12.3) MiB        34.3 (34.3-34.3) MiB
+read 1M direct x1                    10.1 (5.5-12.3) MiB        34.3 (34.3-34.3) MiB
+read 1M direct x4                    10.1 (7.0-12.3) MiB        34.3 (34.3-34.3) MiB
+read 1M buffered x1                 10.1 (10.0-13.2) MiB        34.3 (34.3-34.3) MiB
+read 1M buffered x4                 10.1 (10.0-13.2) MiB        34.3 (34.3-34.3) MiB
+write 1M direct x1                  10.1 (10.0-13.2) MiB        34.3 (34.3-34.3) MiB
+write 1M direct x4                  10.1 (10.0-13.2) MiB        34.3 (34.3-34.3) MiB
+write 1M buffered x1                10.1 (10.0-13.2) MiB        34.3 (34.3-34.3) MiB
+write 1M buffered x4                10.1 (10.0-13.2) MiB        34.3 (34.3-34.3) MiB
+randread 4k direct QD1              10.1 (10.0-13.2) MiB        34.3 (34.3-34.3) MiB
+stat (lookup+getattr) x1             10.1 (9.8-13.2) MiB        34.3 (34.3-34.3) MiB
+stat (lookup+getattr) x8             10.1 (9.8-13.2) MiB        34.3 (34.3-34.3) MiB
+pread 4k x1                         10.2 (10.1-13.3) MiB        34.4 (34.3-34.4) MiB
+pread 4k direct x8                  10.2 (10.1-13.3) MiB        34.4 (34.3-34.4) MiB
+median (min-max) of 8 runs
+
+workload (server anon RSS after)                    io_uring                io_uring reg
+read 4k direct x1                     8.6 (0.5-10.7) MiB        32.5 (32.5-32.5) MiB
+read 4k direct x4                     8.6 (0.5-10.7) MiB        32.5 (32.5-32.5) MiB
+read 4k buffered x1                   8.6 (2.5-10.7) MiB        32.5 (32.5-32.5) MiB
+read 4k buffered x4                   8.6 (2.5-10.7) MiB        32.5 (32.5-32.5) MiB
+write 4k direct x1                    8.6 (2.5-10.7) MiB        32.5 (32.5-32.5) MiB
+write 4k direct x4                    8.6 (2.5-10.7) MiB        32.5 (32.5-32.5) MiB
+write 4k buffered x1                  8.6 (2.5-10.7) MiB        32.5 (32.5-32.5) MiB
+write 4k buffered x4                  8.6 (2.5-10.7) MiB        32.5 (32.5-32.5) MiB
+read 128k direct x1                   8.6 (2.5-10.7) MiB        32.5 (32.5-32.5) MiB
+read 128k direct x4                   8.6 (2.5-10.7) MiB        32.5 (32.5-32.5) MiB
+read 128k buffered x1                 8.6 (2.5-10.7) MiB        32.5 (32.5-32.5) MiB
+read 128k buffered x4                 8.6 (2.5-10.7) MiB        32.5 (32.5-32.5) MiB
+write 128k direct x1                  8.6 (2.5-10.7) MiB        32.5 (32.5-32.5) MiB
+write 128k direct x4                  8.6 (2.5-10.8) MiB        32.5 (32.5-32.5) MiB
+write 128k buffered x1                8.6 (2.5-10.8) MiB        32.5 (32.5-32.5) MiB
+write 128k buffered x4                8.6 (2.5-10.8) MiB        32.5 (32.5-32.5) MiB
+read 1M direct x1                     8.6 (4.0-10.8) MiB        32.5 (32.5-32.5) MiB
+read 1M direct x4                     8.6 (5.5-10.8) MiB        32.5 (32.5-32.5) MiB
+read 1M buffered x1                   8.6 (8.5-11.8) MiB        32.5 (32.5-32.5) MiB
+read 1M buffered x4                   8.6 (8.5-11.8) MiB        32.5 (32.5-32.5) MiB
+write 1M direct x1                    8.6 (8.5-11.8) MiB        32.5 (32.5-32.5) MiB
+write 1M direct x4                    8.6 (8.5-11.8) MiB        32.5 (32.5-32.5) MiB
+write 1M buffered x1                  8.6 (8.5-11.8) MiB        32.5 (32.5-32.5) MiB
+write 1M buffered x4                  8.6 (8.5-11.8) MiB        32.5 (32.5-32.5) MiB
+randread 4k direct QD1                8.6 (8.5-11.8) MiB        32.5 (32.5-32.5) MiB
+stat (lookup+getattr) x1              8.6 (8.5-11.8) MiB        32.5 (32.5-32.5) MiB
+stat (lookup+getattr) x8              8.6 (8.5-11.8) MiB        32.5 (32.5-32.5) MiB
+pread 4k x1                           8.6 (8.6-11.8) MiB        32.5 (32.5-32.5) MiB
+pread 4k direct x8                    8.6 (8.6-11.8) MiB        32.5 (32.5-32.5) MiB
+median (min-max) of 8 runs
+
+load per repetition, mean (max) over its runs: guest busy % and steal % of all vCPUs during each run, guest load1 at each run's start; host busy % of all CPUs and 'other', host busy minus this VM's container
+ rep   seconds      guest busy     guest steal   guest load1    host load1       host busy      host other
+   1        68     29.7 (99.4)       0.0 (0.3)     0.6 (1.4)     1.9 (2.3)     11.2 (28.0)       2.4 (7.0)
+   2        67     29.2 (99.7)       0.0 (0.3)     2.0 (2.4)     1.8 (2.3)     10.8 (27.9)       2.1 (6.6)
+   3        69     29.7 (98.9)       0.1 (0.9)     2.7 (3.4)     1.7 (1.9)     12.3 (39.5)      3.3 (33.2)
+   4        66     29.7 (99.0)       0.0 (0.6)     3.6 (4.0)     1.6 (1.9)     11.0 (28.2)       2.0 (6.7)
+   5        67     29.5 (99.5)       0.0 (0.4)     3.4 (4.4)     2.1 (2.4)     11.0 (26.9)       1.9 (5.1)
+   6        67     29.2 (98.7)       0.0 (0.6)     2.9 (3.6)     2.1 (2.4)     11.4 (30.2)       2.3 (7.4)
+   7        66     29.9 (99.4)       0.1 (0.4)     4.2 (5.1)     2.2 (2.4)     11.2 (27.5)       2.2 (5.5)
+   8        67     29.8 (99.8)       0.0 (0.3)     3.4 (4.4)     2.2 (2.5)     11.5 (28.6)       2.5 (7.5)
+

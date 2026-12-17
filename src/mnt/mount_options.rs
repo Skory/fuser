@@ -94,6 +94,22 @@ pub struct Config {
     /// holds a buffer; fewer make requests that need one wait for one. A pool holds less than
     /// 4 GiB, so with a 16 MiB `max_write` at most 255 buffers.
     pub io_uring_bufpool_buffers: Option<u32>,
+    /// Register the buffer pools as io_uring fixed buffers, when the session gets pools
+    /// (`io_uring_bufpool` on a kernel that has them). Default false.
+    ///
+    /// The kernel then copies request and reply payloads through the pools' pinned pages
+    /// instead of mapping the server's memory for each request. The pools are pinned in full
+    /// for the life of the session: `possible CPUs x io_uring_bufpool_buffers x
+    /// max(8192, max_write)` bytes, 512 MiB for 4 CPUs, 8 buffers and the default 16 MiB
+    /// `max_write`, so set a smaller `max_write` with it. Without `CAP_IPC_LOCK` the pinned
+    /// bytes count against `RLIMIT_MEMLOCK`, which is shared by all of the user's processes.
+    /// The option is meant for a `max_write` near 1 MiB. The pools are registered, all of a
+    /// ring's at once, before the INIT reply; if the kernel refuses (for example, the limit is
+    /// too low), the session does not start and the error says why. A server that wants
+    /// registered pools only where possible retries with the option off; the refused
+    /// session's pins are released asynchronously, shortly after it ends. On a session
+    /// without pools this option does nothing.
+    pub io_uring_register_bufpool: bool,
 }
 
 /// How a session exchanges requests with the kernel, from [`Session::io_uring_mode`].
@@ -123,6 +139,7 @@ impl Default for Config {
             io_uring_queue_depth: 8,
             io_uring_bufpool: true,
             io_uring_bufpool_buffers: None,
+            io_uring_register_bufpool: false,
         }
     }
 }
@@ -495,6 +512,7 @@ mod test {
         assert_eq!(config.io_uring_queue_depth, 8);
         assert!(config.io_uring_bufpool);
         assert_eq!(config.io_uring_bufpool_buffers, None);
+        assert!(!config.io_uring_register_bufpool);
         assert!(config.mount_options.is_empty());
         assert_eq!(config.acl, SessionACL::Owner);
         assert_eq!(config.n_threads, None);

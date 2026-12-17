@@ -60,6 +60,9 @@ fn is_ring_ready(line: &str) -> bool {
 /// (Linux 7.3), and a payload buffer per entry with `--no-io-uring-bufpool`; `simple` with a
 /// single pool buffer per queue must take 8 concurrent 1 MiB writes and read them back; and
 /// on a kernel with pools the resident ring memory of `hello` is reported for both modes.
+/// On a kernel with pools, `hello` and the writers run again with the pools registered as
+/// io_uring fixed buffers, and an unprivileged session that asks for registered pools beyond
+/// its `RLIMIT_MEMLOCK` must fail to start with an error naming the limit.
 pub(crate) async fn run_io_uring_tests() -> anyhow::Result<()> {
     let enable_uring = uring_enabled().await;
     let pools = kernel_has_bufpool()?;
@@ -80,12 +83,25 @@ pub(crate) async fn run_io_uring_tests() -> anyhow::Result<()> {
     .await?;
 
     let simple_exe = cargo_build_example("simple", &[Feature::IoUring]).await?;
-    concurrent_writers(&simple_exe, mode).await?;
+    concurrent_writers(&simple_exe, mode, &[]).await?;
+    if pools {
+        hello_read(&hello_exe, enable_uring, &[REGISTER], BUFPOOL).await?;
+        concurrent_writers(&simple_exe, mode, &[REGISTER]).await?;
+        // Below the first pool, and between one pool and all of them (finding 1 of verify-E3:
+        // a partial table must not start a session that answers EFAULT)
+        memlock_refusal(&simple_exe, MEMLOCK_KIB, &[]).await?;
+        memlock_refusal(
+            &simple_exe,
+            PARTIAL_MEMLOCK_KIB,
+            &["--io-uring-bufpool-buffers", "1"],
+        )
+        .await?;
+    }
 
     if pools {
         // Buffers are touched only when used, so a pool of depth buffers ends up as resident
         // as a buffer per entry; a smaller pool bounds it
-        let arms: [(&str, &[&str], &str); 3] = [
+        let arms: [(&str, &[&str], &str); 4] = [
             ("PerEntry", &["--no-io-uring-bufpool"], PER_ENTRY),
             ("Bufpool", &[], BUFPOOL),
             (
@@ -93,6 +109,8 @@ pub(crate) async fn run_io_uring_tests() -> anyhow::Result<()> {
                 &["--io-uring-bufpool-buffers", "2"],
                 BUFPOOL,
             ),
+            // Registration pins every pool buffer
+            ("Bufpool, registered", &[REGISTER], BUFPOOL),
         ];
         let mut rows = Vec::new();
         for (name, extra, mode) in arms {
@@ -111,6 +129,8 @@ pub(crate) async fn run_io_uring_tests() -> anyhow::Result<()> {
 
 const BUFPOOL: &str = "Bufpool";
 const PER_ENTRY: &str = "PerEntry";
+/// The examples' flag for `Config::io_uring_register_bufpool`.
+const REGISTER: &str = "--io-uring-register-bufpool";
 
 /// Whether the running kernel has io_uring buffer pools: FUSE 7.46, Linux 7.3.
 pub(crate) fn kernel_has_bufpool() -> anyhow::Result<bool> {
@@ -131,6 +151,12 @@ pub(crate) fn logged_mode(log: &str) -> Option<&str> {
     log.lines()
         .find_map(|line| line.split_once("io_uring: mode "))
         .and_then(|(_, rest)| rest.split(',').next())
+}
+
+/// Whether the session's mode line reports registered pools.
+fn logged_registered(log: &str) -> bool {
+    log.lines()
+        .any(|line| line.contains("io_uring: mode ") && line.contains("registered: true"))
 }
 
 /// A filesystem process with its log, killed and unmounted on drop unless `unmount` ran.
@@ -202,6 +228,7 @@ async fn hello_read(
     extra: &[&str],
     mode: &str,
 ) -> anyhow::Result<bool> {
+    let register = extra.contains(&REGISTER);
     let dir = CanonicalTempDir::new()?;
     eprintln!(
         "Starting hello --io-uring {} on {}",
@@ -218,7 +245,15 @@ async fn hello_read(
     let read = read_hello(mounted.path()).await;
     let log = mounted.unmount().await?;
     read.with_context(|| format!("hello log:\n{log}"))?;
-    check_transport(&log, enable_uring, mode).with_context(|| format!("hello log:\n{log}"))
+    let served =
+        check_transport(&log, enable_uring, mode).with_context(|| format!("hello log:\n{log}"))?;
+    if served && logged_registered(&log) != register {
+        bail!(
+            "registered pools {}, expected {register}:\n{log}",
+            !register
+        );
+    }
+    Ok(served)
 }
 
 async fn read_hello(mount: &Path) -> anyhow::Result<()> {
@@ -260,7 +295,11 @@ fn check_transport(log: &str, enable_uring: bool, mode: &str) -> anyhow::Result<
                 Some(logged) if logged == mode => {}
                 logged => bail!("session mode {logged:?}, expected {mode}"),
             }
-            green!("OK read served over io_uring, queue depth {QUEUE_DEPTH}, mode {mode}");
+            let registered = logged_registered(log);
+            green!(
+                "OK read served over io_uring, queue depth {QUEUE_DEPTH}, mode {mode}, \
+                 registered pools {registered}"
+            );
             Ok(true)
         }
         (false, Some(reason)) if !ring_dispatch && expected(reason) => {
@@ -285,9 +324,15 @@ fn pattern(file: usize) -> Vec<u8> {
         .collect()
 }
 
-/// Mounts `simple` over `data` with a single buffer per pool and runs `job` on every file
-/// at once, within a minute.
-async fn on_every_file<F>(exe: &Path, data: &Path, mode: &str, job: F) -> anyhow::Result<()>
+/// Mounts `simple <extra>` over `data` with a single buffer per pool and runs `job` on every
+/// file at once, within a minute.
+async fn on_every_file<F>(
+    exe: &Path,
+    data: &Path,
+    mode: &str,
+    extra: &[&str],
+    job: F,
+) -> anyhow::Result<()>
 where
     F: Fn(PathBuf, usize) -> anyhow::Result<()> + Send + Sync + Copy + 'static,
 {
@@ -298,7 +343,8 @@ where
         .arg(data)
         .arg("--mount-point")
         .arg(dir.path())
-        .args(["--io-uring", "--io-uring-bufpool-buffers", "1", "-vvv"]);
+        .args(["--io-uring", "--io-uring-bufpool-buffers", "1", "-vvv"])
+        .args(extra);
     let mounted = Mounted::start(&mut command, dir).await?;
     let jobs: Vec<_> = (0..WRITERS)
         .map(|file| {
@@ -319,21 +365,28 @@ where
         .and_then(|()| mounted.check_mode(mode));
     let log = mounted.unmount().await?;
     outcome.with_context(|| format!("simple log:\n{log}"))?;
-    if mode == BUFPOOL && !log.contains("Pool { nr_bufs: 1 }") {
-        bail!("the pools do not have a single buffer:\n{log}");
+    let registered = extra.contains(&REGISTER);
+    let pools = format!("Pool {{ nr_bufs: 1, registered: {registered} }}");
+    if mode == BUFPOOL && !log.contains(&pools) {
+        bail!("the pools are not {pools}:\n{log}");
     }
     Ok(())
 }
 
-async fn concurrent_writers(exe: &Path, mode: &str) -> anyhow::Result<()> {
+async fn concurrent_writers(exe: &Path, mode: &str, extra: &[&str]) -> anyhow::Result<()> {
     let data = tempfile::tempdir().context("Failed to create the data dir")?;
-    on_every_file(exe, data.path(), mode, |path, file| {
+    let how = if extra.contains(&REGISTER) {
+        "registered pool buffer"
+    } else {
+        "pool buffer"
+    };
+    on_every_file(exe, data.path(), mode, extra, |path, file| {
         std::fs::write(&path, pattern(file)).with_context(|| format!("writing {}", path.display()))
     })
     .await?;
-    green!("OK {WRITERS} concurrent 1 MiB writes with one pool buffer per queue");
+    green!("OK {WRITERS} concurrent 1 MiB writes with one {how} per queue");
     // A new mount has nothing cached, so every read goes to the filesystem
-    on_every_file(exe, data.path(), mode, |path, file| {
+    on_every_file(exe, data.path(), mode, extra, |path, file| {
         let read = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
         if read != pattern(file) {
             bail!("{} reads back different bytes", path.display());
@@ -341,7 +394,95 @@ async fn concurrent_writers(exe: &Path, mode: &str) -> anyhow::Result<()> {
         Ok(())
     })
     .await?;
-    green!("OK {WRITERS} concurrent 1 MiB reads back with one pool buffer per queue");
+    green!("OK {WRITERS} concurrent 1 MiB reads back with one {how} per queue");
+    Ok(())
+}
+
+/// The locked-memory limit of `memlock_refusal`, in KiB as `ulimit -l` takes it: far below
+/// the pools `simple` registers (16 MiB buffers).
+const MEMLOCK_KIB: u32 = 64;
+/// One 16 MiB pool (one buffer per pool) fits, a second does not.
+const PARTIAL_MEMLOCK_KIB: u32 = 24 << 10;
+const NOBODY: u32 = 65534;
+
+/// `simple` with registered pools as an unprivileged user (nobody, when run as root) under a
+/// 64 KiB `RLIMIT_MEMLOCK`: the session must not start, the error must name the limit, and
+/// nothing may stay mounted.
+async fn memlock_refusal(exe: &Path, limit_kib: u32, extra: &[&str]) -> anyhow::Result<()> {
+    let data = tempfile::tempdir().context("Failed to create the data dir")?;
+    let dir = CanonicalTempDir::new()?;
+    let root = nix::unistd::geteuid().is_root();
+    if root {
+        let nobody = Some(nix::unistd::Uid::from_raw(NOBODY));
+        let group = Some(nix::unistd::Gid::from_raw(NOBODY));
+        for path in [data.path(), dir.path()] {
+            nix::unistd::chown(path, nobody, group)
+                .with_context(|| format!("chown nobody {}", path.display()))?;
+        }
+    }
+    // The limit is set before dropping to nobody: as root, `ulimit -l` sets
+    // the hard limit too, so a limit above the default hard limit (8 MiB on
+    // most systems) still applies to the unprivileged server.
+    let drop_privileges = if root {
+        format!("setpriv --reuid {NOBODY} --regid {NOBODY} --clear-groups --inh-caps=-all ")
+    } else {
+        String::new()
+    };
+    let script = format!(
+        "ulimit -l {limit_kib} && exec {drop_privileges}{} -v --data-dir {} --mount-point {} --io-uring {REGISTER} {}",
+        exe.display(),
+        data.path().display(),
+        dir.path().display(),
+        extra.join(" ")
+    );
+    let mut command = Command::new("sh");
+    command.args(["-c", &script]);
+    eprintln!(
+        "Starting simple {REGISTER} {} with RLIMIT_MEMLOCK {limit_kib} KiB as uid {}",
+        extra.join(" "),
+        if root {
+            NOBODY
+        } else {
+            nix::unistd::geteuid().as_raw()
+        }
+    );
+    let out = tokio::time::timeout(
+        Duration::from_secs(30),
+        command
+            .env("RUST_LOG", "info")
+            .env(Fusermount::ENV_VAR, Fusermount::Fusermount3.as_path())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .context("simple did not exit in 30 s")?
+    .context("Failed to run simple")?;
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mounts = std::fs::read_to_string("/proc/self/mounts").context("reading mounts")?;
+    let path = dir.path().to_str().context("Mount path is not UTF-8")?;
+    if mounts
+        .lines()
+        .any(|line| line.split(' ').nth(1) == Some(path))
+    {
+        bail!("{path} is still mounted after the refused start:\n{log}");
+    }
+    if out.status.success() {
+        bail!("simple started with registered pools beyond RLIMIT_MEMLOCK:\n{log}");
+    }
+    let Some(refusal) = log
+        .lines()
+        .find(|line| line.contains(&format!("RLIMIT_MEMLOCK is {} bytes", limit_kib * 1024)))
+    else {
+        bail!(
+            "the error does not name RLIMIT_MEMLOCK ({}):\n{log}",
+            out.status
+        );
+    };
+    green!("OK registered pools beyond a {limit_kib} KiB RLIMIT_MEMLOCK refused: {refusal}");
     Ok(())
 }
 
@@ -371,7 +512,6 @@ async fn ring_memory(exe: &Path, extra: &[&str], mode: &str) -> anyhow::Result<R
         .env("RUST_LOG", "debug");
     let mounted = Mounted::start(&mut command, dir).await?;
     let measured = async {
-        mounted.check_mode(mode)?;
         let clients: Vec<_> = (0..CLIENTS)
             .map(|client| {
                 let root = mounted.path().to_owned();
@@ -391,6 +531,8 @@ async fn ring_memory(exe: &Path, extra: &[&str], mode: &str) -> anyhow::Result<R
         for client in clients {
             client.await??;
         }
+        // Only now: a session pinning registered pools logs its mode after the mount shows
+        mounted.check_mode(mode)?;
         let reserved = logged_reserved(&mounted.log())?;
         resident(mounted.pid, reserved)
     }

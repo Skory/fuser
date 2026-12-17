@@ -1,7 +1,8 @@
 #!/bin/sh
 # pjdfstest on the simple example over io_uring, as `make pjdfs_tests_uring` does in Docker
 # on the host kernel. Fails if any test fails, the session fell back to /dev/fuse, or its
-# io_uring mode is not PJDFS_MODE when that is set. PJDFS_ARGS go to the simple example.
+# io_uring mode is not PJDFS_MODE when that is set, or its pools are not registered when
+# PJDFS_REGISTERED=1. PJDFS_ARGS go to the simple example.
 set -u
 exe=/work/target/vm/debug/examples/simple
 data=$(mktemp -d)
@@ -20,6 +21,12 @@ mode=$(grep -o 'io_uring: mode [A-Za-z]*' "$log" | head -n 1 | cut -d' ' -f3)
 echo "pjdfs: io_uring mode $mode"
 if [ -n "${PJDFS_MODE:-}" ] && [ "$mode" != "$PJDFS_MODE" ]; then
   echo "pjdfs: expected mode $PJDFS_MODE"; kill $pid; exit 1
+fi
+if [ "${PJDFS_REGISTERED:-0}" = 1 ]; then
+  if ! grep -q 'io_uring: mode .*registered: true' "$log"; then
+    echo "pjdfs: the pools are not registered"; kill $pid; exit 1
+  fi
+  echo "pjdfs: registered pools"
 fi
 cd "$mnt" && prove -rf /opt/pjdfstest/tests > /tmp/pjdfs.log 2>&1
 status=$?

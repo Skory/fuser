@@ -15,6 +15,8 @@ use std::ptr::NonNull;
 use std::slice;
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
 use std::thread::ThreadId;
@@ -36,6 +38,7 @@ use zerocopy::IntoBytes;
 use crate::dev_fuse::DevFuse;
 use crate::ll::Errno;
 use crate::ll::fuse_abi as abi;
+use crate::uring::NewError;
 use crate::uring::fetch::FetchError;
 use crate::uring::fetch::PayloadBuf;
 use crate::uring::fetch::PayloadSource;
@@ -78,8 +81,11 @@ pub(crate) enum Payloads {
     /// Each entry registers its own buffer.
     PerEntry,
     /// Each queue registers a pool of `nr_bufs` buffers (Linux 7.3), and the kernel lends one
-    /// to each request that needs it until the request is committed.
-    Pool { nr_bufs: u32 },
+    /// to each request that needs it until the request is committed. A `registered` pool is
+    /// an io_uring fixed buffer, so the kernel copies payloads through its pinned pages
+    /// instead of mapping user memory per request; every SQE that imports a payload must then
+    /// name the pool's slot in the ring's buffer table.
+    Pool { nr_bufs: u32, registered: bool },
 }
 
 /// What a ring thread sets up once released.
@@ -144,7 +150,12 @@ impl RingIo {
 
     fn submit(&mut self) -> io::Result<usize> {
         #[cfg(test)]
-        self.hooks.before_submit()?;
+        {
+            self.hooks.before_submit()?;
+            if self.hooks.captured.is_some() {
+                return Ok(0);
+            }
+        }
         self.io.submit()
     }
 
@@ -174,6 +185,24 @@ impl RingIo {
         }
     }
 
+    /// The ring's buffer table, slot `k` holding `table[k]` (`{NULL, 0}` leaves a slot
+    /// empty), registered all or nothing: `IORING_REGISTER_BUFFERS` unregisters every slot
+    /// it filled when one fails (`io_sqe_buffers_register`). An update of a sparse table
+    /// would not do: it stops at the first failure and reports the slots it filled as
+    /// success.
+    fn register_table(&mut self, table: &[libc::iovec]) -> io::Result<()> {
+        // SAFETY: each non-empty iovec names a pool inside the ring's mapping. The kernel pins
+        // those pages and holds them until the table goes, so it never writes into memory this
+        // process has since unmapped and reused; the ring only names the pools in SQEs while
+        // the mapping lives (`Drop for Ring`).
+        unsafe { self.io.submitter().register_buffers(table) }
+    }
+
+    /// Drops the buffer table, unpinning what it holds.
+    fn unregister_table(&mut self) -> io::Result<()> {
+        self.io.submitter().unregister_buffers()
+    }
+
     /// Submits the queue and waits for one CQE; `timed` bounds the wait to 10 ms.
     fn submit_and_wait(&mut self, timed: bool) -> io::Result<usize> {
         if timed {
@@ -188,6 +217,11 @@ impl RingIo {
     /// Pushes one SQE, making room with a `submit` when the queue is full. `Err` means the
     /// SQE was not pushed.
     fn push_or_submit(&mut self, sqe: &squeue::Entry128) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(captured) = &mut self.hooks.captured {
+            captured.push(test::sqe_bytes(sqe.clone()));
+            return Ok(());
+        }
         // SAFETY: every buffer an SQE names lives in `Ring::mem`, which stays mapped while a
         // command is pending (`Drop for Ring`), or in a `RingEntry::iov` that lives as long.
         if unsafe { self.io.submission().push(sqe) }.is_ok() {
@@ -216,6 +250,9 @@ pub(crate) struct Ring {
     entries: Box<[RingEntry]>,
     /// Set by the ring thread before its first REGISTER.
     payloads: OnceLock<Payloads>,
+    /// The queues' pools are in the ring's buffer table, at their queues' slots
+    /// (`register_pools`); only the pools' setup decides whether the queues use it.
+    pools_registered: AtomicBool,
     /// Dropped only when `live.in_kernel` is zero; otherwise leaked, see `Drop`.
     mem: ManuallyDrop<RingMemory>,
     #[cfg(test)]
@@ -290,6 +327,9 @@ unsafe impl Sync for EntryPtr {}
 pub(crate) struct RingEntry {
     idx: u32,
     qid: u16,
+    /// The position of the entry's queue in the ring, which is its pool's slot in the ring's
+    /// buffer table when the pools are registered.
+    slot: u16,
     /// The entry's `fuse_uring_req_header`.
     header: EntryPtr,
     /// The entry's own payload buffer, for a queue without a pool.
@@ -745,6 +785,28 @@ fn check_setup(res: i32, what: &str, qid: u16) -> io::Result<()> {
     }
 }
 
+/// What to do about a failed buffer registration. The pinning counts against
+/// `RLIMIT_MEMLOCK`, per user across processes, and the kernel gives `ENOMEM` past it (a
+/// zero limit included). `EPERM` gets the same advice, as a refusal to pin; other errors
+/// are not about the limit.
+fn registration_hint(err: &io::Error) -> String {
+    if !matches!(err.raw_os_error(), Some(libc::ENOMEM | libc::EPERM)) {
+        return "the kernel refused the buffer table; turn off io_uring_register_bufpool"
+            .to_owned();
+    }
+    let limit = match nix::sys::resource::getrlimit(nix::sys::resource::Resource::RLIMIT_MEMLOCK) {
+        Ok((soft, _)) if soft == nix::sys::resource::RLIM_INFINITY => "unlimited".to_owned(),
+        Ok((soft, _)) => format!("{soft} bytes"),
+        Err(errno) => format!("unknown ({errno})"),
+    };
+    format!(
+        "the pinned pages exceed the locked-memory limit or the memory available: \
+         RLIMIT_MEMLOCK is {limit}, shared by all of the user's processes; raise it \
+         (ulimit -l, LimitMEMLOCK=), grant CAP_IPC_LOCK, lower max_write or \
+         io_uring_bufpool_buffers, or turn off io_uring_register_bufpool"
+    )
+}
+
 /// `io_uring_enter` errors that mean the ring itself is unusable, as opposed to one SQE.
 fn is_ring_failure(err: &io::Error) -> bool {
     matches!(
@@ -771,11 +833,17 @@ impl Ring {
         let mem = RingMemory::new(qids.len(), depth as usize, buf)?;
         let wake = EventFd::from_value_and_flags(0, EfdFlags::EFD_CLOEXEC | EfdFlags::EFD_NONBLOCK)
             .map_err(|err| io::Error::other(format!("creating the wake eventfd failed ({err})")))?;
-        let entries = qids
-            .iter()
-            .flat_map(|&qid| std::iter::repeat_n(qid, depth as usize))
+        // Every queue of a ring may need a buffer-table slot, and slots are u16
+        let slots = (0..qids.len())
+            .map(u16::try_from)
+            .collect::<Result<Vec<u16>, _>>()
+            .map_err(|_| io::Error::other("io_uring: more queues than buffer-table slots"))?;
+        let entries = slots
+            .into_iter()
+            .zip(qids)
+            .flat_map(|(slot, &qid)| std::iter::repeat_n((slot, qid), depth as usize))
             .enumerate()
-            .map(|(idx, qid)| {
+            .map(|(idx, (slot, qid))| {
                 let header = libc::iovec {
                     iov_base: mem.header(idx).as_ptr().cast(),
                     iov_len: HEADER_SZ,
@@ -800,6 +868,7 @@ impl Ring {
                 RingEntry {
                     idx: idx as u32,
                     qid,
+                    slot,
                     header: EntryPtr(mem.header(idx)),
                     own,
                     block: EntryPtr(mem.queue_block(idx)),
@@ -826,6 +895,7 @@ impl Ring {
             }),
             entries,
             payloads: OnceLock::new(),
+            pools_registered: AtomicBool::new(false),
             mem: ManuallyDrop::new(mem),
             #[cfg(test)]
             hooks: test::RingHooks::default(),
@@ -847,7 +917,7 @@ impl Ring {
     fn payload_source(&self, e: &RingEntry) -> PayloadSource {
         match self.payloads() {
             Payloads::PerEntry => PayloadSource::Own(e.own),
-            Payloads::Pool { nr_bufs } => PayloadSource::Pool(Pool {
+            Payloads::Pool { nr_bufs, .. } => PayloadSource::Pool(Pool {
                 base: e.block.0,
                 buf: self.mem.buf_size(),
                 nr_bufs,
@@ -885,6 +955,18 @@ impl Ring {
         self.live.lock().abandon = true;
     }
 
+    /// The buffer-table slot that REGISTER and COMMIT_AND_FETCH of `e` must name: the kernel
+    /// imports a registered pool's payloads through the command's fixed buffer and refuses a
+    /// command without it (`fuse_uring_cmd_index_ok`).
+    fn pool_index(&self, e: &RingEntry) -> Option<u16> {
+        match self.payloads() {
+            Payloads::Pool {
+                registered: true, ..
+            } => Some(e.slot),
+            Payloads::Pool { .. } | Payloads::PerEntry => None,
+        }
+    }
+
     fn register_sqe(&self, e: &RingEntry) -> squeue::Entry128 {
         let iov = match self.payloads() {
             Payloads::PerEntry => &e.iov.own,
@@ -896,6 +978,7 @@ impl Ring {
         )
         .cmd(cmd_bytes(e.qid, 0, abi::fuse_uring_cmd_arg::NONE))
         .addr(Some(iov.as_ptr() as u64))
+        .buf_index(self.pool_index(e))
         .build()
         .user_data(user_data(e.qid, e.idx));
         set_sqe_len(sqe, 2)
@@ -907,6 +990,7 @@ impl Ring {
             abi::fuse_uring_cmd::FUSE_IO_URING_CMD_COMMIT_AND_FETCH as u32,
         )
         .cmd(cmd_bytes(e.qid, commit_id, abi::fuse_uring_cmd_arg::NONE))
+        .buf_index(self.pool_index(e))
         .build()
         .user_data(user_data(e.qid, e.idx))
     }
@@ -921,23 +1005,73 @@ impl Ring {
         .user_data(SETUP)
     }
 
-    /// `ADD_BUFPOOL` of the first `nr_bufs` buffers of `e`'s queue block, `e`'s queue's pool.
-    /// The pool's length is a `u32`, which `RingSet::new` sized `nr_bufs` for.
-    fn add_bufpool_sqe(&self, e: &RingEntry, nr_bufs: u32) -> io::Result<squeue::Entry128> {
-        let len = u32::try_from(nr_bufs as usize * self.mem.buf_size()).map_err(|_| {
-            io::Error::other(format!(
-                "a pool of {nr_bufs} buffers of {} bytes exceeds 4 GiB",
-                self.mem.buf_size()
-            ))
-        })?;
+    /// `ADD_BUFPOOL` of `e`'s queue's pool, the first `nr_bufs` buffers of its queue block.
+    /// The pool's length is a `u32`, which `RingSet::new` sized `nr_bufs` for. A `registered`
+    /// pool is the fixed buffer at the queue's slot, and the kernel takes the slot from this
+    /// command (the `IORING_URING_CMD_FIXED` flag and `buf_index`) for good.
+    fn add_bufpool_sqe(
+        &self,
+        e: &RingEntry,
+        nr_bufs: u32,
+        registered: bool,
+    ) -> io::Result<squeue::Entry128> {
+        let len = self.pool_len(nr_bufs)?;
         let arg = abi::fuse_uring_cmd_arg::bufpool(e.block.0.as_ptr() as u64, len);
         Ok(opcode::UringCmd80::new(
             types::Fd(self.device.as_raw_fd()),
             abi::fuse_uring_cmd::FUSE_IO_URING_CMD_ADD_BUFPOOL as u32,
         )
         .cmd(cmd_bytes(e.qid, 0, arg))
+        .buf_index(registered.then_some(e.slot))
         .build()
         .user_data(SETUP))
+    }
+
+    /// Bytes of a pool of `nr_bufs` buffers, which must fit the `u32` of `ADD_BUFPOOL`.
+    fn pool_len(&self, nr_bufs: u32) -> io::Result<u32> {
+        (nr_bufs as usize)
+            .checked_mul(self.mem.buf_size())
+            .and_then(|len| u32::try_from(len).ok())
+            .ok_or_else(|| {
+                io::Error::other(format!(
+                    "a pool of {nr_bufs} buffers of {} bytes exceeds 4 GiB",
+                    self.mem.buf_size()
+                ))
+            })
+    }
+
+    /// Registers each queue's pool of `nr_bufs` buffers as the io_uring fixed buffer at the
+    /// queue's slot, in one buffer table of one slot per queue, registered in a single
+    /// all-or-nothing call. Runs before the ring is enabled, so on any thread. The kernel pins the pools' pages for as long as the
+    /// io_uring exists, so the error names `RLIMIT_MEMLOCK`, which the pinning counts against
+    /// for a process without `CAP_IPC_LOCK`.
+    /// Returns the bytes pinned. A refusal keeps the kernel's errno for the INIT reply.
+    pub(crate) fn register_pools(&self, io: &mut RingIo, nr_bufs: u32) -> Result<usize, NewError> {
+        let len = self.pool_len(nr_bufs).map_err(NewError::refused)? as usize;
+        let pools: Vec<libc::iovec> = self
+            .entries
+            .chunk_by(|a, b| a.qid == b.qid)
+            .map(|queue| libc::iovec {
+                iov_base: queue[0].block.0.as_ptr().cast(),
+                iov_len: len,
+            })
+            .collect();
+        let bytes = pools.len() * len;
+        io.register_table(&pools).map_err(|err| NewError::Refused {
+            errno: err.raw_os_error().unwrap_or(libc::EIO),
+            err: io::Error::new(
+                err.kind(),
+                format!(
+                    "io_uring: registering ring {}'s {} buffer pools ({bytes} bytes, pinned) \
+                     failed ({err}); {}",
+                    self.index,
+                    pools.len(),
+                    registration_hint(&err)
+                ),
+            ),
+        })?;
+        self.pools_registered.store(true, Ordering::Release);
+        Ok(bytes)
     }
 
     fn wake_sqe(&self) -> squeue::Entry128 {
@@ -1033,10 +1167,26 @@ impl Ring {
     /// ring's payloads. A queue that exists may not get a pool any more, and a kernel that
     /// has pools refuses `ADD_QUEUE` only for a reason REGISTER would fail on too, so any
     /// failure but the probe's `EINVAL` is the session's.
+    ///
+    /// The pools are registered when `register_pools` ran; ring 0's decision must agree.
     fn set_up(&self, io: &mut RingIo, setup: Setup) -> io::Result<Payloads> {
+        let registered = self.pools_registered.load(Ordering::Acquire);
         let (nr_bufs, probe) = match setup {
-            Setup::Use(Payloads::PerEntry) => return Ok(self.fix_payloads(Payloads::PerEntry)),
-            Setup::Use(Payloads::Pool { nr_bufs }) => (nr_bufs, false),
+            Setup::Use(Payloads::PerEntry) => {
+                self.drop_table(io);
+                return Ok(self.fix_payloads(Payloads::PerEntry));
+            }
+            Setup::Use(Payloads::Pool {
+                nr_bufs,
+                registered: decided,
+            }) if decided == registered => (nr_bufs, false),
+            Setup::Use(payloads) => {
+                return Err(io::Error::other(format!(
+                    "io_uring: ring {} has registered={registered} pools, ring 0 set up \
+                     {payloads:?}",
+                    self.index
+                )));
+            }
             Setup::Probe { nr_bufs } => (nr_bufs, true),
         };
         // Entries are numbered queue by queue
@@ -1049,13 +1199,30 @@ impl Ring {
                      entry",
                     self.index
                 );
+                self.drop_table(io);
                 return Ok(self.fix_payloads(Payloads::PerEntry));
             }
             check_setup(res, "ADD_QUEUE", e.qid)?;
-            let res = self.setup_command(io, &self.add_bufpool_sqe(e, nr_bufs)?)?;
+            let res = self.setup_command(io, &self.add_bufpool_sqe(e, nr_bufs, registered)?)?;
             check_setup(res, "ADD_BUFPOOL", e.qid)?;
         }
-        Ok(self.fix_payloads(Payloads::Pool { nr_bufs }))
+        Ok(self.fix_payloads(Payloads::Pool {
+            nr_bufs,
+            registered,
+        }))
+    }
+
+    /// Unpins registered pools that per-entry queues will not use. Best effort: a table
+    /// left in place only costs the pinned memory.
+    fn drop_table(&self, io: &mut RingIo) {
+        if self.pools_registered.swap(false, Ordering::AcqRel) {
+            if let Err(err) = io.unregister_table() {
+                warn!(
+                    "io_uring: ring {} keeps its unused pools pinned ({err})",
+                    self.index
+                );
+            }
+        }
     }
 
     fn fix_payloads(&self, payloads: Payloads) -> Payloads {
@@ -1519,6 +1686,9 @@ pub(crate) mod test {
         /// the kernel, standing in for a kernel with buffer pools; each records its SQE.
         fake_setup: Option<std::collections::VecDeque<i32>>,
         pub(super) setup_sqes: Vec<[u8; 128]>,
+        /// When set, pushed SQEs are recorded here instead of queued, and `submit` enters
+        /// nothing.
+        pub(super) captured: Option<Vec<[u8; 128]>>,
     }
 
     impl IoHooks {
@@ -2888,7 +3058,10 @@ pub(crate) mod test {
     fn pool_ring(queues: u16, depth: u32, nr_bufs: u32) -> Arc<Ring> {
         let qids: Vec<u16> = (0..queues).collect();
         let ring = Ring::new(7, true, not_fuse(), &qids, depth, 8192).unwrap();
-        ring.fix_payloads(Payloads::Pool { nr_bufs });
+        ring.fix_payloads(Payloads::Pool {
+            nr_bufs,
+            registered: false,
+        });
         ring.ring_thread.set(thread::current().id()).ok();
         ring
     }
@@ -3159,8 +3332,12 @@ pub(crate) mod test {
         let ring = two_queue_ring();
         let fd = ring.device.as_raw_fd() as u32;
         let (res, sqes) = fake_set_up(&mut io, &ring, Setup::Probe { nr_bufs: 3 }, &[0; 4]);
-        assert_eq!(res.unwrap(), Payloads::Pool { nr_bufs: 3 });
-        assert_eq!(ring.payloads(), Payloads::Pool { nr_bufs: 3 });
+        let pool = Payloads::Pool {
+            nr_bufs: 3,
+            registered: false,
+        };
+        assert_eq!(res.unwrap(), pool);
+        assert_eq!(ring.payloads(), pool);
         assert_eq!(sqes.len(), 4);
         for (sqe, (cmd, qid)) in sqes.iter().zip([(3, 0), (4, 0), (3, 1), (4, 1)]) {
             assert_eq!(sqe[0], 46, "IORING_OP_URING_CMD128");
@@ -3200,7 +3377,10 @@ pub(crate) mod test {
             return;
         };
         let probe = Setup::Probe { nr_bufs: 2 };
-        let pool = Payloads::Pool { nr_bufs: 2 };
+        let pool = Payloads::Pool {
+            nr_bufs: 2,
+            registered: false,
+        };
         let (eagain, eintr, einval) = (-libc::EAGAIN, -libc::EINTR, -libc::EINVAL);
 
         // A kernel without ADD_QUEUE refuses the first with EINVAL
@@ -3254,8 +3434,351 @@ pub(crate) mod test {
         let ring = two_queue_ring();
         let e = &ring.entries[0];
         let most = u32::MAX / 8192;
-        assert!(ring.add_bufpool_sqe(e, most).is_ok());
-        assert!(ring.add_bufpool_sqe(e, most + 1).is_err());
+        assert!(ring.add_bufpool_sqe(e, most, false).is_ok());
+        assert!(ring.add_bufpool_sqe(e, most + 1, false).is_err());
+        assert!(ring.pool_len(u32::MAX).is_err());
+    }
+
+    /// `IORING_URING_CMD_FIXED` in `uring_cmd_flags`, and `buf_index`, in the uapi layout.
+    const SQE_CMD_FLAGS_OFFSET: usize = 28;
+    const SQE_BUF_INDEX_OFFSET: usize = 40;
+    const IORING_URING_CMD_FIXED: u32 = 1;
+
+    /// The fixed buffer an SQE names, `None` without `IORING_URING_CMD_FIXED`.
+    fn fixed_index(sqe: &[u8; 128]) -> Option<u16> {
+        (u32_at(sqe, SQE_CMD_FLAGS_OFFSET) & IORING_URING_CMD_FIXED != 0)
+            .then(|| u16_at(sqe, SQE_BUF_INDEX_OFFSET))
+    }
+
+    /// A ring of three queues whose ids are not their slots, its pools registered for real
+    /// (Linux 5.19), set up with faked ADD_QUEUE and ADD_BUFPOOL results.
+    fn registered_ring(io: &mut RingIo) -> Arc<Ring> {
+        let ring = Ring::new(7, true, not_fuse(), &[5, 9, 11], 2, 8192).unwrap();
+        ring.register_pools(io, 2).unwrap();
+        ring
+    }
+
+    /// Every command a registered queue sends that the kernel checks, ADD_BUFPOOL, REGISTER,
+    /// COMMIT_AND_FETCH and their resubmissions, carries `IORING_URING_CMD_FIXED` and the
+    /// queue's slot; ADD_QUEUE carries none, and an unregistered pool ring's commands none.
+    #[test]
+    fn registered_pools_name_their_slot_on_every_command() {
+        for registered in [true, false] {
+            let Some(mut io) = try_ring_io(16, 32) else {
+                return;
+            };
+            let ring = if registered {
+                registered_ring(&mut io)
+            } else {
+                Ring::new(7, true, not_fuse(), &[5, 9, 11], 2, 8192).unwrap()
+            };
+            let slot_of = |idx: u32| ring.entries[idx as usize].slot;
+            assert_eq!(
+                ring.entries.iter().map(|e| e.slot).collect::<Vec<_>>(),
+                [0, 0, 1, 1, 2, 2]
+            );
+            let (res, setup) = fake_set_up(&mut io, &ring, Setup::Probe { nr_bufs: 2 }, &[0; 6]);
+            assert_eq!(
+                res.unwrap(),
+                Payloads::Pool {
+                    nr_bufs: 2,
+                    registered
+                }
+            );
+            assert_eq!(setup.len(), 6);
+            for (n, sqe) in setup.iter().enumerate() {
+                let (cmd, slot) = (u32_at(sqe, 8), (n / 2) as u16);
+                match cmd {
+                    3 => assert_eq!(fixed_index(sqe), None, "ADD_QUEUE {n}"),
+                    4 => assert_eq!(fixed_index(sqe), registered.then_some(slot), "pool {n}"),
+                    other => panic!("setup command {other}"),
+                }
+            }
+
+            io.hooks.captured = Some(Vec::new());
+            ring.register_all(&mut io).unwrap();
+            {
+                let mut live = ring.live.lock();
+                for e in ring.entries.iter() {
+                    *e.state.lock() = EntryState::Pending {
+                        commit_id: 100 + u64::from(e.idx),
+                    };
+                    live.pending.push(e.idx);
+                }
+            }
+            ring.flush_pending(&mut io).unwrap();
+            ring.resubmit(&mut io, &ring.entries[3], 0).unwrap();
+            ring.resubmit(&mut io, &ring.entries[4], 104).unwrap();
+            let pushed = io.hooks.captured.take().unwrap();
+            let commands: Vec<_> = pushed.iter().filter(|sqe| sqe[0] == 46).collect();
+            assert_eq!(commands.len(), 6 + 6 + 2);
+            for &sqe in &commands {
+                let (_, idx) = decode(u64_at(sqe, 32));
+                let what = (u32_at(sqe, 8), idx);
+                assert!(matches!(what.0, 1 | 2), "{what:?}");
+                assert_eq!(
+                    fixed_index(sqe),
+                    registered.then_some(slot_of(idx)),
+                    "{what:?}"
+                );
+            }
+            // The rest is the wake poll, whose op flags are its poll events
+            assert_eq!(pushed.len(), commands.len() + 1);
+            assert_eq!(pushed.iter().filter(|sqe| sqe[0] == 6).count(), 1);
+            for e in ring.entries.iter() {
+                *e.state.lock() = EntryState::Dead;
+            }
+            ring.live.lock().in_kernel = 0;
+        }
+    }
+
+    /// Ring 0's decision must match what each ring registered, and a ring that ends with a
+    /// buffer per entry unpins its table
+    #[test]
+    fn registration_must_match_the_decision() {
+        let Some(mut io) = try_ring_io(16, 32) else {
+            return;
+        };
+        let registered = Payloads::Pool {
+            nr_bufs: 2,
+            registered: true,
+        };
+        let plain = Payloads::Pool {
+            nr_bufs: 2,
+            registered: false,
+        };
+        let ring = registered_ring(&mut io);
+        let (res, _) = fake_set_up(&mut io, &ring, Setup::Use(plain), &[]);
+        assert!(res.unwrap_err().to_string().contains("registered=true"));
+        let ring = two_queue_ring();
+        let (res, _) = fake_set_up(&mut io, &ring, Setup::Use(registered), &[]);
+        assert!(res.unwrap_err().to_string().contains("registered=false"));
+
+        // The probe finds no pools: the table goes, so a new one can be registered
+        let Some(mut io) = try_ring_io(16, 32) else {
+            return;
+        };
+        let ring = registered_ring(&mut io);
+        let (res, _) = fake_set_up(
+            &mut io,
+            &ring,
+            Setup::Probe { nr_bufs: 2 },
+            &[-libc::EINVAL],
+        );
+        assert_eq!(res.unwrap(), Payloads::PerEntry);
+        assert!(!ring.pools_registered.load(Ordering::Acquire));
+        assert_eq!(ring.pool_index(&ring.entries[0]), None);
+        ring.register_pools(&mut io, 2).unwrap();
+        // ... which a second table would not be
+        let err = ring.register_pools(&mut io, 2).unwrap_err();
+        let NewError::Refused { errno, err } = err else {
+            panic!("not a refusal: {err}")
+        };
+        assert_eq!(errno, libc::EBUSY);
+        // Not a memlock matter, so no memlock advice
+        assert!(
+            err.to_string().contains("refused the buffer table"),
+            "{err}"
+        );
+        assert!(!err.to_string().contains("RLIMIT_MEMLOCK"), "{err}");
+
+        let Some(mut io) = try_ring_io(16, 32) else {
+            return;
+        };
+        let ring = registered_ring(&mut io);
+        let (res, _) = fake_set_up(&mut io, &ring, Setup::Use(Payloads::PerEntry), &[]);
+        assert_eq!(res.unwrap(), Payloads::PerEntry);
+        assert!(!ring.pools_registered.load(Ordering::Acquire));
+    }
+
+    /// Set in the child of `memlock_limit_refuses_registration_by_name`.
+    const MEMLOCK_CHILD: &str = "FUSER_TEST_MEMLOCK_CHILD";
+
+    /// Pinning a pool beyond `RLIMIT_MEMLOCK` fails with an error that names the limit. The
+    /// limit is lowered in a child process, as an unprivileged user when run as root, since
+    /// it is process-wide and `CAP_IPC_LOCK` ignores it.
+    #[test]
+    fn memlock_limit_refuses_registration_by_name() {
+        if std::env::var_os(MEMLOCK_CHILD).is_some() {
+            memlock_child();
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "uring::ring::test::memlock_limit_refuses_registration_by_name",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(MEMLOCK_CHILD, "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "child failed:\n{stdout}\n{stderr}");
+        assert!(
+            stderr.contains("memlock: refused") || stderr.contains("skipping"),
+            "{stderr}"
+        );
+    }
+
+    /// `VmPin` of this process in kB: the pages its io_urings hold pinned.
+    fn vm_pin_kb() -> u64 {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix("VmPin:"))
+            .and_then(|v| v.trim().strip_suffix("kB"))
+            .map(|v| v.trim().parse().unwrap())
+            .unwrap()
+    }
+
+    /// A memlock refusal: `ENOMEM`, a message naming the limit, nothing pinned.
+    fn assert_memlock_refusal(err: NewError, limit: u64) -> String {
+        let NewError::Refused { errno, err } = err else {
+            panic!("not a refusal: {err}")
+        };
+        assert_eq!(errno, libc::ENOMEM, "{err}");
+        assert_eq!(err.kind(), io::ErrorKind::OutOfMemory, "{err}");
+        let text = err.to_string();
+        assert!(
+            text.contains(&format!("RLIMIT_MEMLOCK is {limit} bytes")),
+            "{text}"
+        );
+        assert!(text.contains("io_uring_register_bufpool"), "{text}");
+        assert_eq!(vm_pin_kb(), 0, "pages stayed pinned after: {text}");
+        text
+    }
+
+    fn memlock_child() {
+        use nix::sys::resource::Resource;
+        use nix::sys::resource::setrlimit;
+        if nix::unistd::geteuid().is_root() {
+            // CAP_IPC_LOCK is checked when the io_uring is created; nobody has none
+            let nobody = nix::unistd::Uid::from_raw(65534);
+            nix::unistd::setgid(nix::unistd::Gid::from_raw(65534)).unwrap();
+            nix::unistd::setuid(nobody).unwrap();
+        }
+        const KIB64: usize = 64 << 10;
+        // Only the soft limit moves, so it can be raised again below
+        let (_, hard) = nix::sys::resource::getrlimit(Resource::RLIMIT_MEMLOCK).unwrap();
+        if hard < 3 << 20 {
+            eprintln!("skipping: the hard RLIMIT_MEMLOCK is {hard} bytes");
+            return;
+        }
+        setrlimit(Resource::RLIMIT_MEMLOCK, 64 << 10, hard).unwrap();
+        let Some(mut io) = try_ring_io(8, 16) else {
+            return;
+        };
+        // Below the first pool: one queue, 8 buffers of 64 KiB, 512 KiB against 64 KiB
+        let ring = Ring::new(7, true, not_fuse(), &[0], 8, KIB64).unwrap();
+        let text = assert_memlock_refusal(ring.register_pools(&mut io, 8).unwrap_err(), 64 << 10);
+        assert!(
+            text.starts_with("io_uring: registering ring 7's 1 buffer pools (524288 bytes"),
+            "{text}"
+        );
+        assert!(!ring.pools_registered.load(Ordering::Acquire));
+        eprintln!("memlock: refused: {text}");
+
+        // Between one pool and the ring: 4 pools of 2 MiB against 3 MiB. The first fits and
+        // the second does not; the whole table must go, not just the slots that failed. The
+        // limit counts the user's pins in every process, so it leaves 1 MiB for the other
+        // tests', and a single pool registered afterwards shows the first one did fit
+        const MIB: usize = 1 << 20;
+        let limit = 3u64 << 20;
+        setrlimit(Resource::RLIMIT_MEMLOCK, limit, hard).unwrap();
+        let Some(mut io) = try_ring_io(16, 32) else {
+            return;
+        };
+        let ring = Ring::new(7, true, not_fuse(), &[0, 1, 2, 3], 2, MIB).unwrap();
+        let text = assert_memlock_refusal(ring.register_pools(&mut io, 2).unwrap_err(), limit);
+        assert!(!ring.pools_registered.load(Ordering::Acquire));
+        assert_eq!(ring.payloads(), Payloads::PerEntry, "nothing decided");
+        eprintln!("memlock: partial refused: {text}");
+        let Some(mut one_io) = try_ring_io(8, 16) else {
+            return;
+        };
+        let one = Ring::new(8, true, not_fuse(), &[0], 2, MIB).unwrap();
+        assert_eq!(
+            one.register_pools(&mut one_io, 2).unwrap(),
+            2 * MIB,
+            "one pool fits"
+        );
+        assert_eq!(vm_pin_kb(), 2048);
+        drop(one_io);
+        // io_uring unpins a closed ring's table in its exit work, a little later
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vm_pin_kb() != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the closed ring's pool stays pinned"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // The same through the session's entry point: a refusal, never a fallback
+        let queues = crate::uring::possible_cpus().unwrap();
+        if queues < 2 {
+            eprintln!("skipping the RingSet case: one possible CPU, one pool");
+            return;
+        }
+        match crate::uring::RingSet::new(not_fuse(), false, 1, 2, MIB, Some(2), true) {
+            Err(err) => {
+                assert_memlock_refusal(err, limit);
+            }
+            Ok(set) => panic!("{queues} pools of 2 MiB registered under 3 MiB: {set:?}"),
+        }
+        eprintln!("memlock: RingSet refused");
+    }
+
+    /// Slot k of a registered ring's table holds queue k's pool. A one-byte READ_FIXED from
+    /// `/dev/zero` into the last byte of each pool succeeds through the queue's slot and fails
+    /// with `EFAULT` through another queue's (`validate_fixed_range`), so pools in the wrong
+    /// slots, or one buffer short, fail here and not only against a FUSE kernel
+    #[test]
+    fn each_slot_holds_its_queues_pool() {
+        let Some(mut io) = try_ring_io(16, 32) else {
+            return;
+        };
+        let ring = registered_ring(&mut io);
+        io.enable().unwrap();
+        let zero = File::open("/dev/zero").unwrap();
+        let firsts: Vec<&RingEntry> = ring
+            .entries
+            .chunk_by(|a, b| a.qid == b.qid)
+            .map(|queue| &queue[0])
+            .collect();
+        assert_eq!(firsts.len(), 3);
+        let pool_len = 2 * ring.buf_size();
+        for (k, e) in firsts.iter().enumerate() {
+            assert_eq!(usize::from(e.slot), k);
+            // SAFETY: inside queue k's pool, in the ring's mapping; no command is pending.
+            let last = unsafe { e.block.0.as_ptr().add(pool_len - 1) };
+            for (slot, want) in [
+                (k, 1),
+                ((k + 1) % 3, -libc::EFAULT),
+                ((k + 2) % 3, -libc::EFAULT),
+            ] {
+                // SAFETY: as above.
+                unsafe { last.write(0xA5) };
+                let sqe = opcode::ReadFixed::new(types::Fd(zero.as_raw_fd()), last, 1, slot as u16)
+                    .build()
+                    .user_data(77)
+                    .into();
+                // SAFETY: the buffer is the pool's last byte, alive for the whole test.
+                unsafe { io.io.submission().push(&sqe) }.unwrap();
+                io.io.submit_and_wait(1).unwrap();
+                let cqe = io.io.completion().next().unwrap();
+                assert_eq!(cqe.result(), want, "queue {k} through slot {slot}");
+                // SAFETY: as above; the read completed.
+                let byte = unsafe { last.read() };
+                assert_eq!(
+                    byte,
+                    if want == 1 { 0 } else { 0xA5 },
+                    "queue {k} slot {slot}"
+                );
+            }
+        }
     }
 
     #[test]
