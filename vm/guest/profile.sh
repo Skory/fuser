@@ -15,6 +15,9 @@
 #           cpu-clock samples land mostly in idle): per syscall number its count, total time
 #           and the part of it spent off CPU; time in user space between syscalls; and with
 #           PROFILE_FIO=1 the same for the reader, fio (LABEL.lat)
+#   uring   bpftrace of PID's io_uring requests by opcode (4 READ_FIXED, 5 WRITE_FIXED, 46
+#           URING_CMD): submitted, handed to io-wq (punted), and submit-to-completion time;
+#           and the off-CPU time of its io-wq workers (iou-wrk) by kernel stack (LABEL.uring)
 set -eu
 phase=$1 label=$2 pid=$3
 out=${PROFILE_OUT:-/var/out/profile}
@@ -70,6 +73,31 @@ start_lat() {
   kill -0 "$(cat "$state")" || { echo "profile.sh: bpftrace failed" >&2; exit 1; }
 }
 
+start_uring() {
+  bpftrace -q -o "$out/$label.uring" -e "
+    tracepoint:io_uring:io_uring_submit_req /pid == $pid/ {
+      @submitted[args.opcode] = count(); @at[args.req] = nsecs; @op[args.req] = args.opcode;
+    }
+    tracepoint:io_uring:io_uring_queue_async_work /pid == $pid/ { @punted[args.opcode] = count(); }
+    tracepoint:io_uring:io_uring_complete /@at[args.req]/ {
+      \$us = (nsecs - @at[args.req]) / 1000;
+      @latency_us[@op[args.req]] = hist(\$us); @latency_sum_us[@op[args.req]] = sum(\$us);
+      delete(@at[args.req]); delete(@op[args.req]);
+    }
+    tracepoint:sched:sched_switch /curtask->tgid == $pid && strncmp(comm, \"iou-wrk\", 7) == 0/ {
+      @off_at[tid] = nsecs; @off_stack[tid] = kstack(12);
+    }
+    tracepoint:sched:sched_switch /@off_at[args.next_pid]/ {
+      @worker_wait_us[@off_stack[args.next_pid]] = sum((nsecs - @off_at[args.next_pid]) / 1000);
+      delete(@off_at[args.next_pid]); delete(@off_stack[args.next_pid]);
+    }
+    END { clear(@at); clear(@op); clear(@off_at); clear(@off_stack); }
+  " &
+  echo $! > "$state"
+  sleep 3
+  kill -0 "$(cat "$state")" || { echo "profile.sh: bpftrace failed" >&2; exit 1; }
+}
+
 case $phase.$mode in
   start.stat)
     perf stat -x, -o "$out/$label.stat" -p "$pid" \
@@ -92,6 +120,7 @@ case $phase.$mode in
     done ;;
   start.bpf) start_bpf ;;
   start.lat) start_lat ;;
+  start.uring) start_uring ;;
   stop.record)
     p=$(cat "$state")
     kill $(cat /proc/$p/task/*/children)

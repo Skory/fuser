@@ -36,6 +36,7 @@ e6c_rows="read 1M direct x1,read 1M direct x4,read 128k direct x1,read 4k direct
 e6c_rows="$e6c_rows,read 1M buffered x1,read 128k buffered x1,write 1M direct x1"
 e6c_rows="$e6c_rows,write 4k direct x1,stat (lookup+getattr) x1"
 pre73=dev,libfuse-dev,libfuse-dev-nosplice,uring-entry,libfuse-uring
+e6d_arms=uring,uring-zc,uring-zc-adaptive
 
 # spec RUN: sets fs (tmpfs, ext4 or xfs), args (transport-bench arguments) and kernel
 spec() {
@@ -57,9 +58,15 @@ spec() {
     decisive-ext4-warm) fs=ext4 args="--suite plan --transports $all6 --backing-cache warm" ;;
     e6c-618-ext4-warm) fs=ext4 kernel=v6.18.68 args="--suite plan --transports ${TRANSPORTS:-$pre73} --backing-cache warm" ;;
     e6c-739-ext4-warm) fs=ext4 args="--suite plan --transports ${TRANSPORTS:-$pre73,uring,uring-reg,libfuse-bufpool} --backing-cache warm" ;;
+    # E6d: zero-copy against copying and against the adaptive routes
+    e6d-ext4-warm) fs=ext4 args="--suite ${SUITE:-plan} --transports ${TRANSPORTS:-$e6d_arms} --backing-cache warm" ;;
+    e6d-xfs-warm) fs=xfs args="--suite ${SUITE:-plan} --transports ${TRANSPORTS:-$e6d_arms} --backing-cache warm" ;;
+    e6d-tmpfs) fs=tmpfs args="--suite ${SUITE:-plan} --transports ${TRANSPORTS:-$e6d_arms}" ;;
+    e6d-p9-ext4) fs=ext4 args="--suite plan --transports ${TRANSPORTS:-$e6d_arms} --backing-direct --backing-cache cold" ;;
     *) echo "bench-matrix: unknown run $1" >&2; exit 2 ;;
   esac
   case $1 in
+    e6d-*) if [ -n "${ROWS:-}" ]; then args="$args --workloads \"$ROWS\""; fi ;;
     e6c-*) args="$args --workloads \"${ROWS:-$e6c_rows}\"" ;;
     cold-*) args="$args --workloads \"$cold_rows\"" ;;
     p9-*) args="$args --workloads \"$p9_rows\"" ;;
