@@ -35,6 +35,7 @@ use std::os::fd::BorrowedFd;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 use std::time::Instant;
 
 use parking_lot::Mutex;
@@ -132,17 +133,43 @@ struct Descriptor {
 
 /// The recent cost of each route, in nanoseconds per KiB, for one filesystem's large writes
 /// that io_uring would hand to a worker.
+///
+/// A write's cost is the time from its decision to the next one on the filesystem: what the
+/// writers see. Not the operation's own time: a punted write's operation is quick, and its
+/// handoff costs the writer elsewhere (E6d: 180 ns/KiB direct against 265 through the pipe
+/// at 256 KiB, while the pipe moved 2.4 times the bytes per second).
 #[derive(Debug, Default)]
 struct Crossover {
     direct: Option<f64>,
     pipe: Option<f64>,
     decisions: u32,
+    /// The last decision: when, which route, how many bytes.
+    last: Option<(Instant, Route, u32)>,
 }
 
+/// A gap this long between two decisions is a pause of the writers, not a route's cost.
+const PAUSE: Duration = Duration::from_millis(50);
+
 impl Crossover {
-    /// The cheaper route lately, each one tried first while unknown, and the other one every
-    /// `EXPLORE` decisions.
-    fn pick(&mut self) -> Route {
+    /// The route of a write of `len` bytes decided at `now`: the cheaper one lately, each one
+    /// tried first while unknown, and the other one every `EXPLORE` decisions. The time since
+    /// the last decision is the last route's cost.
+    fn pick(&mut self, len: u32, now: Instant) -> Route {
+        if let Some((at, route, bytes)) = self.last.take() {
+            let gap = now.saturating_duration_since(at);
+            if gap < PAUSE {
+                self.record(
+                    route,
+                    gap.as_nanos() as f64 * 1024.0 / f64::from(bytes.max(1)),
+                );
+            }
+        }
+        let route = self.choose();
+        self.last = Some((now, route, len));
+        route
+    }
+
+    fn choose(&mut self) -> Route {
         self.decisions = self.decisions.wrapping_add(1);
         let (direct, pipe) = match (self.direct, self.pipe) {
             (None, _) => return Route::Direct,
@@ -171,31 +198,21 @@ impl Crossover {
     }
 }
 
-/// What a write's route leaves to do when the write is done, carried by its operation and
-/// run when that is dropped: a direct buffered write's count in flight, and a learned
-/// decision's cost.
+/// A direct buffered write counted in flight, carried by its operation; the count drops with
+/// it.
 #[derive(Debug)]
 pub(crate) struct Pending {
     policy: Arc<Policy>,
-    in_flight: Option<(u64, u64)>,
-    learned: Option<(u64, Route, u32, Instant)>,
+    key: (u64, u64),
 }
 
 impl Drop for Pending {
     fn drop(&mut self) {
-        if let Some(key) = self.in_flight {
-            let mut writes = self.policy.writes.lock();
-            if let Some(n) = writes.get_mut(&key) {
-                *n -= 1;
-                if *n == 0 {
-                    writes.remove(&key);
-                }
-            }
-        }
-        if let Some((dev, route, len, start)) = self.learned {
-            let ns_per_kib = start.elapsed().as_nanos() as f64 * 1024.0 / f64::from(len.max(1));
-            if let Some(crossover) = self.policy.crossovers.lock().get_mut(&dev) {
-                crossover.record(route, ns_per_kib);
+        let mut writes = self.policy.writes.lock();
+        if let Some(n) = writes.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                writes.remove(&self.key);
             }
         }
     }
@@ -244,25 +261,26 @@ impl Policy {
         let mut writes = self.writes.lock();
         let n = writes.entry(key).or_insert(0);
         let mut route = write_route_for(fs.buffered_writes_inline, *n > 0, len);
-        let mut learned = None;
         if route == Route::Direct && !fs.buffered_writes_inline {
             // Large enough that the handoff may pay: the route that has cost less lately
-            route = self.crossovers.lock().entry(key.0).or_default().pick();
-            learned = Some((key.0, route, len, Instant::now()));
+            route = self
+                .crossovers
+                .lock()
+                .entry(key.0)
+                .or_default()
+                .pick(len, Instant::now());
         }
-        let in_flight = (route == Route::Direct).then(|| {
+        let pending = (route == Route::Direct).then(|| {
             *n += 1;
-            key
+            Pending {
+                policy: Arc::clone(self),
+                key,
+            }
         });
         if *n == 0 {
             writes.remove(&key);
         }
         drop(writes);
-        let pending = (in_flight.is_some() || learned.is_some()).then(|| Pending {
-            policy: Arc::clone(self),
-            in_flight,
-            learned,
-        });
         (route, pending)
     }
 
@@ -392,22 +410,35 @@ mod test {
     }
 
     /// The crossover tries each route once, then takes the cheaper one, the other one in one
-    /// decision of `EXPLORE`, and follows the costs as they change
+    /// decision of `EXPLORE`, and follows the costs as they change; a pause costs nothing
     #[test]
     fn the_crossover_follows_the_cheaper_route() {
         let mut c = Crossover::default();
-        assert_eq!(c.pick(), Route::Direct);
-        c.record(Route::Direct, 300.0);
-        assert_eq!(c.pick(), Route::Pipe);
-        c.record(Route::Pipe, 100.0);
-        let picks: Vec<Route> = (0..EXPLORE).map(|_| c.pick()).collect();
+        let t0 = Instant::now();
+        let at = |us: u64| t0 + Duration::from_micros(us);
+        assert_eq!(c.pick(1024, at(0)), Route::Direct);
+        // 300 us for the direct write's KiB, then 100 us for the pipe's
+        assert_eq!(c.pick(1024, at(300)), Route::Pipe);
+        assert_eq!(c.direct.map(f64::round), Some(300_000.0));
+        let mut now = 400;
+        let mut picks = Vec::new();
+        for _ in 0..EXPLORE {
+            let route = c.pick(1024, at(now));
+            now += if route == Route::Pipe { 100 } else { 300 };
+            picks.push(route);
+        }
+        assert_eq!(c.pipe.map(f64::round), Some(100_000.0));
         let direct = picks.iter().filter(|r| **r == Route::Direct).count();
         assert_eq!(direct, 1, "{picks:?}");
+        // A pause records nothing
+        let (direct, pipe) = (c.direct, c.pipe);
+        c.pick(1024, at(now + 1_000_000));
+        assert_eq!((c.direct, c.pipe), (direct, pipe));
         // The pipe gets dearer than the direct route
         for _ in 0..40 {
-            c.record(Route::Pipe, 900.0);
+            c.record(Route::Pipe, 900_000.0);
         }
-        let picks: Vec<Route> = (0..EXPLORE).map(|_| c.pick()).collect();
+        let picks: Vec<Route> = (0..EXPLORE).map(|_| c.choose()).collect();
         let pipe = picks.iter().filter(|r| **r == Route::Pipe).count();
         assert_eq!(pipe, 1, "{picks:?}");
     }
@@ -436,8 +467,16 @@ mod test {
             Route::Pipe,
             "contended"
         );
+        // Another file is not contended; where writes punt, the crossover decides its route
         let (route, other) = policy.write_route(b.as_fd(), big);
-        assert_eq!(route, Route::Direct, "another file");
+        if inline {
+            assert_eq!(route, Route::Direct, "another file");
+        }
+        assert_eq!(
+            other.is_some(),
+            route == Route::Direct,
+            "counted only when direct"
+        );
         drop(first);
         drop(other);
         assert!(policy.writes.lock().is_empty());
@@ -450,7 +489,7 @@ mod test {
     }
 
     /// Where buffered writes punt, small writes take the pipe and large ones are learned:
-    /// tried direct first, then the pipe, and each records its cost when it is done
+    /// tried direct first, then the pipe, each costing the time to the next decision
     #[test]
     fn large_punted_writes_learn_the_crossover() {
         let policy = Arc::new(Policy::default());
@@ -465,9 +504,9 @@ mod test {
         let (route, pending) = policy.write_route(file.as_fd(), LEARN_FROM);
         assert_eq!(route, Route::Direct, "unknown, tried first");
         drop(pending);
-        let (route, pending) = policy.write_route(file.as_fd(), LEARN_FROM);
+        let (route, _) = policy.write_route(file.as_fd(), LEARN_FROM);
         assert_eq!(route, Route::Pipe, "the other one, still unknown");
-        drop(pending);
+        policy.write_route(file.as_fd(), LEARN_FROM);
         let crossovers = policy.crossovers.lock();
         let c = crossovers.values().next().expect("a crossover");
         assert!(c.direct.is_some() && c.pipe.is_some(), "{c:?}");
