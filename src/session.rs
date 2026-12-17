@@ -5954,7 +5954,12 @@ pub(crate) mod uring_test {
         }
         let tmp = ManuallyDrop::new(tempfile::tempdir().unwrap());
         let mountpoint = tmp.path().canonicalize().unwrap();
-        let device = DevFuse::open().unwrap();
+        // A plain file rather than a `DevFuse`, so that the session takes the only descriptor
+        let device = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(DevFuse::PATH)
+            .unwrap();
         let options = format!(
             "fd={},rootmode=40000,user_id={},group_id={}",
             std::os::fd::AsRawFd::as_raw_fd(&device),
@@ -5970,7 +5975,7 @@ pub(crate) mod uring_test {
         )
         .unwrap();
         let detach = Detach(mountpoint.clone());
-        let fd = device.as_fd().try_clone_to_owned().unwrap();
+        let fd = OwnedFd::from(device);
         let session =
             Session::from_fd(RingFs::default(), fd, SessionACL::Owner, ring_config()).unwrap();
         assert!(session.ring.is_some());
