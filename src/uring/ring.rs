@@ -634,6 +634,16 @@ impl fmt::Debug for ZeroCopied {
 /// A stashed reply; `Debug` prints only its length because the bytes are file data.
 struct ReplyBytes(Vec<u8>);
 
+/// What a `fill` closure finds in its buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FillBuf {
+    /// Zeros, so bytes it reports but does not write go out as zeros (`ReplyData::fill`).
+    Zeroed,
+    /// Whatever the buffer held, perhaps an earlier reply: for a closure that writes every
+    /// byte it reports. Zeroing costs a pass over the buffer per reply, as much as the copy.
+    Stale,
+}
+
 impl fmt::Debug for ReplyBytes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} bytes", self.0.len())
@@ -1056,6 +1066,22 @@ impl RingCommit {
     where
         F: FnOnce(&mut [u8]) -> Result<usize, Errno>,
     {
+        self.fill_as(max_len, FillBuf::Zeroed, f)
+    }
+
+    /// `fill` handing `f` the buffer as it is, which may hold an earlier reply's bytes: only
+    /// for a closure that writes every byte it reports, as `read_from`'s `pread` does.
+    pub(crate) fn fill_stale<F>(&self, max_len: usize, f: F) -> io::Result<Option<F>>
+    where
+        F: FnOnce(&mut [u8]) -> Result<usize, Errno>,
+    {
+        self.fill_as(max_len, FillBuf::Stale, f)
+    }
+
+    fn fill_as<F>(&self, max_len: usize, init: FillBuf, f: F) -> io::Result<Option<F>>
+    where
+        F: FnOnce(&mut [u8]) -> Result<usize, Errno>,
+    {
         // A zero-copied READ's reply goes into the entry's bounce region, of the read's size
         let cap = self
             .zero_copy_read()
@@ -1081,8 +1107,8 @@ impl RingCommit {
                     .direct_fills
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 match self.zero_copy_read() {
-                    Some(zero_copy) => self.fill_bounce(zero_copy, max_len, f),
-                    None => self.fill_payload(max_len, f),
+                    Some(zero_copy) => self.fill_bounce(zero_copy, max_len, init, f),
+                    None => self.fill_payload(max_len, init, f),
                 }
                 Ok(None)
             }
@@ -1090,7 +1116,7 @@ impl RingCommit {
     }
 
     /// `fill` into the fetch's payload buffer. The entry is `Committing`.
-    fn fill_payload<F>(&self, max_len: usize, f: F)
+    fn fill_payload<F>(&self, max_len: usize, init: FillBuf, f: F)
     where
         F: FnOnce(&mut [u8]) -> Result<usize, Errno>,
     {
@@ -1103,7 +1129,7 @@ impl RingCommit {
         // SAFETY: `Committing` makes this thread the only writer, and a request slice can only
         // be live if the request had no payload, so it does not cover the payload buffer;
         // `max_len <= cap` keeps the slice inside it.
-        let res = unsafe { e.with_payload(self.payload, max_len, f) };
+        let res = unsafe { e.with_payload(self.payload, max_len, init, f) };
         std::mem::forget(guard);
         match self.checked(res, max_len) {
             Ok(n) => {
@@ -1119,7 +1145,7 @@ impl RingCommit {
 
     /// `fill` of a zero-copied READ: `f` writes into the entry's bounce region, and a fixed
     /// read takes what it wrote to the reader. The entry is `Committing`.
-    fn fill_bounce<F>(&self, zero_copy: ZeroCopyRead, max_len: usize, f: F)
+    fn fill_bounce<F>(&self, zero_copy: ZeroCopyRead, max_len: usize, init: FillBuf, f: F)
     where
         F: FnOnce(&mut [u8]) -> Result<usize, Errno>,
     {
@@ -1131,7 +1157,7 @@ impl RingCommit {
         // holds `max_len` bytes; nothing else references it.
         let res = unsafe {
             self.entry()
-                .with_payload(PayloadBuf::new(at, max_len), max_len, f)
+                .with_payload(PayloadBuf::new(at, max_len), max_len, init, f)
         };
         std::mem::forget(guard);
         match self.checked(res, max_len) {
@@ -1293,7 +1319,7 @@ impl RingEntry {
         }
     }
 
-    /// Runs `f` on the first `len` bytes of `payload`, zeroed.
+    /// Runs `f` on the first `len` bytes of `payload`, zeroed first unless `init` is `Stale`.
     ///
     /// # Safety
     ///
@@ -1303,13 +1329,17 @@ impl RingEntry {
         &self,
         payload: PayloadBuf,
         len: usize,
+        init: FillBuf,
         f: impl FnOnce(&mut [u8]) -> R,
     ) -> R {
-        // SAFETY: the first `len` bytes are inside the buffer and, by the caller's guarantee,
-        // aliased by nothing else while the slice is live.
+        // SAFETY: the first `len` bytes are inside the buffer, which is part of an anonymous
+        // mapping and so always initialized, and by the caller's guarantee aliased by nothing
+        // else while the slice is live.
         let buf = unsafe {
             let at = payload.ptr().as_ptr();
-            ptr::write_bytes(at, 0, len);
+            if init == FillBuf::Zeroed {
+                ptr::write_bytes(at, 0, len);
+            }
             slice::from_raw_parts_mut(at, len)
         };
         f(buf)
@@ -6485,6 +6515,27 @@ pub(crate) mod test {
         commit.fill(0, |buf| Ok(buf.len())).unwrap();
         assert_eq!(reply_fields(e), (16, 0, 43, 0));
         assert_eq!(ring.direct_fills(), 3);
+        *e.state.lock() = EntryState::Dead;
+        ring.live.lock().in_kernel = 0;
+    }
+
+    /// `read_from` on a copied request preads into the entry's own buffer, which may still
+    /// hold an earlier reply, and the reply carries exactly the bytes read
+    #[test]
+    fn read_from_sends_only_the_bytes_read() {
+        let ring = fake_ring(1, true);
+        ring.ring_thread.set(thread::current().id()).ok();
+        let e = &ring.entries[0];
+        poison_payload(e);
+        let mut file = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut file, b"0123456789").unwrap();
+        let sender = crate::reply::ReplySender::Ring(fake_dispatched(&ring, 0, 60));
+        sender
+            .read_from(crate::ll::RequestId(60), Arc::new(file), 4, 100)
+            .unwrap();
+        assert_eq!(reply_fields(e), (16 + 6, 0, 60, 6));
+        assert_eq!(payload_bytes(e, 6), b"456789");
+        assert_eq!(ring.direct_fills(), 1, "read into the entry's own buffer");
         *e.state.lock() = EntryState::Dead;
         ring.live.lock().in_kernel = 0;
     }

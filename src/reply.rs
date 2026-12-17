@@ -9,7 +9,9 @@
 use std::convert::AsRef;
 use std::ffi::OsStr;
 use std::io::IoSlice;
+use std::mem::MaybeUninit;
 use std::os::fd::AsFd;
+use std::os::fd::AsRawFd;
 use std::os::fd::BorrowedFd;
 use std::time::Duration;
 #[cfg(target_os = "macos")]
@@ -150,10 +152,35 @@ impl ReplySender {
             if commit.is_zero_copy() {
                 return commit.read_from(Box::new(file), offset, len);
             }
+            // The pread reports exactly the bytes it wrote, so the entry's buffer is not
+            // zeroed first
+            let read = |buf: &mut [u8]| pread_full(file.as_fd(), buf, offset);
+            if commit.fill_stale(len as usize, read)?.is_none() {
+                return Ok(());
+            }
         }
-        self.fill(unique, len as usize, |buf| {
-            pread_full(file.as_fd(), buf, offset)
-        })
+        self.pread_reply(unique, file.as_fd(), offset, len as usize)
+    }
+
+    /// `read_from` through a heap buffer: the file is read into fresh capacity, not a zeroed
+    /// buffer, as only the bytes read are sent. Exactly one reply is sent.
+    fn pread_reply(
+        &self,
+        unique: ll::RequestId,
+        fd: BorrowedFd<'_>,
+        offset: u64,
+        len: usize,
+    ) -> std::io::Result<()> {
+        let mut buf: Vec<u8> = Vec::with_capacity(len);
+        match pread_full_uninit(fd, &mut buf.spare_capacity_mut()[..len], offset) {
+            Ok(n) if n <= MAX_PAYLOAD => {
+                // SAFETY: `pread_full_uninit` initialized the first `n` bytes of the capacity.
+                unsafe { buf.set_len(n) };
+                ll::ResponseSlice(&buf).with_iovec(unique, |iov| self.send(iov))
+            }
+            Ok(_) => ll::ResponseErrno(Errno::EINVAL).with_iovec(unique, |iov| self.send(iov)),
+            Err(errno) => ll::ResponseErrno(errno).with_iovec(unique, |iov| self.send(iov)),
+        }
     }
 
     /// Records that a reply object was created for the request, so a transport that answers
@@ -194,19 +221,51 @@ impl ReplySender {
 
 /// Reads `buf.len()` bytes of `fd` from `offset`, fewer only at its end; an error after some
 /// bytes ends the read with those, as `pread(2)` would report them.
+#[cfg(all(feature = "io-uring", target_os = "linux"))]
 fn pread_full(fd: BorrowedFd<'_>, buf: &mut [u8], offset: u64) -> Result<usize, Errno> {
+    // SAFETY: `buf` is valid for writes of its whole length and borrowed exclusively.
+    unsafe { pread_full_raw(fd, buf.as_mut_ptr(), buf.len(), offset) }
+}
+
+/// `pread_full` into memory that need not be initialized; the first `n` bytes of `buf` are
+/// initialized when it returns `Ok(n)`.
+fn pread_full_uninit(
+    fd: BorrowedFd<'_>,
+    buf: &mut [MaybeUninit<u8>],
+    offset: u64,
+) -> Result<usize, Errno> {
+    // SAFETY: `buf` is valid for writes of its whole length and borrowed exclusively; pread
+    // only writes into it.
+    unsafe { pread_full_raw(fd, buf.as_mut_ptr().cast(), buf.len(), offset) }
+}
+
+/// # Safety
+///
+/// `buf` must be valid for writes of `len` bytes, and nothing else may access them during the
+/// call.
+unsafe fn pread_full_raw(
+    fd: BorrowedFd<'_>,
+    buf: *mut u8,
+    len: usize,
+    offset: u64,
+) -> Result<usize, Errno> {
     let mut done = 0;
-    while done < buf.len() {
+    while done < len {
         let at = offset
             .checked_add(done as u64)
             .and_then(|at| i64::try_from(at).ok())
             .ok_or(Errno::EINVAL)?;
-        match nix::sys::uio::pread(fd, &mut buf[done..], at) {
-            Ok(0) => break,
-            Ok(n) => done += n,
-            Err(nix::errno::Errno::EINTR) => {}
-            Err(_) if done > 0 => break,
-            Err(err) => return Err(Errno::from_i32(err as i32)),
+        // SAFETY: `done < len`, so `buf + done` and the `len - done` bytes after it are inside
+        // the caller's buffer, which nothing else accesses.
+        let res = unsafe { libc::pread(fd.as_raw_fd(), buf.add(done).cast(), len - done, at) };
+        match res {
+            0 => break,
+            n if n > 0 => done += n as usize,
+            _ => match nix::errno::Errno::last() {
+                nix::errno::Errno::EINTR => {}
+                _ if done > 0 => break,
+                err => return Err(Errno::from_i32(err as i32)),
+            },
         }
     }
     Ok(done)
@@ -2129,6 +2188,16 @@ mod test {
         let bytes = rx.recv().unwrap();
         assert_eq!(&bytes[16..], b"3456789", "to the end of the file");
         assert_eq!(u32::from_ne_bytes(bytes[0..4].try_into().unwrap()), 16 + 7);
+    }
+
+    /// A file that cannot be read is answered with the read's error
+    #[test]
+    fn read_from_answers_the_read_error() {
+        let dir = std::fs::File::open(std::env::temp_dir()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reply: ReplyData = Reply::new(ll::RequestId(0xdeadbeef), ReplySender::Capture(tx));
+        reply.read_from(dir, 0, 16);
+        assert_eq!(rx.recv().unwrap(), errno_reply(libc::EISDIR));
     }
 
     /// `read_from` caps `len` at the READ's size, and a copied read refuses an `offset + len`

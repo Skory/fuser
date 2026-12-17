@@ -1,6 +1,9 @@
 # FUSE for Rust - Changelog
 
 ## Unreleased
+* `ReplyData::read_from()` on a copied request no longer zeroes the reply buffer before
+  reading into it, on every transport: the zeroing pass was about a tenth of the server's CPU
+  time per 1 MiB read. `fill()` still hands its closure a zeroed buffer
 * Add `ReplyData::fill()`, which lets `read()` write its data straight into the reply buffer.
   Over io_uring that is the ring entry itself, saving the copy from the filesystem's buffer;
   over `/dev/fuse` it behaves like `data()`
