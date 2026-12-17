@@ -12,6 +12,7 @@
 #   async-dio  async_zc_passthrough --zero-copy --direct-io (FOPEN_DIRECT_IO and parallel
 #              direct writes on O_DIRECT opens, as bench_fs --cached)
 #   sync-dio   zc_passthrough --zero-copy --direct-io
+# ARM@TAG runs the arm on the binary EXAMPLE-TAG beside the example (a build of another commit).
 # Rows (ROWS): rw:bs:jobs, e.g. read:128k:1. REPS (5), SECS (5 s per run), PERF (a directory
 # under /var/out: after the measured runs, per arm and row one run under perf stat of the
 # server's context switches, wakeups and system calls, and one under a system-wide perf record).
@@ -39,19 +40,23 @@ pids=
 for arm in $arms; do
   mnt=/tmp/m-$arm
   mkdir -p "$mnt"
-  case $arm in
-    bench) set -- "$ex/bench_fs" "$mnt" $common --io-uring --io-uring-zero-copy --cached \
+  # ARM@TAG runs the binary EXAMPLE-TAG beside the example, such as a build of another commit
+  tag=
+  case $arm in *@*) tag=-${arm#*@} ;; esac
+  case ${arm%@*} in
+    bench) set -- "$ex/bench_fs$tag" "$mnt" $common --io-uring --io-uring-zero-copy --cached \
              --backing /tmp/b/d/data ;;
-    sync) set -- "$ex/zc_passthrough" "$mnt" $common --zero-copy --backing /tmp/b/d ;;
-    sync-dio) set -- "$ex/zc_passthrough" "$mnt" $common --zero-copy --direct-io \
+    sync) set -- "$ex/zc_passthrough$tag" "$mnt" $common --zero-copy --backing /tmp/b/d ;;
+    sync-dio) set -- "$ex/zc_passthrough$tag" "$mnt" $common --zero-copy --direct-io \
                 --backing /tmp/b/d ;;
-    async) set -- "$ex/async_zc_passthrough" "$mnt" $common --zero-copy --backing /tmp/b/d ;;
-    async-dio) set -- "$ex/async_zc_passthrough" "$mnt" $common --zero-copy --direct-io \
+    async) set -- "$ex/async_zc_passthrough$tag" "$mnt" $common --zero-copy \
+             --backing /tmp/b/d ;;
+    async-dio) set -- "$ex/async_zc_passthrough$tag" "$mnt" $common --zero-copy --direct-io \
                  --backing /tmp/b/d ;;
     *) echo "unknown arm $arm"; exit 2 ;;
   esac
   RUST_LOG=warn,fuser::session=debug "$@" > "/tmp/log-$arm" 2>&1 &
-  eval "pid_$(echo "$arm" | tr - _)=$!"
+  eval "pid_$(echo "$arm" | tr -- -@ __)=$!"
   pids="$pids $!"
   n=0
   until grep -q " $mnt " /proc/mounts; do
@@ -62,7 +67,7 @@ for arm in $arms; do
   grep -m1 'mode' "/tmp/log-$arm" || true
 done
 
-pid_of() { eval "echo \$pid_$(echo "$1" | tr - _)"; }
+pid_of() { eval "echo \$pid_$(echo "$1" | tr -- -@ __)"; }
 
 # Context switches (voluntary + involuntary) of every thread of $1, and its CPU ticks
 csw() { cat /proc/"$1"/task/*/status | awk '/ctxt_switches/ { n += $2 } END { print n }'; }
@@ -119,7 +124,7 @@ if [ -n "${PERF:-}" ]; then
   for row in $rows; do
     for arm in $arms; do
       pid=$(pid_of "$arm")
-      tag=$arm-$(echo "$row" | tr : -)
+      tag=$(echo "$arm" | tr @ -)-$(echo "$row" | tr : -)
       # Counts of the server's threads alone, then a system-wide profile of another run
       perf stat -e "$events" -p "$pid" -o "$dir/$tag.stat.txt" -- sleep "$secs" &
       rec=$!

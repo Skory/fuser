@@ -548,7 +548,10 @@ mod linux {
                 Mode::empty(),
             )
             .map_err(errno)?;
-            Ok(OpenResponse::new(self.add_file(file), self.open_flags(flags.0)))
+            Ok(OpenResponse::new(
+                self.add_file(file),
+                self.open_flags(flags.0),
+            ))
         }
 
         async fn release(
