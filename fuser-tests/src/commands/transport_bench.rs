@@ -120,6 +120,9 @@ pub(crate) enum Transport {
     /// bench_fs over FUSE-over-io_uring zero-copy queues (--io-uring-zero-copy, Linux 7.3 as
     /// root): reads of the backing file go straight into the reader's pages
     UringZc,
+    /// UringZc with each read's commit linked behind its fixed read: `bench_fs-zc-link`
+    /// beside bench_fs, built with `--cfg fuser_uring_linked_commit` (vm/build.sh)
+    UringZcLink,
     /// libfuse passthrough_hp over io_uring, a payload buffer per ring entry
     LibfuseUring,
     /// libfuse passthrough_hp over io_uring with kernel buffer pools (Linux 7.3+)
@@ -151,6 +154,7 @@ impl Transport {
             Transport::UringEntry => "io_uring entry",
             Transport::UringReg => "io_uring reg",
             Transport::UringZc => "io_uring zc",
+            Transport::UringZcLink => "io_uring zc+link",
             Transport::LibfuseUring => "libfuse io_uring",
             Transport::LibfuseBufpool => "libfuse bufpool",
             Transport::LibfuseZc => "libfuse zc",
@@ -975,6 +979,7 @@ fn host_load_during(samples: &[(u64, HostLoad)], start_ms: u64, end_ms: u64) -> 
 /// How to start the filesystems, apart from the transport.
 struct Servers<'a> {
     bench_fs: &'a Path,
+    bench_fs_zc_link: PathBuf,
     passthrough_hp: PathBuf,
     passthrough_hp_zc: PathBuf,
     backing_direct: bool,
@@ -991,6 +996,7 @@ impl Servers<'_> {
         let exe = match transport {
             Transport::LibfuseZc => self.passthrough_hp_zc.as_path(),
             _ if transport.is_libfuse() => self.passthrough_hp.as_path(),
+            Transport::UringZcLink => self.bench_fs_zc_link.as_path(),
             _ => self.bench_fs,
         };
         let mut command = match self.cpus {
@@ -1047,7 +1053,7 @@ impl Servers<'_> {
             Transport::UringReg => {
                 command.args(["--io-uring", "--io-uring-register-bufpool"]);
             }
-            Transport::UringZc => {
+            Transport::UringZc | Transport::UringZcLink => {
                 command.args(["--io-uring", "--io-uring-zero-copy"]);
             }
             _ => {
@@ -1098,14 +1104,22 @@ impl Mount {
         let log = self.log();
         match self.transport {
             Transport::Dev => Ok(()),
-            Transport::Uring | Transport::UringEntry | Transport::UringReg | Transport::UringZc
+            Transport::Uring
+            | Transport::UringEntry
+            | Transport::UringReg
+            | Transport::UringZc
+            | Transport::UringZcLink
                 if log.contains(FALLBACK) =>
             {
                 bail!("bench_fs fell back to /dev/fuse:\n{log}")
             }
-            Transport::Uring | Transport::UringEntry | Transport::UringReg | Transport::UringZc => {
+            Transport::Uring
+            | Transport::UringEntry
+            | Transport::UringReg
+            | Transport::UringZc
+            | Transport::UringZcLink => {
                 let expected = match self.transport {
-                    Transport::UringZc => "ZeroCopy",
+                    Transport::UringZc | Transport::UringZcLink => "ZeroCopy",
                     Transport::Uring | Transport::UringReg if kernel_has_bufpool()? => "Bufpool",
                     _ => "PerEntry",
                 };
@@ -1252,8 +1266,16 @@ pub(crate) async fn run_transport_bench(args: TransportBenchArgs) -> anyhow::Res
              ordering. Pin both, e.g. --client-cpus 8-15 --server-cpus 16-31 on one node"
         ),
     }
+    let bench_fs_zc_link = bench_fs.with_file_name("bench_fs-zc-link");
+    if transports.contains(&Transport::UringZcLink) && !bench_fs_zc_link.is_file() {
+        bail!(
+            "uring-zc-link needs {}, which vm/build.sh builds",
+            bench_fs_zc_link.display()
+        );
+    }
     let servers = Servers {
         bench_fs: &bench_fs,
+        bench_fs_zc_link,
         passthrough_hp: libfuse_build.join("example/passthrough_hp"),
         passthrough_hp_zc: libfuse_zc_build.join("example/passthrough_hp"),
         backing_direct,

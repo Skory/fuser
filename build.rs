@@ -5,6 +5,8 @@ fn main() {
     );
     // macFUSE's FSKit backend, mounted through its MFMount framework
     println!("cargo::rustc-check-cfg=cfg(fuser_macfuse_fskit)");
+    // Links a zero-copied read's commit behind its fixed read (src/uring/ring.rs)
+    println!("cargo::rustc-check-cfg=cfg(fuser_uring_linked_commit)");
 
     let target_os =
         std::env::var("CARGO_CFG_TARGET_OS").expect("CARGO_CFG_TARGET_OS should be set");

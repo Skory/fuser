@@ -31,6 +31,8 @@ cold_rows="read 1M direct x1,read 1M direct x4,read 1M buffered x1,read 128k dir
 cold_rows="$cold_rows,read 128k buffered x1,read 4k direct x1,randread"
 p9_rows="read 1M direct x1,read 1M direct x4,read 128k direct x1,read 4k direct x1"
 decisive_rows="read 1M direct,write 1M direct,read 1M buffered,randread,stat,pread 4k"
+# P7 (E8): the 128k row decides; 4k (and the QD1 randread the name also matches) and 1M around it
+p7_rows="read 4k direct,read 128k direct,read 1M direct"
 merge_rows="read 1M direct x1,write 1M direct x1,read 4k direct x1,randread,stat (lookup+getattr) x1,pread 4k x1"
 
 # spec RUN: sets fs (tmpfs, ext4 or xfs) and args (transport-bench arguments)
@@ -58,6 +60,9 @@ spec() {
     # The GCP rerun's rows: P1, P2, P5, P6, P8, P10 (1M direct and buffered), P3, P4; the
     # O_DIRECT rows run 5 s each, so the 1M x4 rows move more than ~100 ms of I/O
     decisive-ext4-warm) fs=ext4 args="--suite plan --transports $all7 --backing-cache warm --time-based 5" ;;
+    # P7: zero-copy with each read's commit linked behind its fixed read against plain
+    # zero-copy, O_DIRECT reads, 5 s each
+    p7-ext4-warm) fs=ext4 args="--suite plan --transports uring-zc,uring-zc-link --backing-cache warm --time-based 5" ;;
     *) echo "bench-matrix: unknown run $1" >&2; exit 2 ;;
   esac
   case $1 in
@@ -66,6 +71,7 @@ spec() {
     cross-*-cold) args="$args --workloads \"read \"" ;;
     decisive-*) args="$args --workloads \"$decisive_rows\"" ;;
     merge-check-*) args="$args --workloads \"$merge_rows\"" ;;
+    p7-*) args="$args --workloads \"$p7_rows\"" ;;
   esac
 }
 

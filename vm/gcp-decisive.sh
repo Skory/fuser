@@ -8,12 +8,14 @@
 #
 #   git clone -b uring/e6-bench https://github.com/Skory/fuser && cd fuser
 #   vm/gcp-decisive.sh [OUT]          # OUT: vm/results/e6/gcp-<date>
+#   RUNS=p7-ext4-warm vm/gcp-decisive.sh vm/results/e8/gcp-p7   # P7 only, the linked commit
 #
 # Environment:
 #   CPUSET      host CPUs for the guest's container; by default every CPU that shares no core
 #               with CPU 0 or 1 (lscpu), which stay with the host's other users; empty for all
 #               CPUs; at least 4
 #   REPS        7
+#   RUNS        the bench-matrix.sh runs, "decisive-ext4-warm p9-ext4 meta"
 #   JOBS        cargo jobs, 4
 #   IMAGE       fuser-uring-vm-e6: built and used under its own tag, so another user's
 #               fuser-uring-vm on the same host is left alone
@@ -29,6 +31,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 out=${1:-vm/results/e6/gcp-$(date -u +%Y%m%dT%H%M%SZ)}
 export REPS="${REPS:-7}" IMAGE="${IMAGE:-fuser-uring-vm-e6}"
+runs=${RUNS:-decisive-ext4-warm p9-ext4 meta}
 jobs=${JOBS:-4}
 quiet_load=${QUIET_LOAD:-1.0} quiet_secs=${QUIET_SECS:-60} quiet_wait=${QUIET_WAIT:-1800}
 
@@ -126,7 +129,7 @@ wait_quiet() {
   echo "$(date -u +%H:%M:%SZ) $1: quiet after ${waited}s, load1 $load" >> "$out/quiet.log"
 }
 
-for run in decisive-ext4-warm p9-ext4 meta; do
+for run in $runs; do
   wait_quiet "$run"
   say "run $run"
   vm/bench-matrix.sh "$out" "$run"
@@ -140,11 +143,11 @@ rm -f vm/out/bench-disk.img
   else
     echo "Every run started on a quiet host (quiet.log)."; echo
   fi
-  for run in decisive-ext4-warm p9-ext4; do
+  for run in $runs; do
     [ -s "$out/$run/disk-rate.txt" ] && { echo "$run:"; sed 's/^/- /' "$out/$run/disk-rate.txt"; echo; }
   done
-  python3 vm/results/e6/analyze.py runs "$out"/decisive-ext4-warm "$out"/p9-ext4 "$out"/meta
-  python3 vm/results/e6/analyze.py rss "$out"/meta
+  python3 vm/results/e6/analyze.py runs $(for run in $runs; do echo "$out/$run"; done)
+  case " $runs " in *" meta "*) python3 vm/results/e6/analyze.py rss "$out"/meta ;; esac
 } > "$out/tables.md" 2>&1 || true
 tar -czf "$out.tar.gz" -C "$(dirname "$out")" "$(basename "$out")"
 say "done: $out (tables in $out/tables.md), $out.tar.gz"

@@ -24,7 +24,7 @@ from pathlib import Path
 
 # Columns in the plan's order: dev, uring (PerEntry), pool, pool+reg, zc, libfuse
 ORDER = ["/dev/fuse", "io_uring entry", "io_uring", "io_uring reg", "io_uring zc",
-         "libfuse io_uring", "libfuse bufpool", "libfuse zc"]
+         "io_uring zc+link", "libfuse io_uring", "libfuse bufpool", "libfuse zc"]
 
 
 def load(run_dir):

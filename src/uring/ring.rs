@@ -8,8 +8,9 @@
 //! On a zero-copy queue the kernel puts a reader's pages in the entry's slot of the ring's
 //! fixed-buffer table instead of lending a buffer. A reply then reaches them only through a
 //! `READ_FIXED` on this ring, from a file or from the ring's bounce memfd, and the entry's
-//! COMMIT_AND_FETCH is pushed only after that read's last CQE (`EntryState::Io`): the commit
-//! wakes the reader and releases the pages.
+//! COMMIT_AND_FETCH is pushed only after that read's last CQE (`EntryState::Io`), or linked
+//! behind its first read (`LINKED_COMMIT`), which the kernel issues only once that read
+//! moved every byte: the commit wakes the reader and releases the pages.
 
 use std::fmt;
 use std::fs::File;
@@ -76,6 +77,11 @@ const FIXED_OP: u64 = 1 << 62;
 /// answered with what landed: io_uring punts or polls regular files, pipes and sockets instead
 /// of returning `-EAGAIN`, so reaching this means a source that never makes progress.
 const OP_RETRIES: u32 = 1000;
+/// Whether a zero-copied read's first `READ_FIXED` goes out with its COMMIT_AND_FETCH linked
+/// behind it (`OpPush::Linked`), saving the ring thread a pass per read. A read that moved
+/// every byte has no CQE, so its file stays open until the commit's CQE, the entry's next
+/// request. Off until it is benchmarked: `--cfg fuser_uring_linked_commit` turns it on.
+const LINKED_COMMIT: bool = cfg!(fuser_uring_linked_commit);
 /// Slots of an io_uring fixed-buffer table (`IORING_MAX_REG_BUFFERS`, `io_uring/rsrc.c`).
 pub(crate) const IORING_MAX_REG_BUFFERS: usize = 1 << 14;
 /// How often a setup command answered `-EAGAIN` is retried, 1 ms apart: the kernel says
@@ -262,6 +268,25 @@ impl RingIo {
         self.submit()?;
         // SAFETY: as above.
         unsafe { self.io.submission().push(sqe) }
+            .map_err(|_| io::Error::other("submission queue still full after submit"))
+    }
+
+    /// Pushes a linked pair together, submitting first if there is no room for both: a
+    /// submit between the two would end the chain at the first, and the second would be
+    /// issued without waiting for it. `Err` means neither was pushed.
+    fn push_linked(&mut self, pair: &[squeue::Entry128; 2]) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(captured) = &mut self.hooks.captured {
+            captured.extend(pair.iter().map(|sqe| test::sqe_bytes(sqe.clone())));
+            return Ok(());
+        }
+        // SAFETY: as in `push_or_submit`.
+        if unsafe { self.io.submission().push_multiple(pair) }.is_ok() {
+            return Ok(());
+        }
+        self.submit()?;
+        // SAFETY: as above.
+        unsafe { self.io.submission().push_multiple(pair) }
             .map_err(|_| io::Error::other("submission queue still full after submit"))
     }
 }
@@ -485,13 +510,12 @@ enum EntryState {
     Committing,
     /// Buffers written, `idx` is in `live.pending`, awaiting the ring thread's push.
     Pending { commit_id: u64 },
-    /// A fixed operation on a zero-copied request's pages, counted in `in_kernel`: queued in
-    /// `live.pending` for the ring thread to push, or pushed and awaiting its CQE. The commit,
-    /// or for a bounced WRITE the dispatch, follows the last CQE.
+    /// A fixed operation on a zero-copied request's pages, counted in `in_kernel`. The commit,
+    /// or for a bounced WRITE the dispatch, follows the last CQE, unless the commit is linked.
     Io {
         commit_id: u64,
         op: FixedOp,
-        pushed: bool,
+        push: OpPush,
     },
     /// Not in the kernel and not coming back: before REGISTER, after ENOTCONN, a fatal
     /// error, or ring exit.
@@ -509,6 +533,21 @@ impl EntryState {
                 | Self::Committing
         )
     }
+}
+
+/// How far the SQE of an entry's fixed operation has got.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpPush {
+    /// Queued in `live.pending` for the ring thread to push.
+    Queued,
+    /// Pushed, its CQE awaited.
+    Pushed,
+    /// A read pushed with the entry's COMMIT_AND_FETCH linked behind it, the reply header
+    /// already naming every byte. A read that moves them all posts no CQE
+    /// (`IOSQE_CQE_SKIP_SUCCESS`), so the commit's CQE comes next; one that fails or comes back
+    /// short posts its CQE, and the kernel drops the commit unissued and without a CQE
+    /// (`REQ_F_SKIP_LINK_CQES`).
+    Linked,
 }
 
 /// A fixed-buffer operation on a zero-copied request's pages, `len` bytes of which `done`
@@ -1560,6 +1599,15 @@ impl Ring {
         self.live.lock().abandon = true;
     }
 
+    /// Whether a zero-copied read goes out with its commit linked behind it.
+    fn links_commit(&self) -> bool {
+        #[cfg(test)]
+        if let Some(linked) = *self.hooks.linked_commit.lock() {
+            return linked;
+        }
+        LINKED_COMMIT
+    }
+
     /// Slot `queues + idx` of the ring's buffer table, after the pools' slots, where the
     /// kernel registers the pages of entry `idx`'s zero-copied requests. Below the table size,
     /// which `RingSet::new` checked.
@@ -2056,13 +2104,25 @@ impl Ring {
                 EntryState::Io {
                     commit_id,
                     op,
-                    pushed: pushed @ false,
+                    push: push @ OpPush::Queued,
                 } => {
-                    let commit_id = *commit_id;
+                    let (commit_id, len) = (*commit_id, op.len);
+                    let linked = self.links_commit() && !op.writes();
                     let sqe = self.op_sqe(e, op);
-                    *pushed = true;
+                    *push = if linked {
+                        OpPush::Linked
+                    } else {
+                        OpPush::Pushed
+                    };
                     drop(state);
-                    return self.push_op(io, e, commit_id, sqe);
+                    let commit = linked.then(|| {
+                        // SAFETY: the entry is `Io` and its read is not in flight yet, so the
+                        // ring thread is its only writer; a read that falls short is answered
+                        // again by `answer_op` before any commit reads this.
+                        unsafe { e.write_header(success_header(commit_id, len).as_bytes(), len) };
+                        self.commit_sqe(e, commit_id)
+                    });
+                    return self.push_op(io, e, commit_id, sqe, commit);
                 }
                 other => panic!(
                     "io_uring: entry {idx} queued in pending is {other:?}; every queued index is \
@@ -2088,23 +2148,40 @@ impl Ring {
         Ok(())
     }
 
-    /// Pushes a fixed operation of entry `e`, which is `Io` and marked pushed. One that cannot
-    /// be pushed is answered with what moved so far, or `EIO`.
+    /// Pushes a fixed operation of entry `e`, which is `Io` and marked pushed, with `commit`
+    /// linked behind it when it is `OpPush::Linked`. One that cannot be pushed is answered with
+    /// what moved so far, or `EIO`.
     fn push_op(
         &self,
         io: &mut RingIo,
         e: &RingEntry,
         commit_id: u64,
         sqe: io::Result<squeue::Entry128>,
+        commit: Option<squeue::Entry128>,
     ) -> io::Result<()> {
+        let linked = commit.is_some();
+        let sqe = if linked {
+            sqe.map(|sqe| sqe.flags(squeue::Flags::IO_LINK | squeue::Flags::SKIP_SUCCESS))
+        } else {
+            sqe
+        };
         #[cfg(test)]
         if let Ok(sqe) = &sqe {
             self.hooks.op_sqes.lock().push(test::sqe_bytes(sqe.clone()));
         }
-        let err = match sqe.and_then(|sqe| io.push_or_submit(&sqe)) {
+        let pushed = sqe.and_then(|sqe| match commit {
+            Some(commit) => io.push_linked(&[sqe, commit]),
+            None => io.push_or_submit(&sqe),
+        });
+        let err = match pushed {
             Ok(()) => {
                 #[cfg(test)]
-                self.hooks.event(e.idx, test::Event::OpPushed);
+                {
+                    self.hooks.event(e.idx, test::Event::OpPushed);
+                    if linked {
+                        self.hooks.flushed(e.idx);
+                    }
+                }
                 return Ok(());
             }
             Err(err) if is_ring_failure(&err) => return Err(err),
@@ -2140,7 +2217,7 @@ impl Ring {
             let EntryState::Io {
                 commit_id,
                 op,
-                pushed: true,
+                push: push @ (OpPush::Pushed | OpPush::Linked),
             } = &mut *state
             else {
                 error!(
@@ -2150,6 +2227,16 @@ impl Ring {
                 return Ok(());
             };
             let commit_id = *commit_id;
+            // A linked read has a CQE only when it fell short or failed, and the kernel then
+            // dropped its commit: it carries on as an unlinked one
+            if *push == OpPush::Linked {
+                debug!(
+                    "io_uring: linked read for unique {commit_id} returned {res} of {}; its \
+                     commit was dropped",
+                    op.len
+                );
+            }
+            *push = OpPush::Pushed;
             let reply = |outcome| OpStep::Reply { commit_id, outcome };
             let step = match res {
                 n if n > 0 => {
@@ -2225,7 +2312,7 @@ impl Ring {
                     EntryState::Io { commit_id, .. } => *commit_id,
                     _ => return Ok(()),
                 };
-                self.push_op(io, e, commit_id, Ok(sqe))
+                self.push_op(io, e, commit_id, Ok(sqe), None)
             }
             OpStep::Reply { commit_id, outcome } => {
                 self.answer_op(e, commit_id, &then, outcome);
@@ -2340,11 +2427,25 @@ impl Ring {
         self.finish_dispatch(e, commit_id, payload);
     }
 
-    /// The command an `InKernel` entry has pending: `Some(0)` for REGISTER, else the
-    /// commit id; `None` when the entry is not in the kernel, so its CQE is not ours to count.
+    /// The command an `InKernel` entry, or one whose commit is linked behind its read, has
+    /// pending: `Some(0)` for REGISTER, else the commit id; `None` when the entry is not in the
+    /// kernel, so its CQE is not ours to count.
     fn last_command(e: &RingEntry) -> Option<u64> {
-        match *e.state.lock() {
+        let mut state = e.state.lock();
+        match *state {
             EntryState::InKernel { last } => Some(last),
+            // The linked commit's CQE: its read moved every byte, since one that did not
+            // posted its own CQE first and took the commit with it. Its file closes here
+            EntryState::Io {
+                commit_id,
+                push: OpPush::Linked,
+                ..
+            } => {
+                let read = std::mem::replace(&mut *state, EntryState::InKernel { last: commit_id });
+                drop(state);
+                drop(read);
+                Some(commit_id)
+            }
             ref other => {
                 error!(
                     "io_uring: CQE for qid {} entry {} which is {other:?}, not in the kernel",
@@ -2388,7 +2489,7 @@ impl Ring {
         let io = EntryState::Io {
             commit_id,
             op,
-            pushed: false,
+            push: OpPush::Queued,
         };
         self.queue(e, commit_id, io);
     }
@@ -2804,6 +2905,8 @@ pub(crate) mod test {
         pub(super) events: Mutex<Vec<(u32, Event)>>,
         /// Every fixed-read SQE pushed, as bytes.
         pub(super) op_sqes: Mutex<Vec<[u8; 128]>>,
+        /// Overrides `LINKED_COMMIT` when set.
+        pub(super) linked_commit: Mutex<Option<bool>>,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2927,8 +3030,18 @@ pub(crate) mod test {
             EntryState::Dispatched { .. } => "Dispatched",
             EntryState::Committing => "Committing",
             EntryState::Pending { .. } => "Pending",
-            EntryState::Io { pushed: false, .. } => "IoQueued",
-            EntryState::Io { pushed: true, .. } => "Io",
+            EntryState::Io {
+                push: OpPush::Queued,
+                ..
+            } => "IoQueued",
+            EntryState::Io {
+                push: OpPush::Pushed,
+                ..
+            } => "Io",
+            EntryState::Io {
+                push: OpPush::Linked,
+                ..
+            } => "IoLinked",
             EntryState::Dead => "Dead",
         }
     }
@@ -5318,6 +5431,8 @@ pub(crate) mod test {
             zero_copy: true,
         });
         ring.ring_thread.set(thread::current().id()).ok();
+        // Unlinked unless a test links them, whatever the build's `LINKED_COMMIT`
+        *ring.hooks.linked_commit.lock() = Some(false);
         let bounce = Bounce::new(ring.entries.len(), ring.buf_size()).unwrap();
         ring.zero_copy
             .set(ZeroCopyRing {
@@ -5346,7 +5461,7 @@ pub(crate) mod test {
         match &*e.state.lock() {
             EntryState::Io {
                 op: read,
-                pushed: false,
+                push: OpPush::Queued,
                 ..
             } => Some((format!("{:?}", read.file), read.offset, read.len)),
             _ => None,
@@ -5568,7 +5683,7 @@ pub(crate) mod test {
                     retries: 0,
                     then: Then::ReadReply,
                 },
-                pushed: true,
+                push: OpPush::Pushed,
             };
         };
         let last_sqe = || *ring.hooks.op_sqes.lock().last().expect("a read was pushed");
@@ -5750,7 +5865,7 @@ pub(crate) mod test {
                     retries: 0,
                     then,
                 },
-                pushed: true,
+                push: OpPush::Pushed,
             };
         };
         let last_sqe = || {
@@ -6182,6 +6297,105 @@ pub(crate) mod test {
             ]
         );
 
+        let (outcome, io) = served.finish();
+        outcome.unwrap();
+        drop(io);
+        drop(stand_in);
+    }
+
+    /// With the commit linked behind the read: a read that moves every byte posts no CQE and
+    /// the commit, naming them all, goes out with it; one that comes back short at the end of
+    /// the file, or fails, posts its CQE, its commit is dropped without one, and the read is
+    /// answered unlinked with the short count or the errno. Real READ_FIXEDs into a stand-in
+    /// for the reader's pages, the commits refused by a non-FUSE device
+    #[test]
+    fn linked_commit_follows_only_a_full_read() {
+        const PAGES: usize = 64 << 10;
+        let Some(mut io) = try_ring_io(8, 16) else {
+            return;
+        };
+        let ring = zero_copy_ring(1, 1, 1, PAGES);
+        *ring.hooks.linked_commit.lock() = Some(true);
+        ring.register_buffer_table(&mut io, None, true).unwrap();
+        let stand_in = StandIn::new(&mut io, &ring, 0, PAGES);
+        let pages = stand_in.pages.as_ptr() as usize;
+        let served = Served::start(io, ring, true);
+        let ring = &served.ring;
+        let content: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let mut file = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut file, &content).unwrap();
+        let file = Arc::new(file);
+        let mut unique = 100;
+        // Replies with `read_from(file, offset, len)` and returns the bytes the reader got, the
+        // reply's count and errno, and the entry's events; `commits` is how many commits go out
+        let mut read = |file: Box<dyn AsFd + Send>, offset: u64, len: u32, commits: usize| {
+            unique += 1;
+            ring.hooks.events.lock().clear();
+            // SAFETY: no fixed read is in flight between two replies.
+            unsafe { ptr::write_bytes(pages as *mut u8, 0xEE, PAGES) };
+            let commit = zero_copy_dispatched(ring, 0, unique, PAGES as u32);
+            thread::spawn(move || commit.read_from(file, offset, len).unwrap())
+                .join()
+                .unwrap();
+            for _ in 0..commits {
+                let idx = served.flushed.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert_eq!(idx, 0);
+            }
+            served.wait_retired(0);
+            let bytes = header_bytes(&ring.entries[0]);
+            assert_eq!(u64_at(&bytes, 8), unique);
+            let n = u32_at(&bytes, PAYLOAD_SZ_OFFSET);
+            assert_eq!(u32_at(&bytes, 0), 16 + n);
+            let read_sqe = ring.hooks.op_sqes.lock()[0];
+            let link = (squeue::Flags::IO_LINK | squeue::Flags::SKIP_SUCCESS).bits();
+            assert_eq!(read_sqe[1], link, "the first read carries the link");
+            let got = bytes_at(pages, n as usize);
+            ring.hooks.op_sqes.lock().clear();
+            (got, n, u32_at(&bytes, 4) as i32, events(ring, 0))
+        };
+
+        // Every byte: no read CQE, the linked commit is the entry's next
+        let (got, n, err, events) = read(Box::new(Arc::clone(&file)), 1000, 50_000, 1);
+        assert_eq!((n, err), (50_000, 0));
+        assert_eq!(got, content[1000..51_000]);
+        assert_eq!(events, [Event::OpPushed, Event::CommitPushed]);
+
+        // Across the end of the file: the short read breaks the link, the rest finds the end,
+        // and the commit that follows names the 100 bytes there were
+        let (got, n, err, events) = read(Box::new(Arc::clone(&file)), 199_900, 4096, 2);
+        assert_eq!((n, err), (100, 0));
+        assert_eq!(got, content[199_900..]);
+        assert_eq!(
+            events,
+            [
+                Event::OpPushed,
+                Event::CommitPushed,
+                Event::OpDone(100),
+                Event::OpPushed,
+                Event::OpDone(0),
+                Event::CommitPushed
+            ]
+        );
+
+        // A read that fails: its errno, not the count the linked commit named
+        let wronly = File::options()
+            .write(true)
+            .open(format!("/proc/self/fd/{}", file.as_raw_fd()))
+            .unwrap();
+        let (_, n, err, events) = read(Box::new(wronly), 0, 10, 2);
+        assert_eq!((n, err), (0, -libc::EBADF));
+        assert_eq!(
+            events,
+            [
+                Event::OpPushed,
+                Event::CommitPushed,
+                Event::OpDone(-libc::EBADF),
+                Event::CommitPushed
+            ]
+        );
+
+        // No dropped commit left a CQE behind
+        assert_eq!(ring.hooks.ignored.load(Ordering::Relaxed), 0);
         let (outcome, io) = served.finish();
         outcome.unwrap();
         drop(io);
