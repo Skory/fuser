@@ -23,11 +23,13 @@ for arm in bench_fs bench_fs-zc-link; do
     i=$((i + 1)); [ $i -lt 100 ] || { cat "$w/$arm.log"; exit 1; }
     sleep 0.1
   done
-  grep -q "io_uring mode ZeroCopy" "$w/$arm.log" || { echo "$arm: not ZeroCopy"; cat "$w/$arm.log"; exit 1; }
+  grep -q "io_uring: mode ZeroCopy" "$w/$arm.log" || { echo "$arm: not ZeroCopy"; cat "$w/$arm.log"; exit 1; }
+  # bpftrace -c splits its command on single spaces, so the reader is a script
+  printf '#!/bin/sh\nexec fio --name=r --filename=%s --readonly --rw=read --bs=128k --direct=1 --ioengine=sync --size=512M --output-format=terse --terse-version=3 --output=%s\n' \
+    "$w/m/data" "$w/$arm.fio" > "$w/fio.sh"
+  chmod +x "$w/fio.sh"
   bpftrace -q -e "tracepoint:syscalls:sys_enter_io_uring_enter /pid == $pid/ { @enters = count(); }" \
-    -c "/usr/bin/fio --name=r --filename=$w/m/data --readonly --rw=read --bs=128k --direct=1 \
-      --ioengine=sync --size=512M --output-format=terse --terse-version=3 --output=$w/$arm.fio" \
-    > "$w/$arm.bt"
+    -c "/bin/sh $w/fio.sh" > "$w/$arm.bt"
   umount "$w/m"
   wait $pid
   # terse v3: field 6 is the KiB read
