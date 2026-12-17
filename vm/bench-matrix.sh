@@ -10,7 +10,7 @@
 # DISK_GIB GiB, created sparse and, on btrfs, NOCOW) as ext4 or xfs in the guest, which sees it
 # as /dev/vda with the host page cache bypassed. Environment: REPS (5), CPUSET, MEM (5G),
 # VM_CACHE, VM_LOCK (a file to flock around each guest; ../vm.lock next to the worktree if it
-# exists), DISK, DISK_GIB (3).
+# exists), DISK, DISK_GIB (3), IMAGE (the image tag every guest runs; meta.txt records its layers).
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 out=$1; shift
@@ -78,7 +78,8 @@ for run in $runs; do spec "$run"; done
 if [ ! -f "$root/$disk" ]; then
   touch "$root/$disk"
   chattr +C "$root/$disk" 2>/dev/null || true
-  truncate -s "${DISK_GIB:-3}G" "$root/$disk"
+  # Allocated, not sparse: a read of a hole never reaches the host's device
+  fallocate -l "${DISK_GIB:-3}G" "$root/$disk" 2>/dev/null || truncate -s "${DISK_GIB:-3}G" "$root/$disk"
 fi
 
 for run in $runs; do
