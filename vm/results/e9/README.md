@@ -123,3 +123,20 @@ The guest's dmesg showed lockdep on. The pinned config has `KASAN`, `KASAN_GENER
   - F5, F6, F9: one payload-size function, no `as` casts in the budget, boundary asserts.
   - These came after the VM runs above, which ran at the merge, before them. F1 and F4 change no
     path that a passing VM test takes, except the text that `memlock_refusal` now requires.
+
+## Master merge 39357266 (E13, E13b, E15, E12b, E12c, E14, E14b, E6e, E6d, E6f)
+
+- COPY_FILE_RANGE_64 (opcode 53) is now known to fuser, and is in the out-arguments arm of the
+  exhaustive match. Only 48 and 49 of the 7.3 list are unknown.
+- The two test-module `detach` helpers are now one, master's. The tokio abort test uses it
+  rather than `umount2`, as the two other abort tests do.
+- `assert_unanswered` keeps its EINTR fix for its remaining callers. E13 moved
+  `a_flush_is_not_interrupted` off it.
+- Host gates at the merge pass:
+  - fmt, clippy `-D warnings` (workspace with io-uring, all features, default, fuser-tests) and
+    rustdoc;
+  - lib tests: 470 default, 646 with io-uring, 656 with io-uring and tokio;
+  - fuser-tests: 7.
+- cargo-mutants on the pin budget and `after_registration`: 21 caught, 0 missed, 3 unviable.
+- The VM runs (`make vm_test` on v7.3.9 and 7.3.9-debug) are left to the verifier, off the
+  preemptible host.
