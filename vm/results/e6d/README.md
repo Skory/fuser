@@ -51,8 +51,11 @@ choice is between two ways to move pages the session already holds. Both move th
 
 - **direct**: READ_FIXED or WRITE_FIXED between the pages and the file, as zc does;
 - **pipe**: the same fixed operation between the pages and a per-entry pipe, which io_uring
-  always completes inline, then `splice` between the pipe and the file in the serving thread,
-  as a copied request's `pread` or `pwrite` runs.
+  always completes inline, and a `splice` between the pipe and the file. A read's splice runs
+  in the thread that replies with `read_from` (after a refused probe, on the ring's thread); a
+  write's runs on the ring's thread, in `op_done`, once its fixed write into the pipe is done.
+  So a write whose splice blocks (ext4 throttling dirty pages, say) holds the ring's other
+  queues meanwhile. That is inferred from the code, not measured.
 
 | request | route |
 |---|---|
@@ -61,11 +64,20 @@ choice is between two ways to move pages the session already holds. Both move th
 | buffered WRITE, another direct one to the file in flight | pipe |
 | buffered WRITE where io_uring punts (ext4, tmpfs), below 256 KiB | pipe |
 | the same, 256 KiB and over | learned per filesystem: the route whose writes have cost less lately, measured from one decision to the next (what the writer sees), the other route one decision in 8 |
-| WRITE to an O_DIRECT file, or where buffered writes are inline | direct |
+| WRITE to an O_DIRECT or O_APPEND file (`splice` refuses O_APPEND), or where buffered writes are inline | direct |
 
-Every entry's pipe is made at setup (`max_write` plus a page; past `pipe-max-size` that needs
-`CAP_SYS_RESOURCE`, which zero-copy's `CAP_SYS_ADMIN` usually comes with). An entry without
-one keeps the direct route. A splice the file refuses falls back to the direct write.
+Every entry's pipe is made at setup, sized for the largest request plus a page: `max_write`, or
+`fs.fuse.max_pages_limit` pages (1 MiB by default) where that is less. Past `pipe-max-size`
+that needs `CAP_SYS_RESOURCE`, which zero-copy's `CAP_SYS_ADMIN` usually comes with. The pipes
+take two descriptors per entry, `2 x possible CPUs x depth` (64 at 4 CPUs and depth 8, 2048 at
+128 CPUs), capped at a quarter of the soft `RLIMIT_NOFILE`. An entry without one keeps the
+direct route, and the session logs the first. A splice the file refuses falls back to the
+direct route: the write's, and the read's, whose descriptor then reads direct.
+
+The filesystem probe reads one byte with `RWF_NOWAIT`. A write-only descriptor is probed
+through a read-only reopen (`/proc/self/fd`). Where even that is refused the filesystem stays
+unknown and uncached, and its writes are taken to punt (the pipe below 256 KiB), the cheaper
+mistake.
 
 The fourth version's learner counts the time from one decision to the next. The third timed
 each operation, and by that a punted write looks cheap (`crossover-op-times.log`: 180 ns/KiB
@@ -223,6 +235,58 @@ touches, 5 repetitions (`runs-merged/`), match the runs before it:
 | read 1M direct x1 (MB/s) | 6468 | 1.096e+04 | 1.096e+04 | 1.01 (3/5) | 1.60 (5/5, disjoint) | 1.61 (5/5, disjoint) |
 | read 1M direct x4 (MB/s) | 1.627e+04 | 2.619e+04 | 2.753e+04 | 1.00 (2/5) | 1.74 (5/5, disjoint) | 1.57 (5/5, disjoint) |
 | randread 4k direct QD1 (ops/s) | 1.38e+05 | 1.276e+05 | 1.281e+05 | 1.00 (2/5) | 0.93 (0/5, disjoint) | 0.96 (0/5) |
+
+## verify-E6d fix round
+
+verify-E6d (NEEDS-FIX at a09609d) found two correctness bugs, tests that asserted nothing, and
+two surviving mutants. The fixes are in 7a6abd9, after a merge of fork master d4e7397 (E6c,
+E10, E11) in 6f3c6cb.
+
+| finding | fix | test |
+|---|---|---|
+| A write-only descriptor poisons its filesystem's verdict. The probe's `RWF_NOWAIT` read got `EBADF` on `O_WRONLY`, read as "inline" and cached per `st_dev` | The probe reads a read-only reopen (`/proc/self/fd/N`). Where that is refused the filesystem stays unknown and uncached, and its writes are taken to punt | `verify_probe_ignores_the_access_mode` (verify's), `an_unreadable_file_leaves_its_filesystem_unknown` |
+| A pipe-route read whose splice is refused (procfs: `EINVAL`) was answered with that errno, in `read_from` and after a refused probe | It reads direct (`OpFile::File`), and the descriptor's verdict becomes `Direct`, as `splice_out` does for writes | `verify_unspliceable_refused_read_still_reads` (verify's, extended to the re-pushed plain `READ_FIXED` and the verdict), `an_unspliceable_pipe_read_reads_direct` |
+| `large_punted_writes_learn_the_crossover` always skipped; `the_read_probe_matches_preadv2` asserted nothing (`File::create` is write-only) | The first sets its filesystem to punt; the second opens read-write and asserts the probe equals `preadv2` either way | themselves |
+| M9: `answer_op` never empties the pipe | (the code was right) | `an_early_end_empties_the_pipe`, an error and an end of file mid-read |
+| M12: a partial `fill_from` becomes an error | (the code was right) | `a_full_pipe_ends_a_fill_with_what_it_took` |
+| Pipes sized from `max_write`: 32 MiB of slots each at 16 MiB; the no-pipe warning once per entry; the descriptors undocumented | Sized from the largest request (`fs.fuse.max_pages_limit` pages, or `max_write` if less); logged once per session; capped at a quarter of the soft `RLIMIT_NOFILE` and documented | `entry_pipes_hold_the_largest_request`, `entry_pipes_stay_within_their_share_of_descriptors` |
+| `O_APPEND`: every write paid a failed splice | Cached as direct, with `O_DIRECT` | `append_and_direct_files_write_direct` |
+| The README said the splices run in the serving thread | Corrected above: a write's runs on the ring's thread | |
+| `u8` verdict with 0 as a sentinel; nested `Option<Result<..>>`; `as` casts | `Verdict`, `Probed`, `SplicedOut`; conversions | |
+
+Each new test was run against its fix removed (or the mutant applied) and fails then. Mutants
+that stay, all speed-only:
+- **M5:** the descriptor cache is never revalidated.
+- **M6:** the cache is keyed wrong (one slot).
+- **M7:** contention is keyed by `st_dev` only.
+- **M8:** the filesystem cache is keyed by a constant.
+- **M13:** an `EAGAIN` probe is not retried. This one is equivalent: `op_done`'s own
+  `EAGAIN` retry pushes the same plain read.
+
+### New rows
+
+5 repetitions, interleaved, Linux 7.3.9 guest on beast (`runs-fixround/`), after the fixes:
+
+| workload | io_uring | io_uring zc | io_uring zc adaptive | adaptive / zc | adaptive / copy | zc / copy |
+|---|---|---|---|---|---|---|
+| tmpfs read 4k direct x1 (MB/s) | 596.2 | 51 | 548.7 | 11.13 (5/5, disjoint) | 0.92 (0/5) | 0.09 (0/5, disjoint) |
+| xfs read 1M direct x1 (MB/s) | 6066 | 11670 | 11180 | 0.99 (1/5) | 1.82 (5/5, disjoint) | 1.82 (5/5, disjoint) |
+
+Finding 1, measured (`runs-fixround/wronly.log`, `vm/guest/zc_wronly_ab.sh`): 4 KiB `O_DIRECT`
+writes (fio psync, 64 MiB) to a tmpfs-backed `zc_passthrough` with the adaptive routes, release
+builds, 5 reps in rotating order:
+
+| arm | MB/s, median (min-max) |
+|---|---|
+| before the fix (6f3c6cb), first write through `dd of=` (write-only) | 30.6 (24.8-34.0) |
+| after (7a6abd9), first write through `dd of=` | 240.6 (219.9-252.0) |
+| after, no write-only first write | 237.9 (167.1-245.2) |
+| zero-copy without the adaptive routes | 30.6 (23.0-31.8) |
+
+After against before: 8.10x (5/5, 7.19-9.70). After the write-only first write against without
+it: 1.03 (4/5). Before the fix, the poisoned verdict put adaptive where plain zero-copy is.
+
+`vm_test` at 7a6abd9 passes on 7.3.9, 20 of 20 steps (`vm-test-fixround-739.log`).
 
 ## Tests
 
