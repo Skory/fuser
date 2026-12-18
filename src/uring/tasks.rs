@@ -33,6 +33,11 @@ pub(crate) trait RingTask: Future<Output = ()> + Send {
 
 pub(crate) type Task = Pin<Box<dyn RingTask>>;
 
+/// Names a task of a ring thread. Never reused, so a wake that comes after its task ended
+/// finds nothing
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct TaskId(u64);
+
 thread_local! {
     /// The tasks of the ring that this thread serves; `None` on any other thread
     static TASKS: RefCell<Option<Tasks>> = const { RefCell::new(None) };
@@ -40,8 +45,7 @@ thread_local! {
 
 struct Tasks {
     ring: Weak<Ring>,
-    /// By id. An id is never reused, so a wake that comes after its task ended finds nothing
-    tasks: HashMap<u64, Entry>,
+    tasks: HashMap<TaskId, Entry>,
     next_id: u64,
 }
 
@@ -54,7 +58,7 @@ struct Entry {
 /// Wakes one task of a ring. It holds the ring weakly: a task's future may keep its waker, and
 /// the ring holds the task
 struct TaskWaker {
-    id: u64,
+    id: TaskId,
     ring: Weak<Ring>,
     /// Whether the id is in the ring's woken list, where it goes once per poll of the task
     queued: AtomicBool,
@@ -87,7 +91,7 @@ pub(crate) fn spawn(task: Task) -> Result<(), Task> {
         let Some(tasks) = tasks.as_mut() else {
             return Err(task);
         };
-        let id = tasks.next_id;
+        let id = TaskId(tasks.next_id);
         tasks.next_id += 1;
         let wake = Arc::new(TaskWaker {
             id,

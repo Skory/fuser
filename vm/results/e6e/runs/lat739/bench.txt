@@ -1,0 +1,123 @@
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+workload (rate)                                 io_uring                io_uring reg             libfuse bufpool
+read 4k direct x1                     296 (276-343) MB/s          349 (251-418) MB/s          330 (283-361) MB/s
+read 1M direct x1                  5369 (4083-5506) MB/s       5622 (3948-5836) MB/s       5506 (3544-6316) MB/s
+read 1M buffered x1                  2289 (59-2550) MB/s         2329 (59-2732) MB/s         2503 (60-3121) MB/s
+median (min-max) of 5 runs
+
+workload (server CPU)                           io_uring                io_uring reg             libfuse bufpool
+read 4k direct x1              2.220 (1.940-2.410) s/GiB   1.920 (1.590-2.600) s/GiB   1.940 (1.780-2.270) s/GiB
+read 1M direct x1              0.170 (0.160-0.230) s/GiB   0.150 (0.150-0.240) s/GiB   0.160 (0.140-0.260) s/GiB
+read 1M buffered x1            0.190 (0.170-0.427) s/GiB   0.170 (0.160-0.278) s/GiB   0.170 (0.140-0.370) s/GiB
+median (min-max) of 5 runs
+
+workload (server RSS after)                     io_uring                io_uring reg             libfuse bufpool
+read 4k direct x1                      9.7 (1.7-9.7) MiB        34.2 (34.2-34.2) MiB        33.1 (33.1-33.2) MiB
+read 1M direct x1                      9.7 (4.7-9.7) MiB        34.2 (34.2-34.2) MiB        33.1 (33.1-33.1) MiB
+read 1M buffered x1                    9.7 (6.7-9.7) MiB        34.2 (34.2-34.2) MiB        33.1 (33.1-33.1) MiB
+median (min-max) of 5 runs
+
+workload (server anon RSS after)                    io_uring                io_uring reg             libfuse bufpool
+read 4k direct x1                      8.5 (0.6-8.5) MiB        32.5 (32.5-32.5) MiB        32.5 (32.5-32.5) MiB
+read 1M direct x1                      8.5 (3.5-8.5) MiB        32.5 (32.5-32.5) MiB        32.5 (32.5-32.5) MiB
+read 1M buffered x1                    8.5 (5.5-8.5) MiB        32.5 (32.5-32.5) MiB        32.5 (32.5-32.5) MiB
+median (min-max) of 5 runs
+
+load per repetition, mean (max) over its runs: guest busy % and steal % of all vCPUs during each run, guest load1 at each run's start; host busy % of all CPUs and 'other', host busy minus this VM's container
+ rep   seconds      guest busy     guest steal   guest load1    host load1       host busy      host other
+   1       101     16.6 (23.2)       2.4 (5.7)     0.9 (1.1)   20.1 (22.0)     44.4 (73.4)     41.7 (72.2)
+   2        59     11.2 (20.0)       0.3 (0.9)     1.2 (1.4)   12.8 (16.7)      7.0 (13.3)       5.2 (9.8)
+   3        49      9.5 (14.9)       0.5 (1.0)     1.2 (1.4)    9.3 (10.1)     11.4 (19.4)     10.1 (19.1)
+   4        51      9.8 (15.8)       0.9 (1.6)     1.0 (1.2)     8.2 (8.8)     12.4 (16.2)     10.6 (15.7)
+   5        51      9.5 (15.5)       0.8 (1.5)     0.9 (1.1)    9.3 (11.5)      9.1 (14.2)      7.8 (10.6)
+

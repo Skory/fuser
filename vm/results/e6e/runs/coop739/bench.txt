@@ -1,0 +1,63 @@
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+workload (rate)                                 io_uring             libfuse bufpool                io_uring (B)
+read 4k direct x1                     310 (294-366) MB/s          347 (293-368) MB/s          308 (305-320) MB/s
+read 1M buffered x1                  2223 (65-2474) MB/s          321 (71-3050) MB/s         2081 (66-2251) MB/s
+median (min-max) of 3 runs
+
+workload (server CPU)                           io_uring             libfuse bufpool                io_uring (B)
+read 4k direct x1              2.160 (1.810-2.270) s/GiB   1.870 (1.760-2.190) s/GiB   2.190 (2.110-2.200) s/GiB
+read 1M buffered x1            0.180 (0.170-0.276) s/GiB   0.150 (0.140-0.242) s/GiB   0.180 (0.170-0.346) s/GiB
+median (min-max) of 3 runs
+
+workload (server RSS after)                     io_uring             libfuse bufpool                io_uring (B)
+read 4k direct x1                     3.2 (2.2-10.2) MiB        33.1 (33.1-33.2) MiB          6.2 (2.2-10.2) MiB
+read 1M buffered x1                  10.2 (3.2-10.2) MiB        33.1 (33.1-33.1) MiB         10.2 (6.2-10.2) MiB
+median (min-max) of 3 runs
+
+workload (server anon RSS after)                    io_uring             libfuse bufpool                io_uring (B)
+read 4k direct x1                      1.5 (0.6-8.5) MiB        32.5 (32.5-32.5) MiB           4.5 (0.6-8.5) MiB
+read 1M buffered x1                    8.5 (1.5-8.5) MiB        32.5 (32.5-32.5) MiB           8.5 (4.5-8.5) MiB
+median (min-max) of 3 runs
+
+load per repetition, mean (max) over its runs: guest busy % and steal % of all vCPUs during each run, guest load1 at each run's start; host busy % of all CPUs and 'other', host busy minus this VM's container
+ rep   seconds      guest busy     guest steal   guest load1    host load1       host busy      host other
+   1        80     18.9 (21.2)       0.1 (0.4)     0.8 (1.0)   11.7 (13.0)     16.9 (29.2)     13.5 (25.5)
+   2        37     12.0 (15.2)       0.0 (0.1)     1.2 (1.5)     9.3 (9.5)     14.6 (17.3)     11.2 (13.6)
+   3        34     11.0 (15.5)       0.0 (0.1)     1.5 (1.6)   10.1 (10.3)     17.6 (24.2)     14.9 (20.4)
+

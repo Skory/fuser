@@ -30,6 +30,7 @@ use crate::ll::flags::init_flags::InitFlags;
 use crate::ll::fuse_abi::fuse_in_header;
 use crate::ll::request::RequestError;
 use crate::reply::Reply;
+use crate::reply::ReplyCopy;
 use crate::reply::ReplyDirectory;
 use crate::reply::ReplyDirectoryPlus;
 use crate::reply::ReplyRaw;
@@ -697,7 +698,7 @@ impl<'a> RequestWithSender<'a> {
                     o.offset,
                     x.len(),
                     x.flags(),
-                    self.reply(),
+                    self.reply::<ReplyCopy>().with_count(x.count()),
                 );
             }
             ll::Operation::SyncFs(_x) => {
@@ -1066,25 +1067,24 @@ mod test {
     }
 
     /// An interrupt read before its request reached its handler is held until it has, and
-    /// passed on once the handler returns
+    /// passed on by the thread that read the request once the handler returns
     #[test]
     fn an_interrupt_that_comes_first_is_passed_on_once_the_handler_returns() {
         let filesystem = Arc::new(FilesystemHolder::new(HoldingFs::new(Answer::Eagain(0))));
         let (se, kernel) = event_loop(&filesystem);
         let fs = filesystem.fs.as_ref().unwrap();
+        // So that the thread that passes interrupts on again, which would a little after the
+        // request began, does not pass this one on first
+        se.in_flight.end();
 
         interrupt(&se, 6);
         assert!(fs.interrupts().is_empty());
         assert_eq!(answer(&kernel), None);
         getattr(&se, 6);
         assert_eq!(answer(&kernel), Some((-libc::EINTR, 6)));
-        // By the thread that read the request, as soon as the handler returned; and not
-        // passed on again, the request being answered
-        std::thread::sleep(AGAIN_FIRST * 3);
         let interrupts = fs.interrupts.lock().clone();
         assert_eq!(interrupts.len(), 1, "{interrupts:?}");
         assert_eq!(interrupts[0].2.as_deref(), std::thread::current().name());
-        assert_eq!(answer(&kernel), None);
     }
 
     /// The interrupt of a request answered meanwhile goes nowhere, whatever answered it

@@ -18,6 +18,11 @@
 #   uring   bpftrace of PID's io_uring requests by opcode (4 READ_FIXED, 5 WRITE_FIXED, 46
 #           URING_CMD): submitted, handed to io-wq (punted), and submit-to-completion time;
 #           and the off-CPU time of its io-wq workers (iou-wrk) by kernel stack (LABEL.uring)
+#   fuse    bpftrace of the kernel's FUSE_READs during the run: count, reply sizes, send-to-reply
+#           times, most in flight at once (LABEL.fuse)
+#   kfunc   bpftrace counts of the guest's calls to the kernel functions PROFILE_KFUNCS names
+#           (bpftrace kprobe wildcards, comma separated, as in "*pin_user_pages*,fuse_uring_*"),
+#           and of FUSE_READs, so they read as calls per READ (LABEL.kfunc)
 set -eu
 phase=$1 label=$2 pid=$3
 out=${PROFILE_OUT:-/var/out/profile}
@@ -98,6 +103,40 @@ start_uring() {
   kill -0 "$(cat "$state")" || { echo "profile.sh: bpftrace failed" >&2; exit 1; }
 }
 
+# fuse mode: the kernel's FUSE_READs during the run, whichever mount serves them (one runs at
+# a time): replies' sizes, send-to-reply time, and the most in flight at once
+start_fuse() {
+  bpftrace -q -o "$out/$label.fuse" -e '
+    tracepoint:fuse:fuse_request_send /args.opcode == 15/ {
+      @sent[args.unique] = nsecs; @in_flight = @in_flight + 1;
+      if (@in_flight > @max_in_flight) { @max_in_flight = @in_flight; }
+      @reads = count();
+    }
+    tracepoint:fuse:fuse_request_end /@sent[args.unique]/ {
+      @reply_bytes = hist(args.len - 16);
+      @reply_us = hist((nsecs - @sent[args.unique]) / 1000);
+      @reply_us_sum = sum((nsecs - @sent[args.unique]) / 1000);
+      @in_flight = @in_flight - 1; delete(@sent[args.unique]);
+    }
+    END { clear(@sent); }
+  ' &
+  echo $! > "$state"
+  sleep 3
+  kill -0 "$(cat "$state")" || { echo "profile.sh: bpftrace failed" >&2; exit 1; }
+}
+
+# kfunc mode: how often the kernel calls PROFILE_KFUNCS during the run, against its FUSE_READs
+start_kfunc() {
+  probes=$(echo "${PROFILE_KFUNCS:?kfunc mode needs PROFILE_KFUNCS}" | sed 's/[^,]*/kprobe:&/g')
+  bpftrace -q -o "$out/$label.kfunc" -e "
+    $probes { @calls[func] = count(); }
+    tracepoint:fuse:fuse_request_send /args.opcode == 15/ { @reads = count(); }
+  " &
+  echo $! > "$state"
+  sleep 3
+  kill -0 "$(cat "$state")" || { echo "profile.sh: bpftrace failed" >&2; exit 1; }
+}
+
 case $phase.$mode in
   start.stat)
     perf stat -x, -o "$out/$label.stat" -p "$pid" \
@@ -121,6 +160,8 @@ case $phase.$mode in
   start.bpf) start_bpf ;;
   start.lat) start_lat ;;
   start.uring) start_uring ;;
+  start.fuse) start_fuse ;;
+  start.kfunc) start_kfunc ;;
   stop.record)
     p=$(cat "$state")
     kill $(cat /proc/$p/task/*/children)

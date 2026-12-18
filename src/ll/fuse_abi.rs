@@ -168,6 +168,9 @@ pub(crate) enum fuse_opcode {
     FUSE_SYNCFS = 50,
     FUSE_TMPFILE = 51,
     FUSE_STATX = 52,
+    /// `FUSE_COPY_FILE_RANGE` with a 64-bit count in its reply, `fuse_copy_file_range_out`.
+    /// The kernel sends it first and falls back to `FUSE_COPY_FILE_RANGE` on `ENOSYS`
+    FUSE_COPY_FILE_RANGE_64 = 53,
 
     #[cfg(target_os = "macos")]
     FUSE_SETVOLNAME = 61,
@@ -846,6 +849,13 @@ pub(crate) struct fuse_copy_file_range_in {
     pub(crate) off_out: i64,
     pub(crate) len: u64,
     pub(crate) flags: u64,
+}
+
+/// The reply to `FUSE_COPY_FILE_RANGE_64`
+#[repr(C)]
+#[derive(Debug, IntoBytes, KnownLayout, Immutable, FromBytes)]
+pub(crate) struct fuse_copy_file_range_out {
+    pub(crate) bytes_copied: u64,
 }
 
 /// Size of the `in_out` area of `fuse_uring_req_header`. Since ABI 7.42

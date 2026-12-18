@@ -1,0 +1,219 @@
+kernel=7.3.9-070309-generic cpus=4 possible=0-3
+enable_uring=Y io_uring_disabled=0
+uid=0 memlock=8192 mem=5027508 kB
+backing: ext4 on /dev/vda (3072 MiB, scheduler [none] mq-deadline ), /dev/vda /tmp/bench-disk ext4 rw,relatime 0 0
+disk O_DIRECT 1M sequential read x1: 739 MB/s
+disk O_DIRECT 1M sequential read x4: 794 MB/s
+guest clock minus last host sample: -692 ms (sampled at 1 Hz)
+note: unpinned; on multi-socket hosts the scheduler spreads client and filesystem over the nodes, which makes the numbers noisy and can reverse the ordering. Pin both, e.g. --client-cpus 8-15 --server-cpus 16-31 on one node
+mounting io_uring
+Waiting for mount...
+Running: mount
+Running: mount
+mounting io_uring entry
+Waiting for mount...
+Running: mount
+Running: mount
+mounting io_uring (B)
+Waiting for mount...
+Running: mount
+Running: mount
+mounting io_uring entry (B)
+Waiting for mount...
+Running: mount
+Running: mount
+rep 1/7 read 4k direct x1            io_uring                 662 MB/s
+rep 1/7 read 4k direct x1            io_uring entry           667 MB/s
+rep 1/7 read 4k direct x1            io_uring entry (B)        694 MB/s
+rep 1/7 read 4k direct x1            io_uring (B)             684 MB/s
+rep 1/7 read 128k direct x1          io_uring entry          5804 MB/s
+rep 1/7 read 128k direct x1          io_uring (B)            5932 MB/s
+rep 1/7 read 128k direct x1          io_uring                5711 MB/s
+rep 1/7 read 128k direct x1          io_uring entry (B)       5836 MB/s
+rep 1/7 read 1M direct x1            io_uring (B)            6430 MB/s
+rep 1/7 read 1M direct x1            io_uring entry (B)       6669 MB/s
+rep 1/7 read 1M direct x1            io_uring entry          6508 MB/s
+rep 1/7 read 1M direct x1            io_uring                6839 MB/s
+rep 1/7 read 1M buffered x1          io_uring entry (B)         76 MB/s
+rep 1/7 read 1M buffered x1          io_uring                  72 MB/s
+rep 1/7 read 1M buffered x1          io_uring (B)              69 MB/s
+rep 1/7 read 1M buffered x1          io_uring entry           158 MB/s
+rep 1/7 randread 4k direct QD1       io_uring              145798 ops/s
+rep 1/7 randread 4k direct QD1       io_uring entry        147853 ops/s
+rep 1/7 randread 4k direct QD1       io_uring entry (B)     151005 ops/s
+rep 1/7 randread 4k direct QD1       io_uring (B)          157161 ops/s
+rep 2/7 read 4k direct x1            io_uring entry           641 MB/s
+rep 2/7 read 4k direct x1            io_uring (B)             700 MB/s
+rep 2/7 read 4k direct x1            io_uring                 674 MB/s
+rep 2/7 read 4k direct x1            io_uring entry (B)        697 MB/s
+rep 2/7 read 128k direct x1          io_uring (B)            5867 MB/s
+rep 2/7 read 128k direct x1          io_uring entry (B)       5965 MB/s
+rep 2/7 read 128k direct x1          io_uring entry          5900 MB/s
+rep 2/7 read 128k direct x1          io_uring                5867 MB/s
+rep 2/7 read 1M direct x1            io_uring entry (B)       6839 MB/s
+rep 2/7 read 1M direct x1            io_uring                6883 MB/s
+rep 2/7 read 1M direct x1            io_uring (B)            6753 MB/s
+rep 2/7 read 1M direct x1            io_uring entry          6628 MB/s
+rep 2/7 read 1M buffered x1          io_uring                3077 MB/s
+rep 2/7 read 1M buffered x1          io_uring entry          2983 MB/s
+rep 2/7 read 1M buffered x1          io_uring entry (B)       2003 MB/s
+rep 2/7 read 1M buffered x1          io_uring (B)            1763 MB/s
+rep 2/7 randread 4k direct QD1       io_uring entry        155207 ops/s
+rep 2/7 randread 4k direct QD1       io_uring (B)          158204 ops/s
+rep 2/7 randread 4k direct QD1       io_uring              150831 ops/s
+rep 2/7 randread 4k direct QD1       io_uring entry (B)     155853 ops/s
+rep 3/7 read 4k direct x1            io_uring (B)             670 MB/s
+rep 3/7 read 4k direct x1            io_uring entry (B)        683 MB/s
+rep 3/7 read 4k direct x1            io_uring entry           661 MB/s
+rep 3/7 read 4k direct x1            io_uring                 650 MB/s
+rep 3/7 read 128k direct x1          io_uring entry (B)       5836 MB/s
+rep 3/7 read 128k direct x1          io_uring                5999 MB/s
+rep 3/7 read 128k direct x1          io_uring (B)            5900 MB/s
+rep 3/7 read 128k direct x1          io_uring entry          5900 MB/s
+rep 3/7 read 1M direct x1            io_uring                6547 MB/s
+rep 3/7 read 1M direct x1            io_uring entry          6468 MB/s
+rep 3/7 read 1M direct x1            io_uring entry (B)       6587 MB/s
+rep 3/7 read 1M direct x1            io_uring (B)            6711 MB/s
+rep 3/7 read 1M buffered x1          io_uring entry          3177 MB/s
+rep 3/7 read 1M buffered x1          io_uring (B)            3167 MB/s
+rep 3/7 read 1M buffered x1          io_uring                1457 MB/s
+rep 3/7 read 1M buffered x1          io_uring entry (B)       1517 MB/s
+rep 3/7 randread 4k direct QD1       io_uring (B)           85668 ops/s
+rep 3/7 randread 4k direct QD1       io_uring entry (B)     110376 ops/s
+rep 3/7 randread 4k direct QD1       io_uring entry        124180 ops/s
+rep 3/7 randread 4k direct QD1       io_uring              152232 ops/s
+rep 4/7 read 4k direct x1            io_uring entry (B)        700 MB/s
+rep 4/7 read 4k direct x1            io_uring                 657 MB/s
+rep 4/7 read 4k direct x1            io_uring (B)             659 MB/s
+rep 4/7 read 4k direct x1            io_uring entry           628 MB/s
+rep 4/7 read 128k direct x1          io_uring                3781 MB/s
+rep 4/7 read 128k direct x1          io_uring entry          5773 MB/s
+rep 4/7 read 128k direct x1          io_uring entry (B)       6032 MB/s
+rep 4/7 read 128k direct x1          io_uring (B)            5867 MB/s
+rep 4/7 read 1M direct x1            io_uring entry          6354 MB/s
+rep 4/7 read 1M direct x1            io_uring (B)            5089 MB/s
+rep 4/7 read 1M direct x1            io_uring                6547 MB/s
+rep 4/7 read 1M direct x1            io_uring entry (B)       5651 MB/s
+rep 4/7 read 1M buffered x1          io_uring (B)            1510 MB/s
+rep 4/7 read 1M buffered x1          io_uring entry (B)       2515 MB/s
+rep 4/7 read 1M buffered x1          io_uring entry          2003 MB/s
+rep 4/7 read 1M buffered x1          io_uring                1890 MB/s
+rep 4/7 randread 4k direct QD1       io_uring entry (B)     154657 ops/s
+rep 4/7 randread 4k direct QD1       io_uring              147687 ops/s
+rep 4/7 randread 4k direct QD1       io_uring (B)          152409 ops/s
+rep 4/7 randread 4k direct QD1       io_uring entry        143014 ops/s
+rep 5/7 read 4k direct x1            io_uring                 644 MB/s
+rep 5/7 read 4k direct x1            io_uring entry           663 MB/s
+rep 5/7 read 4k direct x1            io_uring entry (B)        706 MB/s
+rep 5/7 read 4k direct x1            io_uring (B)             706 MB/s
+rep 5/7 read 128k direct x1          io_uring entry          5742 MB/s
+rep 5/7 read 128k direct x1          io_uring (B)            5836 MB/s
+rep 5/7 read 128k direct x1          io_uring                5681 MB/s
+rep 5/7 read 128k direct x1          io_uring entry (B)       5900 MB/s
+rep 5/7 read 1M direct x1            io_uring (B)            6547 MB/s
+rep 5/7 read 1M direct x1            io_uring entry (B)       6753 MB/s
+rep 5/7 read 1M direct x1            io_uring entry          7018 MB/s
+rep 5/7 read 1M direct x1            io_uring                6508 MB/s
+rep 5/7 read 1M buffered x1          io_uring entry (B)       3112 MB/s
+rep 5/7 read 1M buffered x1          io_uring                3215 MB/s
+rep 5/7 read 1M buffered x1          io_uring (B)            3177 MB/s
+rep 5/7 read 1M buffered x1          io_uring entry          3042 MB/s
+rep 5/7 randread 4k direct QD1       io_uring              150312 ops/s
+rep 5/7 randread 4k direct QD1       io_uring entry        147770 ops/s
+rep 5/7 randread 4k direct QD1       io_uring entry (B)     156317 ops/s
+rep 5/7 randread 4k direct QD1       io_uring (B)          151704 ops/s
+rep 6/7 read 4k direct x1            io_uring entry           669 MB/s
+rep 6/7 read 4k direct x1            io_uring (B)             696 MB/s
+rep 6/7 read 4k direct x1            io_uring                 681 MB/s
+rep 6/7 read 4k direct x1            io_uring entry (B)        685 MB/s
+rep 6/7 read 128k direct x1          io_uring (B)            5773 MB/s
+rep 6/7 read 128k direct x1          io_uring entry (B)       5867 MB/s
+rep 6/7 read 128k direct x1          io_uring entry          5711 MB/s
+rep 6/7 read 128k direct x1          io_uring                5535 MB/s
+rep 6/7 read 1M direct x1            io_uring entry (B)       6628 MB/s
+rep 6/7 read 1M direct x1            io_uring                6587 MB/s
+rep 6/7 read 1M direct x1            io_uring (B)            6839 MB/s
+rep 6/7 read 1M direct x1            io_uring entry          6711 MB/s
+rep 6/7 read 1M buffered x1          io_uring                3121 MB/s
+rep 6/7 read 1M buffered x1          io_uring entry          3244 MB/s
+rep 6/7 read 1M buffered x1          io_uring entry (B)       3304 MB/s
+rep 6/7 read 1M buffered x1          io_uring (B)            3158 MB/s
+rep 6/7 randread 4k direct QD1       io_uring entry        151179 ops/s
+rep 6/7 randread 4k direct QD1       io_uring (B)          155760 ops/s
+rep 6/7 randread 4k direct QD1       io_uring              148692 ops/s
+rep 6/7 randread 4k direct QD1       io_uring entry (B)     156972 ops/s
+rep 7/7 read 4k direct x1            io_uring (B)             692 MB/s
+rep 7/7 read 4k direct x1            io_uring entry (B)        685 MB/s
+rep 7/7 read 4k direct x1            io_uring entry           656 MB/s
+rep 7/7 read 4k direct x1            io_uring                 647 MB/s
+rep 7/7 read 128k direct x1          io_uring entry (B)       5932 MB/s
+rep 7/7 read 128k direct x1          io_uring                5900 MB/s
+rep 7/7 read 128k direct x1          io_uring (B)            5742 MB/s
+rep 7/7 read 128k direct x1          io_uring entry          5535 MB/s
+rep 7/7 read 1M direct x1            io_uring                6711 MB/s
+rep 7/7 read 1M direct x1            io_uring entry          6711 MB/s
+rep 7/7 read 1M direct x1            io_uring entry (B)       6587 MB/s
+rep 7/7 read 1M direct x1            io_uring (B)            6508 MB/s
+rep 7/7 read 1M buffered x1          io_uring entry          3094 MB/s
+rep 7/7 read 1M buffered x1          io_uring (B)            3112 MB/s
+rep 7/7 read 1M buffered x1          io_uring                3224 MB/s
+rep 7/7 read 1M buffered x1          io_uring entry (B)       3186 MB/s
+rep 7/7 randread 4k direct QD1       io_uring (B)          160529 ops/s
+rep 7/7 randread 4k direct QD1       io_uring entry (B)     155115 ops/s
+rep 7/7 randread 4k direct QD1       io_uring entry        148271 ops/s
+rep 7/7 randread 4k direct QD1       io_uring              147107 ops/s
+Running: mount
+Running: umount /tmp/.tmpukFA3L
+Running: mount
+Running: mount
+Running: umount /tmp/.tmpRoRZ7r
+Running: mount
+Running: mount
+Running: umount /tmp/.tmpRR154z
+Running: mount
+Running: mount
+Running: umount /tmp/.tmpS4qOAs
+Running: mount
+
+workload (rate)                                 io_uring              io_uring entry                io_uring (B)          io_uring entry (B)
+read 4k direct x1                     657 (644-681) MB/s          661 (628-669) MB/s          692 (659-706) MB/s          694 (683-706) MB/s
+read 128k direct x1                5711 (3781-5999) MB/s       5773 (5535-5900) MB/s       5867 (5742-5932) MB/s       5900 (5836-6032) MB/s
+read 1M direct x1                  6587 (6508-6883) MB/s       6628 (6354-7018) MB/s       6547 (5089-6839) MB/s       6628 (5651-6839) MB/s
+read 1M buffered x1                  3077 (72-3224) MB/s        3042 (158-3244) MB/s         3112 (69-3177) MB/s         2515 (76-3304) MB/s
+randread 4k direct QD1        148692 (145798-152232) ops/s  147853 (124180-155207) ops/s  155760 (85668-160529) ops/s  155115 (110376-156972) ops/s
+median (min-max) of 7 runs
+
+workload (server CPU)                           io_uring              io_uring entry                io_uring (B)          io_uring entry (B)
+read 4k direct x1              0.930 (0.900-0.950) s/GiB   0.920 (0.910-0.970) s/GiB   0.870 (0.850-0.900) s/GiB   0.860 (0.840-0.870) s/GiB
+read 128k direct x1            0.140 (0.140-0.230) s/GiB   0.150 (0.140-0.150) s/GiB   0.140 (0.140-0.150) s/GiB   0.140 (0.130-0.140) s/GiB
+read 1M direct x1              0.140 (0.120-0.140) s/GiB   0.140 (0.130-0.140) s/GiB   0.140 (0.130-0.180) s/GiB   0.140 (0.130-0.160) s/GiB
+read 1M buffered x1            0.150 (0.140-0.240) s/GiB   0.140 (0.140-0.210) s/GiB   0.150 (0.140-0.310) s/GiB   0.160 (0.130-0.310) s/GiB
+randread 4k direct QD1               3.8 (3.7-3.9) us/op         3.8 (3.7-4.6) us/op         3.5 (3.4-6.7) us/op         3.6 (3.5-5.1) us/op
+median (min-max) of 7 runs
+
+workload (server RSS after)                     io_uring              io_uring entry                io_uring (B)          io_uring entry (B)
+read 4k direct x1                      2.2 (2.2-8.2) MiB          2.6 (2.6-10.6) MiB         10.1 (2.1-10.1) MiB         10.6 (2.6-10.6) MiB
+read 128k direct x1                    2.6 (2.4-8.3) MiB           2.9 (2.8-8.7) MiB         10.1 (2.3-10.1) MiB         10.6 (2.8-10.6) MiB
+read 1M direct x1                      4.4 (4.1-7.2) MiB           4.8 (4.6-7.7) MiB         10.1 (4.2-10.1) MiB         10.6 (4.7-10.6) MiB
+read 1M buffered x1                  10.2 (5.2-10.2) MiB         10.6 (9.6-10.6) MiB         10.1 (7.1-10.1) MiB        10.6 (10.6-10.6) MiB
+randread 4k direct QD1                8.2 (2.2-10.2) MiB         10.6 (2.6-10.6) MiB         10.1 (7.1-10.1) MiB        10.6 (10.6-10.6) MiB
+median (min-max) of 7 runs
+
+workload (server anon RSS after)                    io_uring              io_uring entry                io_uring (B)          io_uring entry (B)
+read 4k direct x1                      0.6 (0.5-6.5) MiB           0.6 (0.5-8.5) MiB           8.5 (0.5-8.5) MiB           8.5 (0.5-8.5) MiB
+read 128k direct x1                    1.0 (0.8-6.7) MiB           0.9 (0.8-6.7) MiB           8.5 (0.8-8.5) MiB           8.5 (0.8-8.5) MiB
+read 1M direct x1                      2.8 (2.5-5.5) MiB           2.8 (2.5-5.7) MiB           8.5 (2.7-8.5) MiB           8.5 (2.7-8.5) MiB
+read 1M buffered x1                    8.5 (3.5-8.5) MiB           8.5 (7.5-8.5) MiB           8.5 (5.5-8.5) MiB           8.5 (8.5-8.5) MiB
+randread 4k direct QD1                 6.5 (0.5-8.5) MiB           8.5 (0.5-8.5) MiB           8.5 (5.5-8.5) MiB           8.5 (8.5-8.5) MiB
+median (min-max) of 7 runs
+
+load per repetition, mean (max) over its runs: guest busy % and steal % of all vCPUs during each run, guest load1 at each run's start; host busy % of all CPUs and 'other', host busy minus this VM's container
+ rep   seconds      guest busy     guest steal   guest load1    host load1       host busy      host other
+   1        80     16.2 (24.4)       0.1 (0.5)     1.0 (1.1)   19.9 (29.3)       2.2 (2.8)       0.2 (0.6)
+   2        31     14.1 (18.5)       0.1 (0.5)     1.3 (1.4)     7.2 (8.9)       2.2 (3.2)       0.2 (1.2)
+   3        34     14.3 (19.8)       0.9 (7.4)     1.5 (1.5)     5.7 (9.8)     16.7 (91.8)     14.7 (89.7)
+   4        33     14.3 (19.2)       0.9 (4.2)     1.4 (1.4)    9.6 (10.8)     18.3 (46.6)     16.2 (44.3)
+   5        31     13.7 (19.2)       0.1 (0.5)     1.5 (1.5)     7.9 (9.6)       4.4 (6.8)       2.4 (4.6)
+   6        30     13.9 (19.0)       0.2 (0.5)     1.5 (1.6)     5.5 (6.5)       4.2 (4.8)       2.2 (2.7)
+   7        32     13.7 (18.7)       0.2 (1.5)     1.5 (1.6)     4.1 (4.6)       4.2 (4.6)       2.1 (2.3)
+

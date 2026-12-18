@@ -162,6 +162,9 @@ pub(crate) fn ring_sizes(entries: usize) -> (u32, u32) {
 /// The io_uring instance, owned by the ring thread alone; nothing else may touch it.
 pub(crate) struct RingIo {
     io: IoUring<squeue::Entry128, cqueue::Entry>,
+    /// The batch `flush_pending` swaps with `Live::pending`, kept so that neither allocates
+    /// per request.
+    batch: Vec<u32>,
     #[cfg(test)]
     hooks: test::IoHooks,
 }
@@ -180,6 +183,7 @@ impl RingIo {
             .build(sq_entries)?;
         Ok(Self {
             io,
+            batch: Vec::new(),
             #[cfg(test)]
             hooks: test::IoHooks::default(),
         })
@@ -294,7 +298,7 @@ pub(crate) struct Ring {
     live: Mutex<Live>,
     /// Ids of the ring thread's tasks that were woken since it last polled them
     /// (`uring::tasks`). Pushed by any thread; taken by the ring thread at the top of a pass
-    woken: Mutex<Vec<u64>>,
+    woken: Mutex<Vec<tasks::TaskId>>,
     entries: Box<[RingEntry]>,
     /// Set by the ring thread before its first REGISTER.
     payloads: OnceLock<Payloads>,
@@ -930,6 +934,18 @@ impl fmt::Debug for RingCommit {
             .field("zero_copy", &self.zero_copy)
             .finish()
     }
+}
+
+/// Outcome of `Ring::flush_pending`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Flushed {
+    /// The ring still serves. `quiet`: userspace holds no entry, none is queued, and every
+    /// entry is counted in the kernel, which every `idle` ring is; the converse needs the
+    /// entries' own states, which `idle` checks before anything is released.
+    Serving { quiet: bool },
+    /// The ring is done: nothing is in the kernel and the connection ended, the session shut
+    /// down, or a fatal error left no request held.
+    Drained,
 }
 
 /// Outcome of `RingCommit::begin`.
@@ -2405,15 +2421,32 @@ impl Ring {
     /// Pushes the COMMIT_AND_FETCH of every `Pending` entry and the fixed read of every
     /// queued `Io` one, until none is left. `Err` only for a ring-level failure; a per-entry
     /// failure retires the entry, or answers its read, and continues.
-    fn flush_pending(&self, io: &mut RingIo) -> io::Result<()> {
+    ///
+    /// Under the lock that finds `pending` empty it also decides whether the ring is done (see
+    /// `serve`), so a pass of `serve` takes `live` once: `Drained` has set `live.exited`.
+    fn flush_pending(&self, io: &mut RingIo) -> io::Result<Flushed> {
         #[cfg(test)]
         self.hooks.inject(io)?;
+        let mut batch = std::mem::take(&mut io.batch);
         loop {
-            let pending = std::mem::take(&mut self.live.lock().pending);
-            if pending.is_empty() {
-                return Ok(());
+            {
+                let mut live = self.live.lock();
+                // The emptied batch goes back as `pending`, its capacity with it
+                std::mem::swap(&mut live.pending, &mut batch);
+                if batch.is_empty() {
+                    io.batch = batch;
+                    let drained = live.conn_dead
+                        || live.shutdown
+                        || (live.fatal.is_some() && live.outstanding == 0);
+                    if live.in_kernel == 0 && drained {
+                        live.exited = true;
+                        return Ok(Flushed::Drained);
+                    }
+                    let quiet = live.outstanding == 0 && live.in_kernel == self.entries.len();
+                    return Ok(Flushed::Serving { quiet });
+                }
             }
-            for idx in pending {
+            for idx in batch.drain(..) {
                 self.flush_one(io, idx)?;
             }
         }
@@ -2921,7 +2954,7 @@ impl Ring {
     /// writes the eventfd: a later one finds the list as an earlier foreign wake left it, whose
     /// write is still to be drained, or as the ring thread filled it, which checks the list
     /// before it waits.
-    pub(super) fn wake_task(&self, id: u64) {
+    pub(super) fn wake_task(&self, id: tasks::TaskId) {
         let first = {
             let mut woken = self.woken.lock();
             woken.push(id);
@@ -2939,7 +2972,7 @@ impl Ring {
     }
 
     /// The ids queued by `wake_task` since the last call
-    pub(super) fn take_woken(&self) -> Vec<u64> {
+    pub(super) fn take_woken(&self) -> Vec<tasks::TaskId> {
         std::mem::take(&mut *self.woken.lock())
     }
 
@@ -2961,13 +2994,19 @@ impl Ring {
     /// Whether every entry waits in the kernel for a request: none is held by userspace, has
     /// a reply or a fixed operation queued, or is in a fixed operation.
     fn idle(&self) -> bool {
-        let live = self.live.lock();
-        live.outstanding == 0
-            && live.pending.is_empty()
-            && self
-                .entries
-                .iter()
-                .all(|e| matches!(*e.state.lock(), EntryState::InKernel { .. }))
+        {
+            let live = self.live.lock();
+            if live.outstanding != 0 || !live.pending.is_empty() {
+                return false;
+            }
+        }
+        // Each state is locked with `live` released, as the lock order wants: a late or
+        // duplicate commit holds an entry's state while it waits for `live`. Only the ring
+        // thread, which is here, moves an entry out of `InKernel`, so an entry found there
+        // stays there until this returns
+        self.entries
+            .iter()
+            .all(|e| matches!(*e.state.lock(), EntryState::InKernel { .. }))
     }
 
     /// Releases the payload buffers' pages after an idle wait of `serve` timed out, if the ring
@@ -3020,17 +3059,9 @@ impl Ring {
         let mut released = false;
         loop {
             tasks::run_woken(self);
-            self.flush_pending(io)?;
-            {
-                let mut live = self.live.lock();
-                let drained = live.conn_dead
-                    || live.shutdown
-                    || (live.fatal.is_some() && live.outstanding == 0);
-                if live.in_kernel == 0 && drained {
-                    live.exited = true;
-                    return Ok(());
-                }
-            }
+            let Flushed::Serving { quiet } = self.flush_pending(io)? else {
+                return Ok(());
+            };
             #[cfg(test)]
             self.hooks
                 .exit_checks
@@ -3039,8 +3070,7 @@ impl Ring {
             let woken = !self.woken.lock().is_empty();
             // Once the eventfd poll is dead foreign commits cannot wake this thread, so the
             // wait is bounded and flush_pending runs on every pass; the idle wait is then off
-            let idle_wait =
-                idle_release.filter(|_| !woken && !wake_dead && !released && self.idle());
+            let idle_wait = idle_release.filter(|_| !woken && !wake_dead && !released && quiet);
             let timeout = if wake_dead {
                 Some(Duration::from_millis(10))
             } else {
@@ -3834,6 +3864,88 @@ pub(crate) mod test {
             let byte = unsafe { ring.mem.payload(1).as_ptr().read() };
             assert_eq!(byte == 0, released, "{case}: payload byte {byte:#x}");
         }
+    }
+
+    /// A commit that waits for `live` while holding an entry's state, as a late or duplicate
+    /// one does in `begin`, does not deadlock with the ring thread checking whether it is idle
+    #[test]
+    fn an_idle_check_takes_no_entry_lock_under_live() {
+        let ring = fake_ring(2, true);
+        for idx in 0..2 {
+            set_in_kernel(&ring, idx, 0);
+        }
+        let (held_tx, held) = mpsc::channel();
+        let committer = thread::spawn({
+            let ring = Arc::clone(&ring);
+            move || {
+                let _state = ring.entries[0].state.lock();
+                held_tx.send(()).unwrap();
+                // Long enough for the idle check to be waiting for this state
+                thread::sleep(Duration::from_millis(100));
+                let _live = ring.live.lock();
+            }
+        });
+        held.recv().unwrap();
+        let (idle_tx, idle) = mpsc::channel();
+        thread::spawn({
+            let ring = Arc::clone(&ring);
+            move || idle_tx.send(ring.idle()).unwrap()
+        });
+        assert_eq!(
+            idle.recv_timeout(Duration::from_secs(10)),
+            Ok(true),
+            "the idle check and a commit holding an entry's state deadlocked"
+        );
+        committer.join().unwrap();
+        for idx in 0..2 {
+            *ring.entries[idx].state.lock() = EntryState::Dead;
+        }
+        ring.live.lock().in_kernel = 0;
+    }
+
+    /// The counts can say idle while an entry is not waiting in the kernel: one in a fixed
+    /// operation is counted in `in_kernel`. A ring releases its payloads only when every
+    /// entry's own state says it waits there
+    #[test]
+    fn an_idle_ring_keeps_its_payloads_while_an_entry_is_in_a_fixed_operation() {
+        let Some(mut io) = try_ring_io(16, 32) else {
+            return;
+        };
+        io.enable().unwrap();
+        let ring = fake_ring(2, true);
+        ring.release_idle_after(Duration::from_millis(1));
+        set_in_kernel(&ring, 0, 0);
+        for idx in 0..2 {
+            // SAFETY: test-owned buffer of `buf_size` bytes, no command pending on it.
+            unsafe {
+                ring.mem
+                    .payload(idx)
+                    .as_ptr()
+                    .write_bytes(0xcd, ring.buf_size())
+            };
+        }
+        *ring.entries[1].state.lock() = EntryState::Io {
+            commit_id: 5,
+            op: FixedOp::new(OpFile::Bounce, 0, 4096, Then::ReadReply),
+            pushed: true,
+        };
+        ring.live.lock().in_kernel += 1;
+        {
+            let live = ring.live.lock();
+            assert!(live.outstanding == 0 && live.pending.is_empty());
+            assert_eq!(live.in_kernel, ring.entries.len(), "the counts say idle");
+        }
+        assert!(
+            !ring.release_if_idle(&mut io),
+            "released with an entry in a fixed operation"
+        );
+        // SAFETY: nothing else touches entry 1's buffer.
+        let byte = unsafe { ring.mem.payload(1).as_ptr().read() };
+        assert_eq!(byte, 0xcd);
+        for idx in 0..2 {
+            *ring.entries[idx].state.lock() = EntryState::Dead;
+        }
+        ring.live.lock().in_kernel = 0;
     }
 
     /// A ring with an entry held by userspace is not idle: it does not release its payloads,
@@ -4701,6 +4813,54 @@ pub(crate) mod test {
         // A CQE for an entry that is not counted does not underflow the count
         ring.retire(&ring.entries[0], None);
         assert_eq!(ring.live.lock().in_kernel, 0);
+    }
+
+    /// Not a check but a measurement: nanoseconds per 4 KiB READ of the ring's own path, with
+    /// no kernel and no filesystem: `handle_fetch` (the header copy, the request's parse), a
+    /// `fill_stale` reply, and `flush_pending` of its commit, whose SQE is captured instead of
+    /// submitted. It is what fuser spends per request that libfuse may not.
+    ///
+    /// `cargo test --release --features io-uring --lib -- --ignored ring_path_cost --nocapture`
+    #[test]
+    #[ignore = "a measurement; run it with --ignored"]
+    fn ring_path_cost() {
+        let Some(mut io) = try_ring_io(64, 128) else {
+            return;
+        };
+        io.hooks.captured = Some(Vec::new());
+        let ring = fake_ring(1, true);
+        ring.ring_thread.set(thread::current().id()).ok();
+        let e = &ring.entries[0];
+        let read_in = abi::fuse_read_in {
+            fh: 1,
+            offset: 0,
+            size: 4096,
+            read_flags: 0,
+            lock_owner: 0,
+            flags: 0,
+            padding: 0,
+        };
+        let mut handler = |commit: RingCommit, request: SplitRequest<'_>| {
+            let request = request.parse().unwrap();
+            std::hint::black_box(request.operation().unwrap());
+            commit.fill_stale(4096, |buf| Ok(buf.len())).unwrap();
+        };
+        set_in_kernel(&ring, 0, 0);
+        let n = 200_000u64;
+        for round in 0..5 {
+            let start = Instant::now();
+            for i in 0..n {
+                let unique = round * n + i + 1;
+                fake_fetch(e, unique, fuse_opcode::FUSE_READ, read_in.as_bytes(), &[]);
+                ring.handle_fetch(e, &mut handler);
+                ring.flush_pending(&mut io).unwrap();
+                io.hooks.captured.as_mut().unwrap().clear();
+            }
+            let ns = start.elapsed().as_nanos() as f64 / n as f64;
+            eprintln!("ring path: {ns:.0} ns per 4 KiB READ (round {round})");
+        }
+        *e.state.lock() = EntryState::Dead;
+        ring.live.lock().in_kernel = 0;
     }
 
     /// The commit from inside the handler must not self-deadlock
@@ -8318,6 +8478,16 @@ pub(crate) mod test {
     struct TestTask {
         future: Pin<Box<dyn Future<Output = ()> + Send>>,
         evicted: Option<mpsc::Sender<Pin<Box<dyn Future<Output = ()> + Send>>>>,
+        /// Counts the task out once the ring lets go of it, whatever its future did
+        _dropped: Option<DropCount>,
+    }
+
+    struct DropCount(Arc<AtomicUsize>);
+
+    impl Drop for DropCount {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     impl Future for TestTask {
@@ -8395,11 +8565,12 @@ pub(crate) mod test {
     }
 
     /// Serves a fake ring whose handler runs the next of `methods` as a ring task for each
-    /// fetch, evicted to `evicted`
+    /// fetch, evicted to `evicted`, and counted in `dropped` once dropped
     fn task_ring(
         entries: u16,
         methods: Vec<Method>,
         evicted: Option<mpsc::Sender<Pin<Box<dyn Future<Output = ()> + Send>>>>,
+        dropped: Option<Arc<AtomicUsize>>,
     ) -> Option<ServedFetches> {
         let mut methods = methods.into_iter();
         let handler = move |commit: RingCommit, _: SplitRequest<'_>| {
@@ -8409,6 +8580,7 @@ pub(crate) mod test {
             let task = TestTask {
                 future: method(commit),
                 evicted: evicted.clone(),
+                _dropped: dropped.clone().map(DropCount),
             };
             assert!(
                 tasks::spawn(Box::pin(task)).is_ok(),
@@ -8472,7 +8644,7 @@ pub(crate) mod test {
                 reply_ok(&commit);
             })
         })];
-        let Some(served) = task_ring(1, methods, None) else {
+        let Some(served) = task_ring(1, methods, None, None) else {
             return;
         };
         served.fetch(0, 11, fuse_opcode::FUSE_GETATTR, &[0; 16]);
@@ -8510,7 +8682,7 @@ pub(crate) mod test {
                 reply_ok(&commit);
             })
         })];
-        let Some(served) = task_ring(1, methods, None) else {
+        let Some(served) = task_ring(1, methods, None, None) else {
             return;
         };
         served.fetch(0, 12, fuse_opcode::FUSE_GETATTR, &[0; 16]);
@@ -8550,7 +8722,7 @@ pub(crate) mod test {
                 move |_commit| Box::pin(wait)
             }),
         ];
-        let Some(served) = task_ring(3, methods, None) else {
+        let Some(served) = task_ring(3, methods, None, None) else {
             return;
         };
         for (idx, parked) in [&busy, &twice, &once].into_iter().enumerate() {
@@ -8589,7 +8761,7 @@ pub(crate) mod test {
         let wait = parked.wait();
         let methods: Vec<Method> = vec![Box::new(move |_commit| Box::pin(wait))];
         let (evicted, was_evicted) = mpsc::channel();
-        let Some(served) = task_ring(1, methods, Some(evicted)) else {
+        let Some(served) = task_ring(1, methods, Some(evicted), None) else {
             return;
         };
         served.fetch(0, 30, fuse_opcode::FUSE_GETATTR, &[0; 16]);
@@ -8602,38 +8774,96 @@ pub(crate) mod test {
         assert_eq!(task.as_mut().poll(&mut cx), Poll::Ready(()));
     }
 
-    /// A task that panics is dropped, and the ring thread goes on with the others
+    /// A task that panics is dropped, which drops what it holds, as its request's reply: the
+    /// ring keeps no task whose future panicked, and goes on with the others
     #[test]
     fn a_task_that_panics_is_dropped_and_its_ring_goes_on() {
-        struct Dropped(mpsc::Sender<()>);
-        impl Drop for Dropped {
-            fn drop(&mut self) {
-                let _ = self.0.send(());
-            }
-        }
-        let (dropped, was_dropped) = mpsc::channel();
+        let dropped = Arc::new(AtomicUsize::new(0));
         let parked = Parked::default();
         let wait = parked.wait();
         let methods: Vec<Method> = vec![
             Box::new(move |_commit| {
                 Box::pin(async move {
-                    let _dropped = Dropped(dropped);
                     wait.await;
                     panic!("a ring task panics");
                 })
             }),
             Box::new(|commit| Box::pin(async move { reply_ok(&commit) })),
         ];
-        let Some(served) = task_ring(2, methods, None) else {
+        let Some(served) = task_ring(2, methods, None, Some(Arc::clone(&dropped))) else {
             return;
         };
         served.fetch(0, 40, fuse_opcode::FUSE_GETATTR, &[0; 16]);
         parked.polled(1);
         parked.done.store(true, Ordering::SeqCst);
         parked.wake();
-        was_dropped.recv_timeout(Duration::from_secs(5)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while dropped.load(Ordering::SeqCst) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the task that panicked is still held"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
         served.fetch(1, 41, fuse_opcode::FUSE_GETATTR, &[0; 16]);
         assert_eq!(served.replied(Duration::from_secs(5)), Some((1, 0)));
         served.finish();
+    }
+
+    /// Wakes itself on every poll, and commits its reply when it is evicted
+    struct CommitsOnEvict(Option<RingCommit>);
+
+    impl Future for CommitsOnEvict {
+        type Output = ();
+
+        fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<()> {
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }
+
+    impl tasks::RingTask for CommitsOnEvict {
+        fn evict(self: Pin<Box<Self>>) {
+            let commit = Pin::into_inner(self).0.take().unwrap();
+            reply_ok(&commit);
+        }
+    }
+
+    /// A ring that fails has exited by the time it hands its tasks on: a reply that a task
+    /// commits as it is evicted is dropped, and is not queued for a ring thread that is gone
+    #[test]
+    fn a_ring_that_fails_has_exited_before_it_evicts_its_tasks() {
+        let Some(mut probe) = try_ring_io(8, 16) else {
+            return;
+        };
+        probe.enable().unwrap();
+        if !nop_results_supported(&mut probe) {
+            return;
+        }
+        let Some(mut io) = try_ring_io(16, 32) else {
+            return;
+        };
+        // The first submit that does not wait fails: the one after a pass that left the task
+        // woken, as it wakes itself
+        io.hooks.fail_submit = Some(libc::EIO);
+        let handler = |commit: RingCommit, _: SplitRequest<'_>| {
+            commit.reply_created();
+            let task = CommitsOnEvict(Some(commit));
+            assert!(tasks::spawn(Box::pin(task)).is_ok());
+        };
+        let ring = fake_ring(1, true);
+        let served = ServedFetches(Served::start_with(io, ring, true, Box::new(handler)));
+        served.fetch(0, 50, fuse_opcode::FUSE_GETATTR, &[0; 16]);
+        let Served { ring, thread, .. } = served.0;
+        let (outcome, _io) = thread.join().unwrap();
+        assert_eq!(errno_of(&outcome.unwrap_err()), Some(libc::EIO));
+        let live = ring.live.lock();
+        assert!(live.exited);
+        assert!(
+            live.pending.is_empty(),
+            "the evicted task's reply was queued"
+        );
+        drop(live);
+        assert_eq!(state_name(&ring.entries[0]), "Dead");
     }
 }
