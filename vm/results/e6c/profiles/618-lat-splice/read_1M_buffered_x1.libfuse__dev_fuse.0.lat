@@ -1,0 +1,51 @@
+Lost 1926 events
+@entered[350]: 141060660963
+@entered[351]: 141066163908
+@entered[278]: 141071893692
+@entered[276]: 141072119101
+@left[350]: 141060655605
+@left[351]: 141066161614
+@left[278]: 141071890667
+@left[276]: 141072117839
+@nr[351]: 275
+@nr[276]: 275
+@nr[350]: 275
+@nr[278]: 275
+@out_at[350]: 141060671709
+@out_at[351]: 141066172430
+@out_at[278]: 141071902015
+@out_at[276]: 141072129496
+@sys_n[server, 202]: 5
+@sys_n[server, 257]: 8
+@sys_n[server, 3]: 8
+@sys_n[server, 262]: 19
+@sys_n[server, 20]: 23
+@sys_n[server, 278]: 3337
+@sys_n[server, 0]: 3360
+@sys_n[server, 275]: 10030
+@sys_ns[server, 262]: 76367
+@sys_ns[server, 3]: 109542
+@sys_ns[server, 257]: 1027423
+@sys_ns[server, 20]: 1145776
+@sys_ns[server, 202]: 14583525
+@sys_ns[server, 0]: 21419597
+@sys_ns[server, 278]: 25643659
+@sys_ns[server, 275]: 62204559059
+@sys_off_ns[server, 0]: 0
+@sys_off_ns[server, 278]: 0
+@sys_off_ns[server, 3]: 0
+@sys_off_ns[server, 262]: 0
+@sys_off_ns[server, 20]: 0
+@sys_off_ns[server, 257]: 829834
+@sys_off_ns[server, 202]: 14379179
+@sys_off_ns[server, 275]: 61737075112
+@user_ns[server]: 122925700
+@wakeups[fuse_worker, 2]: 1
+@wakeups[fio, 3]: 38
+@wakeups[fio, 2]: 42
+@wakeups[fio, 0]: 157
+@wakeups[fio, 1]: 249
+@wakeups[swapper/2, 2]: 355
+@wakeups[swapper/3, 3]: 648
+@wakeups[swapper/0, 0]: 673
+@wakeups[swapper/1, 1]: 1196

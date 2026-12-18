@@ -2,8 +2,8 @@
 
 The benchmark of the zero-copy plan, section 6 (PLAN.md in the experiment directory, not in this
 repository), scored against its pre-registered predictions P1 to P10. The decisive rows are
-rerun on a quieter GCP host with `vm/gcp-decisive.sh`. This file covers the laptop run and the
-fix round after verify-E6.
+rerun on a quieter GCP host with `vm/gcp-decisive.sh`. This file covers the laptop run, the
+fix round after verify-E6, and the GCP decisive rows (`gcp-20261217/`).
 
 - `laptop/<run>/`: everything one guest produced. `bench.tsv` holds every repetition,
   `bench.txt` transport-bench's own tables, `host-load.tsv` the host samples (1 Hz),
@@ -83,6 +83,58 @@ disk, in the `plan-*-warm` runs.
 `vm/gcp-decisive.sh` runs these with the O_DIRECT rows time-based (5 s each, so the 1M x4 rows
 move seconds of I/O, not ~100 ms) and measures the disk first. P1, P5 and P10 come from the same
 rows, P3 (randread) is a control, and `libfuse-zc` is in every run.
+
+## GCP decisive rows
+
+`gcp-20261217/`, from `vm/gcp-decisive.sh` at 9430b2a, on an 8-vCPU GCP Spot VM (AMD EPYC 9B45,
+nested KVM). The guest ran on CPUs 2, 3, 6 and 7, which share no core with CPUs 0 and 1. Each
+transport ran 7 repetitions, interleaved, in Williams order, on an ext4 backing file on a
+virtio-blk disk.
+- **Quiet:** every run started with load1 under 0.5. Other agents on the host had no builds or
+  guests running. Host load outside the VM had a median of 0.0-0.5% and a 90th percentile of
+  0.5-0.8%. Single samples reached 18%.
+- **Preemptions:** the VM was preempted five times before the run, which then ran through
+  uninterrupted from 22:10Z to 23:07Z.
+- **Ratios:** paired medians (`analyze.py ratio`), counted as in the laptop table. The bars are
+  the pre-registered ones, unchanged.
+
+| # | prediction (bar) | GCP | laptop, ext4 | verdict |
+|---|---|---|---|---|
+| P2 x1 | 1M direct write, `zc`/`uring` 1.3-1.5x (wrong below 1.15x) | **0.68** (0/7, disjoint). x4: 0.74 (0/7, disjoint) | 1.27 (5/7, disjoint); x4 0.85 | **wrong**. Contradicts the laptop; GCP wins (below) |
+| P4 rate | `pool` within ±5% of `uring` | stat x1 0.99 (3/7), x8 1.01 (5/7); pread 4k x1 **0.94** (3/7), direct x8 1.00 (3/7); `meta` stat x1 0.99, x8 0.98 | 1.05, 0.99, 1.00, 0.97 | **met** on 5 of 6 rows. pread 4k x1 is 1 point under the band, in 3/7 repetitions, so the gap is noise and not a loss |
+| P6 | `pool+reg`/`pool`, 1M direct: read +0-10%; write +20-45% (wrong if the write gain is below 10%) | read x1 +5% (7/7), x4 +11% (5/7). Write x1 **+12%** (7/7), x4 **+2%** (5/7) | read +5%; write x1 +9.8%, +14% in the rerun; write x4 −3% | read: **met** (x4 1 point above the range). Write x1: **missed**, above the 10% line but well below the 20-45% range. Write x4: **wrong**. GCP agrees with the laptop and settles what the laptop could not call: registering the pools gains 10-14% on one writer and nothing on four |
+| P8 | `zc`/`libfuse` at 1M direct read at least 1.3x; `pool+reg`/`libfuse` within ±15% (wrong if more than 25% behind) | `zc`: **1.62** x1, **1.45** x4 (7/7, disjoint). `pool+reg`: **0.92** x1 (1/7), **0.92** x4 (1/7). Unregistered `pool`: 0.86 / 0.82 | `zc` 1.55; `pool+reg` 0.86, 0.82 in the rerun | `zc`: **met**. `pool+reg`: **met**, 8 points inside ±15%. The laptop's edge (0.82-0.86) came from its noise. fuser `pool+reg` still uses 9-11% more server CPU per GiB than libfuse. `zc` against the libfuse draft is at parity: 0.96 / 1.02 |
+| P9 | O_DIRECT backing: `zc` read gain at most 15% (wrong above 30%) | disk's own O_DIRECT 1M read: **308 MB/s** x1 and x4. x1: 1.00 (3/7), x4: 1.00 (1/7). Every arm at 308 MB/s. Server CPU −44% x1 | 1.30 x1 against a 751 MB/s disk | **met**, but **not decisive**. This disk is 2.4x slower than the laptop's, so every arm is device-bound at one job too, and the copy's latency stays hidden. The laptop's x1 result (missed, 0.2 points under the wrong line) stands for a disk fast enough to show the copy |
+
+**P2: why GCP wins, and what it shows.** On the laptop, the one-writer zero-copy gain was 1.27x,
+just under the range. Here it is a loss outside the noise: 0.68x, every repetition slower, and
+spreads disjoint. Four measurements point at the kernel's zero-copy write path on this host, not
+at fuser:
+- The libfuse zero-copy draft loses the same way: 0.72x x1 and 0.70x x4.
+- The loss costs CPU. `zc` uses 1.32x the server CPU per GiB of `uring` at x1 and 1.34x at x4,
+  and the draft 1.25x and 1.38x.
+- On the same host, both zero-copy servers read much faster than the copying arms: 1.83x x1
+  (P1) at 0.47x the CPU (P10).
+- Four writers lose on both hosts (laptop 0.85x, GCP 0.74x), as section "The 4-writer
+  zero-copy write loss is the kernel's write path" found.
+
+The quiet host's result wins: it is the run with the lower noise floor, and it reproduces in
+every repetition. P2's gain is therefore not a property of the zero-copy write. At best it holds
+on some CPUs: it appears on the laptop's i7-1260P and reverses in a nested guest on an EPYC.
+The cause of the extra CPU has not been profiled. A guess is per-request page pinning and TLB
+invalidation, which cost more under nested paging.
+
+**Other rows of the same run.**
+- P1: `zc`/`uring` at 1M direct read is 1.83x x1 and 1.78x x4, met.
+- P10: server CPU at 1M direct read falls 53% x1 and 48% x4, met.
+- P5: the 1M buffered read gains 1.32x with one reader (met) and 1.66x with four. The dry run's
+  single-reader 0.99x (2 repetitions on the laptop) does not reproduce.
+- P3: randread QD1 is 0.95x (2/7), met.
+- `/dev/fuse` is pathological on this host. One client gets 3.0k `stat` or 5.7k 4k `pread` per
+  second, against about 100-130k over io_uring, at 80-150 µs of server CPU per operation. The
+  laptop has no such gap, so it is most likely the cost of blocking-read wakeups in a nested
+  guest. It is no prediction's column, but it means GCP's `/dev/fuse` ratios say nothing about
+  bare metal.
 
 ## fuser `zc` against the libfuse zero-copy draft
 
@@ -386,6 +438,8 @@ rows are the rotation-fixed reruns; the cold rows were balanced already.
   that is 4 or 6 CPUs, depending on how the threads are numbered. Fewer than 4 stops the script.
   `host.txt` records `lscpu -e`, and `host-load.sh` samples the host once a second into each
   run's `host-load.tsv`.
+- **Resumable:** rerun with the same `OUT` after a Spot preemption. A run whose `meta.txt` ends
+  in `exit: 0` is kept, and only the rest run again.
 - **Quiet is reported:** a run that went ahead after 30 minutes without quiet is listed in
   `not-quiet.txt` and flagged at the top of `tables.md`.
 - **The disk's own read rate** (`disk-rate.txt`, 1 and 4 jobs) heads `tables.md` for the disk

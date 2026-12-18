@@ -1,0 +1,23 @@
+@entered[280]: 80508479915
+@entered[282]: 80725813856
+@entered[279]: 80759796299
+@left[280]: 80508281016
+@left[282]: 80725810400
+@left[279]: 80759787115
+@nr[280]: 426
+@nr[282]: 426
+@nr[279]: 426
+@out_at[280]: 80508596860
+@out_at[282]: 80725904391
+@out_at[279]: 80759805813
+@sys_n[server, 17]: 1024
+@sys_n[server, 426]: 1036
+@sys_ns[server, 17]: 94134436
+@sys_ns[server, 426]: 986972064
+@sys_off_ns[server, 17]: 0
+@sys_off_ns[server, 426]: 890426375
+@user_ns[server]: 11120560
+@wakeups[tokio-rt-worker, 3]: 2
+@wakeups[fio, 1]: 4
+@wakeups[fio, 3]: 462
+@wakeups[fio, 0]: 568
