@@ -9,6 +9,9 @@
 #   git clone -b uring/e6-bench https://github.com/Skory/fuser && cd fuser
 #   vm/gcp-decisive.sh [OUT]          # OUT: vm/results/e6/gcp-<date>
 #
+# Rerun with the same OUT after an interruption (a Spot VM's preemption): runs that finished
+# (`exit: 0` in OUT/<run>/meta.txt) are kept, and only the rest run again.
+#
 # Environment:
 #   CPUSET      host CPUs for the guest's container; by default every CPU that shares no core
 #               with CPU 0 or 1 (lscpu), which stay with the host's other users; empty for all
@@ -127,6 +130,11 @@ wait_quiet() {
 }
 
 for run in decisive-ext4-warm p9-ext4 meta; do
+  # A run that finished in an earlier attempt on this OUT (a Spot VM preempted mid-way) is kept
+  if grep -qx 'exit: 0' "$out/$run/meta.txt" 2>/dev/null; then
+    say "run $run: done in an earlier attempt, kept"
+    continue
+  fi
   wait_quiet "$run"
   say "run $run"
   vm/bench-matrix.sh "$out" "$run"

@@ -4,7 +4,8 @@ Runs the FUSE-over-io_uring tests and benchmarks on a kernel newer than the host
 and virtme-ng run inside the `fuser-uring-vm` Docker image, so the host needs only Docker and
 a readable and writable `/dev/kvm`: no root and no host packages. The default guest kernel is
 the prebuilt Ubuntu mainline 7.3.9, the first release line with the buffer-pool and zero-copy
-io_uring commands (FUSE 7.46). It boots in about 10 seconds.
+io_uring commands (FUSE 7.46). It boots in about 10 seconds. `KERNEL=v6.18.68`, the newest 6.x
+LTS, is the pinned kernel before them: FUSE-over-io_uring with a buffer per entry only.
 
 ```sh
 make vm_test                  # image, guest build, then the test suite in a 7.3.9 guest
@@ -32,6 +33,9 @@ vm/vm.sh /work/vm/guest/probe.sh   # one command in a guest, as root
 | `gcp-decisive.sh` | the decisive rows on a GCP host with nested KVM: preconditions, image and guest builds, a quiet-host wait, `bench-matrix.sh OUT decisive` pinned to `CPUSET` (2-7), a tarball |
 | `kernels.sha256` | the sha256 of each prebuilt kernel's debs (Ubuntu's published checksums); `vm.sh` refuses a mismatch |
 | `libfuse/patch_passthrough_hp.py` | adds `--backing-buffered` (and, on the zero-copy draft, `--max-write`) to libfuse's `passthrough_hp` at image build |
+| `guest/splice_check.sh` | spliced READ replies over `/dev/fuse` (`make vm_test`): every read of a bench_fs mount, direct and buffered, 4k to 1M, on tmpfs and ext4 backing files, against the backing file, with the splices counted; and the pread fallback when the pipe cannot grow |
+| `guest/profile.sh` | a `transport-bench --around` hook that profiles each run's filesystem: `PROFILE_MODE=stat` (perf stat), `record` (perf record of the guest, folded for FlameGraph), `bpf` (bpftrace counts of syscalls, allocations, faults, switches, io-wq work) or `lat` (exact syscall, off-CPU and user time per thread); `vm/results/e6c/README.md` |
+| `guest/wait-quiet.sh` | a `transport-bench --around` hook that holds each run until the host outside the VM has been quiet for a few seconds (`QUIET_OTHER`, `QUIET_SECS`, `QUIET_MAX`) |
 | `guest/disk_probe.sh` | lists the guest's virtio disks and makes ext4 and xfs on each |
 | `guest/libfuse_zc_probe.sh` | runs the libfuse zero-copy draft (`/opt/libfuse-zc`) once with debug output; on 7.3.9 it aborts |
 
@@ -49,8 +53,11 @@ gives the kernel cache and `vm/out` back to the caller after the guest, also whe
 is stopped. `make vm_bench BENCH_ARGS='...'` overrides the benchmark arguments;
 `PJDFS=0` is not passed through `make`, run `vm/vm.sh env PJDFS=0 /work/vm/guest/test.sh`
 to skip pjdfstest (about 3 minutes per io_uring mode; it runs with buffer pools where the
-kernel has them and with a payload buffer per entry). Each step of `test.sh` is stopped after
-`STEP_TIMEOUT` seconds (900) and counted as failed, so a hung test cannot hold the guest.
+kernel has them and with a payload buffer per entry; about 16 minutes per mode in a nested guest
+on an 8-vCPU cloud VM). Each step of `test.sh` has its own timeout, about three times its
+slowest measured time (60 s for the probe, 2700 s for each pjdfstest run). A step that runs past
+it is stopped and fails under its own name, so a hung test cannot hold the guest. `STEP_TIMEOUT`
+replaces every step's timeout.
 
 Two virtme-ng 1.35 quirks are handled in `vm.sh` and the image: it looks for modules under
 `lib/` while the Ubuntu debs unpack them under `usr/lib/` (a symlink in the cache), and the
