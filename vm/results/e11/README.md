@@ -77,12 +77,12 @@ Fixes:
 
 `perf stat` of the server during 128 KiB x1 reads (`perf-base/`, E10's adapter):
 
-| per request | sync | async |
-|---|---|---|
-| context switches | 1.0 | 4.0 |
-| futex calls | 0 | 4.0 |
-| io_uring_enter | 2.0 | 3.0 |
-| eventfd write / read | 0 / 0 | 1.0 / 1.0 |
+| per request | sync | async (E10 adapter) | async (E11, `perf-inline/`) |
+|---|---|---|---|
+| context switches | 1.0 | 4.0 | 1.0 |
+| futex calls | 0 | 4.0 | 0 |
+| io_uring_enter | 2.0 | 3.0 | 2.0 |
+| eventfd write / read | 0 / 0 | 1.0 / 1.0 | 0 / 0 |
 
 The async path took this route for every request:
 
@@ -216,6 +216,8 @@ Limits of these numbers:
 
 - `like-for-like/`: the first run, all five flag and API arms, 3 repetitions.
 - `perf-base/`: perf stat counts (`*.stat.txt`) and per-thread CPU (`*.comm.txt`), E10's adapter.
+- `perf-inline/`: the same counts with the inline poll.
+- `vm_test.txt`: the steps of `vm/guest/test.sh` at this branch's code, all passing on 7.3.9.
 - `inline/`: the inline-poll A/B, plus the sync reference.
 - `pending/`: the `--yield-once` A/B, with perf stat counts.
 - `workers/`: the pending path on 1 and 2 runtime workers.
