@@ -11,9 +11,11 @@
 //!   reads on tmpfs, and buffered writes that contend for the inode lock with another one in
 //!   flight, which wait in the workers.
 //! - [`Route::Pipe`]: the same fixed operation between the pages and the entry's pipe, which is
-//!   inline on every kernel, and a `splice` between the pipe and the file in the thread that
-//!   handles the request, as the copy path's `pread` or `pwrite` would run. A read moves the
-//!   bytes once, as the direct route does; a write twice, as the copy path does.
+//!   inline on every kernel, and a `splice` between the pipe and the file: a read's in the
+//!   thread that replies with `read_from` (the ring's thread after a refused probe), a write's
+//!   on the ring's thread when its fixed write completes. A read moves the bytes once, as the
+//!   direct route does; a write twice, as the copy path does. A file splice cannot read or
+//!   write takes the direct route instead.
 //!
 //! The choice is per request. A READ costs no syscall: it is tried direct with `RWF_NOWAIT`,
 //! which io_uring refuses with `EOPNOTSUPP`, instead of handing it to a worker, where the file
@@ -30,10 +32,13 @@
 
 use std::collections::HashMap;
 use std::mem::MaybeUninit;
+use std::os::fd::AsFd;
 use std::os::fd::AsRawFd;
 use std::os::fd::BorrowedFd;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU8;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
@@ -97,13 +102,50 @@ pub(crate) struct Policy {
     crossovers: Mutex<HashMap<u64, Crossover>>,
     /// Direct buffered writes in flight per `(st_dev, st_ino)`.
     writes: Mutex<HashMap<(u64, u64), u32>>,
-    /// Per descriptor below `HINTED_FDS`, how its last probe said to read it: 0 not probed,
-    /// `READ_DIRECT` or `READ_PIPE`. A descriptor closed and reused for another file keeps
-    /// its verdict until its next probe; either route moves the same bytes.
+    /// Per descriptor below `HINTED_FDS`, how its last probe said to read it (a `Verdict`). A
+    /// descriptor closed and reused for another file keeps its verdict until its next probe;
+    /// either route moves the same bytes.
     read_verdicts: Box<[AtomicU8]>,
     /// Reads per descriptor, wrapping, for `REPROBE`.
     read_counts: Box<[AtomicU8]>,
+    /// Descriptors the rings' entry pipes may still take (`take_pipe`).
+    pipe_fds: AtomicUsize,
+    /// An entry went without a pipe, which is logged once per session.
+    pipeless: AtomicBool,
 }
+
+/// A descriptor's last read probe, as `Policy::read_verdicts` keeps it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Verdict {
+    Unknown,
+    Direct,
+    Pipe,
+}
+
+impl Verdict {
+    fn load(cell: &AtomicU8) -> Self {
+        match cell.load(Ordering::Relaxed) {
+            1 => Self::Direct,
+            2 => Self::Pipe,
+            _ => Self::Unknown,
+        }
+    }
+
+    fn store(self, cell: &AtomicU8) {
+        let code = match self {
+            Self::Unknown => 0,
+            Self::Direct => 1,
+            Self::Pipe => 2,
+        };
+        cell.store(code, Ordering::Relaxed);
+    }
+}
+
+/// The share of the soft `RLIMIT_NOFILE` the entry pipes of a session may take, two
+/// descriptors each: one entry per possible CPU and queue slot (`2 x CPUs x depth`
+/// descriptors, 2048 at 128 CPUs and depth 8) would otherwise exhaust the default soft
+/// limit of 1024 and leave the filesystem none for its own files.
+const PIPE_FDS_SHARE: usize = 4;
 
 /// Descriptors the read hints cover; reads of higher ones always try direct first.
 const HINTED_FDS: usize = 4096;
@@ -117,6 +159,8 @@ impl Default for Policy {
             writes: Mutex::default(),
             read_verdicts: (0..HINTED_FDS).map(|_| AtomicU8::new(0)).collect(),
             read_counts: (0..HINTED_FDS).map(|_| AtomicU8::new(0)).collect(),
+            pipe_fds: AtomicUsize::new(pipe_fd_budget()),
+            pipeless: AtomicBool::new(false),
         }
     }
 }
@@ -160,7 +204,7 @@ impl Crossover {
             if gap < PAUSE {
                 self.record(
                     route,
-                    gap.as_nanos() as f64 * 1024.0 / f64::from(bytes.max(1)),
+                    gap.as_secs_f64() * 1e9 * 1024.0 / f64::from(bytes.max(1)),
                 );
             }
         }
@@ -228,10 +272,10 @@ impl Policy {
         if self.read_counts[fd].fetch_add(1, Ordering::Relaxed) % REPROBE == 0 {
             return ReadRoute::Probe;
         }
-        match self.read_verdicts[fd].load(Ordering::Relaxed) {
-            READ_DIRECT => ReadRoute::Direct,
-            READ_PIPE => ReadRoute::Pipe,
-            _ => ReadRoute::Probe,
+        match Verdict::load(&self.read_verdicts[fd]) {
+            Verdict::Direct => ReadRoute::Direct,
+            Verdict::Pipe => ReadRoute::Pipe,
+            Verdict::Unknown => ReadRoute::Probe,
         }
     }
 
@@ -239,12 +283,12 @@ impl Policy {
     /// `EOPNOTSUPP`, `Direct` where it took it or only found pages missing (`EAGAIN`).
     pub(crate) fn read_verdict(&self, file: BorrowedFd<'_>, route: ReadRoute) {
         let verdict = match route {
-            ReadRoute::Direct => READ_DIRECT,
-            ReadRoute::Pipe => READ_PIPE,
+            ReadRoute::Direct => Verdict::Direct,
+            ReadRoute::Pipe => Verdict::Pipe,
             ReadRoute::Probe => return,
         };
         if let Some(fd) = hinted(file) {
-            self.read_verdicts[fd].store(verdict, Ordering::Relaxed);
+            verdict.store(&self.read_verdicts[fd]);
         }
     }
 
@@ -294,25 +338,64 @@ impl Policy {
                 return *d;
             }
         }
-        // Direct I/O takes the inode lock shared and does not wait in io-wq
         let buffered = regular_file_id(file)
-            .filter(|_| !open_direct(file))
-            .map(|id| {
-                let fs = *self
-                    .filesystems
-                    .lock()
-                    .entry(id.0)
-                    .or_insert_with(|| probe(file));
-                (id, fs)
-            });
+            .filter(|_| !writes_direct(file))
+            .map(|id| (id, self.filesystem(id.0, file)));
         let d = Descriptor { buffered, uses: 0 };
         self.descriptors.lock().insert(fd, d);
         d
     }
 }
 
-const READ_DIRECT: u8 = 1;
-const READ_PIPE: u8 = 2;
+impl Policy {
+    /// What filesystem `dev`, which `file` is on, does without blocking: probed once, and
+    /// cached only when the probe could tell. Until it can, buffered writes are taken to punt,
+    /// the cheaper mistake: a pipe where a direct write would have been inline costs a copy, a
+    /// direct write that punts costs an io-wq handoff (10x at 4 KiB).
+    fn filesystem(&self, dev: u64, file: BorrowedFd<'_>) -> Fs {
+        if let Some(fs) = self.filesystems.lock().get(&dev) {
+            return *fs;
+        }
+        match probe(file) {
+            Some(fs) => *self.filesystems.lock().entry(dev).or_insert(fs),
+            None => Fs {
+                buffered_writes_inline: false,
+            },
+        }
+    }
+}
+
+impl Policy {
+    /// Takes the two descriptors of an entry pipe from the session's share
+    /// (`PIPE_FDS_SHARE`); `false` once it is used up, when the entry goes without one.
+    pub(crate) fn take_pipe(&self) -> bool {
+        self.pipe_fds
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(2)
+            })
+            .is_ok()
+    }
+
+    /// Gives back what `take_pipe` took, for a pipe that could not be made.
+    pub(crate) fn return_pipe(&self) {
+        self.pipe_fds.fetch_add(2, Ordering::Relaxed);
+    }
+
+    /// Whether this is the session's first entry without a pipe, the one to log.
+    pub(crate) fn first_without_pipe(&self) -> bool {
+        !self.pipeless.swap(true, Ordering::Relaxed)
+    }
+}
+
+/// `PIPE_FDS_SHARE` of the soft `RLIMIT_NOFILE`; no limit if it is unknown or infinite.
+fn pipe_fd_budget() -> usize {
+    match nix::sys::resource::getrlimit(nix::sys::resource::Resource::RLIMIT_NOFILE) {
+        Ok((soft, _)) if soft != nix::sys::resource::RLIM_INFINITY => {
+            usize::try_from(soft).map_or(usize::MAX, |soft| soft / PIPE_FDS_SHARE)
+        }
+        _ => usize::MAX,
+    }
+}
 
 /// `file`'s index into the read verdicts, if it has one.
 fn hinted(file: BorrowedFd<'_>) -> Option<usize> {
@@ -363,12 +446,35 @@ fn write_route_for(buffered_writes_inline: bool, contended: bool, len: u32) -> R
     Route::Direct
 }
 
-/// Probes `file`'s filesystem for buffered writes. A one-byte `RWF_NOWAIT` read changes
-/// nothing and fails with `EOPNOTSUPP` only where the file has no `FMODE_NOWAIT` (tmpfs in
-/// Linux 7.3), where io_uring hands reads and writes alike to a worker. Buffered writes need
-/// `FOP_BUFFER_WASYNC` as well, which no syscall shows: ext2/3/4 lack it (Linux 7.3), so
-/// their type decides.
-fn probe(file: BorrowedFd<'_>) -> Fs {
+/// Probes `file`'s filesystem for buffered writes; `None` when it cannot tell. A one-byte
+/// `RWF_NOWAIT` read changes nothing and fails with `EOPNOTSUPP` only where the file has no
+/// `FMODE_NOWAIT` (tmpfs in Linux 7.3), where io_uring hands reads and writes alike to a
+/// worker. A descriptor open only for writing cannot be read (`EBADF`), so the probe reads a
+/// read-only reopen of it (`/proc/self/fd`), which needs read permission on the file. Buffered
+/// writes need `FOP_BUFFER_WASYNC` as well, which no syscall shows: ext2/3/4 lack it (Linux
+/// 7.3), so their type decides.
+fn probe(file: BorrowedFd<'_>) -> Option<Fs> {
+    let ext4 = nix::sys::statfs::fstatfs(file)
+        .is_ok_and(|fs| fs.filesystem_type() == nix::sys::statfs::EXT4_SUPER_MAGIC);
+    let reads_inline = match reads_without_blocking(file) {
+        Err(nix::errno::Errno::EBADF) => reads_without_blocking(reopen_for_reading(file)?.as_fd()),
+        other => other,
+    };
+    match reads_inline {
+        Ok(reads_inline) => Some(Fs {
+            buffered_writes_inline: reads_inline && !ext4,
+        }),
+        Err(_) if ext4 => Some(Fs {
+            buffered_writes_inline: false,
+        }),
+        Err(_) => None,
+    }
+}
+
+/// Whether io_uring can read `file` inline: a one-byte `RWF_NOWAIT` read refused with
+/// `EOPNOTSUPP` says no, any other outcome yes, except `EBADF` (not open for reading), which
+/// says nothing.
+fn reads_without_blocking(file: BorrowedFd<'_>) -> Result<bool, nix::errno::Errno> {
     let mut byte = [0u8];
     let iov = libc::iovec {
         iov_base: byte.as_mut_ptr().cast(),
@@ -376,17 +482,33 @@ fn probe(file: BorrowedFd<'_>) -> Fs {
     };
     // SAFETY: `iov` describes `byte`, which outlives the call, and `file` is open.
     let res = unsafe { libc::preadv2(file.as_raw_fd(), &iov, 1, 0, libc::RWF_NOWAIT) };
-    let reads_inline = res >= 0 || nix::errno::Errno::last() != nix::errno::Errno::EOPNOTSUPP;
-    let ext4 = nix::sys::statfs::fstatfs(file)
-        .is_ok_and(|fs| fs.filesystem_type() == nix::sys::statfs::EXT4_SUPER_MAGIC);
-    Fs {
-        buffered_writes_inline: reads_inline && !ext4,
+    if res >= 0 {
+        return Ok(true);
+    }
+    match nix::errno::Errno::last() {
+        nix::errno::Errno::EOPNOTSUPP => Ok(false),
+        nix::errno::Errno::EBADF => Err(nix::errno::Errno::EBADF),
+        _ => Ok(true),
     }
 }
 
-fn open_direct(file: BorrowedFd<'_>) -> bool {
+/// The file `file` is open on, opened again read-only, if its permissions allow.
+fn reopen_for_reading(file: BorrowedFd<'_>) -> Option<std::os::fd::OwnedFd> {
+    let path = format!("/proc/self/fd/{}", file.as_raw_fd());
+    nix::fcntl::open(
+        path.as_str(),
+        nix::fcntl::OFlag::O_RDONLY | nix::fcntl::OFlag::O_CLOEXEC | nix::fcntl::OFlag::O_NOCTTY,
+        nix::sys::stat::Mode::empty(),
+    )
+    .ok()
+}
+
+/// Whether `file`'s writes take the direct route whatever its filesystem: open `O_DIRECT`,
+/// which takes the inode lock shared and does not wait in io-wq, or `O_APPEND`, which
+/// `splice` refuses (`EINVAL`), so the pipe route would only add a failed splice per write.
+fn writes_direct(file: BorrowedFd<'_>) -> bool {
     nix::fcntl::fcntl(file, nix::fcntl::FcntlArg::F_GETFL)
-        .is_ok_and(|flags| flags & libc::O_DIRECT != 0)
+        .is_ok_and(|flags| flags & (libc::O_DIRECT | libc::O_APPEND) != 0)
 }
 
 #[cfg(test)]
@@ -489,17 +611,22 @@ mod test {
     }
 
     /// Where buffered writes punt, small writes take the pipe and large ones are learned:
-    /// tried direct first, then the pipe, each costing the time to the next decision
+    /// tried direct first, then the pipe, each costing the time to the next decision. The
+    /// file's filesystem is set to punt, whatever this kernel's tmpfs does
     #[test]
     fn large_punted_writes_learn_the_crossover() {
         let policy = Arc::new(Policy::default());
-        let dir = tempfile::tempdir_in("/dev/shm").unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let file = File::create(dir.path().join("f")).unwrap();
+        let (dev, _) = regular_file_id(file.as_fd()).unwrap();
+        policy.filesystems.lock().insert(
+            dev,
+            Fs {
+                buffered_writes_inline: false,
+            },
+        );
         let fs = policy.descriptor(file.as_fd()).buffered.unwrap().1;
-        if fs.buffered_writes_inline {
-            eprintln!("skipping: tmpfs writes buffered data inline on this kernel");
-            return;
-        }
+        assert!(!fs.buffered_writes_inline);
         assert_eq!(policy.write_route(file.as_fd(), 4096).0, Route::Pipe);
         let (route, pending) = policy.write_route(file.as_fd(), LEARN_FROM);
         assert_eq!(route, Route::Direct, "unknown, tried first");
@@ -542,7 +669,7 @@ mod test {
         );
         assert_eq!(policy.read_route(b.as_fd()), ReadRoute::Direct);
         // SAFETY: a descriptor number past the verdicts, never closed or used for I/O here.
-        let high = unsafe { BorrowedFd::borrow_raw(HINTED_FDS as i32 + 7) };
+        let high = unsafe { BorrowedFd::borrow_raw(i32::try_from(HINTED_FDS).unwrap() + 7) };
         policy.read_verdict(high, ReadRoute::Pipe);
         assert_eq!(policy.read_route(high), ReadRoute::Probe);
     }
@@ -557,13 +684,94 @@ mod test {
         assert_eq!((route, in_flight.is_none()), (Route::Direct, true));
     }
 
+    /// Files open `O_APPEND`, which `splice` refuses, and `O_DIRECT` write direct, uncounted
+    #[test]
+    fn append_and_direct_files_write_direct() {
+        let policy = Arc::new(Policy::default());
+        let dir = tempfile::tempdir_in("/dev/shm").unwrap();
+        let path = dir.path().join("f");
+        let append = File::options()
+            .append(true)
+            .create(true)
+            .open(&path)
+            .unwrap();
+        // Set to punt, so a plain descriptor of the file would take the pipe at 4 KiB
+        let (dev, _) = regular_file_id(append.as_fd()).unwrap();
+        policy.filesystems.lock().insert(
+            dev,
+            Fs {
+                buffered_writes_inline: false,
+            },
+        );
+        let plain = File::options().write(true).open(&path).unwrap();
+        assert_eq!(policy.write_route(plain.as_fd(), 4096).0, Route::Pipe);
+        let (route, in_flight) = policy.write_route(append.as_fd(), 4096);
+        assert_eq!((route, in_flight.is_none()), (Route::Direct, true));
+    }
+
+    /// The entry pipes take at most their share of the descriptor limit
+    #[test]
+    fn entry_pipes_stay_within_their_share_of_descriptors() {
+        let policy = Policy::default();
+        policy.pipe_fds.store(5, Ordering::Relaxed);
+        assert!(policy.take_pipe());
+        assert!(policy.take_pipe());
+        assert!(!policy.take_pipe(), "1 descriptor left");
+        policy.return_pipe();
+        assert!(policy.take_pipe());
+        assert!(policy.first_without_pipe());
+        assert!(!policy.first_without_pipe(), "logged once");
+    }
+
+    /// verify-e6d: the filesystem's verdict must not depend on the descriptor's access mode;
+    /// a write-only descriptor is probed through a read-only reopen
+    #[test]
+    fn verify_probe_ignores_the_access_mode() {
+        let dir = tempfile::tempdir_in("/dev/shm").unwrap();
+        let path = dir.path().join("f");
+        let write_only = File::create(&path).unwrap();
+        let read_write = File::options().read(true).write(true).open(&path).unwrap();
+        let inline = |file: &File| probe(file.as_fd()).map(|fs| fs.buffered_writes_inline);
+        assert!(inline(&read_write).is_some());
+        assert_eq!(
+            inline(&write_only),
+            inline(&read_write),
+            "O_WRONLY vs O_RDWR on one tmpfs file"
+        );
+    }
+
+    /// A write-only descriptor whose file cannot be reopened for reading tells nothing: its
+    /// filesystem is not cached, and its writes are taken to punt until a probe can tell
+    #[test]
+    fn an_unreadable_file_leaves_its_filesystem_unknown() {
+        let dir = tempfile::tempdir_in("/dev/shm").unwrap();
+        let path = dir.path().join("f");
+        let write_only = File::create(&path).unwrap();
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o200))
+            .unwrap();
+        if reopen_for_reading(write_only.as_fd()).is_some() {
+            eprintln!("skipping: the file can still be read (CAP_DAC_OVERRIDE)");
+            return;
+        }
+        assert!(probe(write_only.as_fd()).is_none());
+        let policy = Policy::default();
+        let d = policy.descriptor(write_only.as_fd());
+        assert!(!d.buffered.unwrap().1.buffered_writes_inline);
+        assert!(policy.filesystems.lock().is_empty(), "not cached");
+    }
+
     /// tmpfs files reject `RWF_NOWAIT` reads where they lack `FMODE_NOWAIT`; whatever this
     /// kernel says, the probe agrees with a `preadv2` of the same file
     #[test]
     fn the_read_probe_matches_preadv2() {
         let dir = tempfile::tempdir_in("/dev/shm").unwrap();
-        let file = File::create(dir.path().join("f")).unwrap();
-        let fs = probe(file.as_fd());
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(dir.path().join("f"))
+            .unwrap();
+        let fs = probe(file.as_fd()).expect("a readable file tells");
         let mut byte = [0u8];
         let iov = libc::iovec {
             iov_base: byte.as_mut_ptr().cast(),
@@ -571,9 +779,9 @@ mod test {
         };
         // SAFETY: as in `probe`.
         let res = unsafe { libc::preadv2(file.as_raw_fd(), &iov, 1, 0, libc::RWF_NOWAIT) };
+        assert!(res >= 0 || nix::errno::Errno::last() != nix::errno::Errno::EBADF);
         let refused = res < 0 && nix::errno::Errno::last() == nix::errno::Errno::EOPNOTSUPP;
-        if refused {
-            assert!(!fs.buffered_writes_inline);
-        }
+        // tmpfs is not ext4, so its reads decide
+        assert_eq!(fs.buffered_writes_inline, !refused, "preadv2 gave {res}");
     }
 }

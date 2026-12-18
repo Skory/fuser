@@ -38,7 +38,8 @@ New features:
   zero-copied READ or WRITE whose file io_uring would hand to a worker thread (buffered writes
   on ext4 and tmpfs, reads on tmpfs, a buffered write to a file that has another
   in flight) moves its pages through a per-entry pipe and `splice`, inline, instead. The bytes
-  moved are the same
+  moved are the same. The pipes take two file descriptors per ring entry (2 x possible CPUs x
+  queue depth), at most a quarter of the soft `RLIMIT_NOFILE`
 * Over `/dev/fuse` on Linux, `ReplyData::read_from()` of two pages or more splices the file
   through a per-thread pipe to the device, as libfuse does, so the kernel copies the data once
   instead of `pread` and `writev` copying it twice. Without `CAP_SYS_RESOURCE` the pipe grows
