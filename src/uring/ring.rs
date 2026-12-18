@@ -2566,13 +2566,19 @@ impl Ring {
     /// Whether every entry waits in the kernel for a request: none is held by userspace, has
     /// a reply or a fixed operation queued, or is in a fixed operation.
     fn idle(&self) -> bool {
-        let live = self.live.lock();
-        live.outstanding == 0
-            && live.pending.is_empty()
-            && self
-                .entries
-                .iter()
-                .all(|e| matches!(*e.state.lock(), EntryState::InKernel { .. }))
+        {
+            let live = self.live.lock();
+            if live.outstanding != 0 || !live.pending.is_empty() {
+                return false;
+            }
+        }
+        // Each state is locked with `live` released, as the lock order wants: a late or
+        // duplicate commit holds an entry's state while it waits for `live`. Only the ring
+        // thread, which is here, moves an entry out of `InKernel`, so an entry found there
+        // stays there until this returns
+        self.entries
+            .iter()
+            .all(|e| matches!(*e.state.lock(), EntryState::InKernel { .. }))
     }
 
     /// Releases the payload buffers' pages after an idle wait of `serve` timed out, if the ring
@@ -3428,6 +3434,88 @@ pub(crate) mod test {
             let byte = unsafe { ring.mem.payload(1).as_ptr().read() };
             assert_eq!(byte == 0, released, "{case}: payload byte {byte:#x}");
         }
+    }
+
+    /// A commit that waits for `live` while holding an entry's state, as a late or duplicate
+    /// one does in `begin`, does not deadlock with the ring thread checking whether it is idle
+    #[test]
+    fn an_idle_check_takes_no_entry_lock_under_live() {
+        let ring = fake_ring(2, true);
+        for idx in 0..2 {
+            set_in_kernel(&ring, idx, 0);
+        }
+        let (held_tx, held) = mpsc::channel();
+        let committer = thread::spawn({
+            let ring = Arc::clone(&ring);
+            move || {
+                let _state = ring.entries[0].state.lock();
+                held_tx.send(()).unwrap();
+                // Long enough for the idle check to be waiting for this state
+                thread::sleep(Duration::from_millis(100));
+                let _live = ring.live.lock();
+            }
+        });
+        held.recv().unwrap();
+        let (idle_tx, idle) = mpsc::channel();
+        thread::spawn({
+            let ring = Arc::clone(&ring);
+            move || idle_tx.send(ring.idle()).unwrap()
+        });
+        assert_eq!(
+            idle.recv_timeout(Duration::from_secs(10)),
+            Ok(true),
+            "the idle check and a commit holding an entry's state deadlocked"
+        );
+        committer.join().unwrap();
+        for idx in 0..2 {
+            *ring.entries[idx].state.lock() = EntryState::Dead;
+        }
+        ring.live.lock().in_kernel = 0;
+    }
+
+    /// The counts can say idle while an entry is not waiting in the kernel: one in a fixed
+    /// operation is counted in `in_kernel`. A ring releases its payloads only when every
+    /// entry's own state says it waits there
+    #[test]
+    fn an_idle_ring_keeps_its_payloads_while_an_entry_is_in_a_fixed_operation() {
+        let Some(mut io) = try_ring_io(16, 32) else {
+            return;
+        };
+        io.enable().unwrap();
+        let ring = fake_ring(2, true);
+        ring.release_idle_after(Duration::from_millis(1));
+        set_in_kernel(&ring, 0, 0);
+        for idx in 0..2 {
+            // SAFETY: test-owned buffer of `buf_size` bytes, no command pending on it.
+            unsafe {
+                ring.mem
+                    .payload(idx)
+                    .as_ptr()
+                    .write_bytes(0xcd, ring.buf_size())
+            };
+        }
+        *ring.entries[1].state.lock() = EntryState::Io {
+            commit_id: 5,
+            op: FixedOp::new(OpFile::Bounce, 0, 4096, Then::ReadReply),
+            pushed: true,
+        };
+        ring.live.lock().in_kernel += 1;
+        {
+            let live = ring.live.lock();
+            assert!(live.outstanding == 0 && live.pending.is_empty());
+            assert_eq!(live.in_kernel, ring.entries.len(), "the counts say idle");
+        }
+        assert!(
+            !ring.release_if_idle(&mut io),
+            "released with an entry in a fixed operation"
+        );
+        // SAFETY: nothing else touches entry 1's buffer.
+        let byte = unsafe { ring.mem.payload(1).as_ptr().read() };
+        assert_eq!(byte, 0xcd);
+        for idx in 0..2 {
+            *ring.entries[idx].state.lock() = EntryState::Dead;
+        }
+        ring.live.lock().in_kernel = 0;
     }
 
     /// A ring with an entry held by userspace is not idle: it does not release its payloads,
