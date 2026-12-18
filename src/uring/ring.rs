@@ -151,6 +151,9 @@ pub(crate) fn ring_sizes(entries: usize) -> (u32, u32) {
 /// The io_uring instance, owned by the ring thread alone; nothing else may touch it.
 pub(crate) struct RingIo {
     io: IoUring<squeue::Entry128, cqueue::Entry>,
+    /// The batch `flush_pending` swaps with `Live::pending`, kept so that neither allocates
+    /// per request.
+    batch: Vec<u32>,
     #[cfg(test)]
     hooks: test::IoHooks,
 }
@@ -169,6 +172,7 @@ impl RingIo {
             .build(sq_entries)?;
         Ok(Self {
             io,
+            batch: Vec::new(),
             #[cfg(test)]
             hooks: test::IoHooks::default(),
         })
@@ -2082,12 +2086,15 @@ impl Ring {
     fn flush_pending(&self, io: &mut RingIo) -> io::Result<()> {
         #[cfg(test)]
         self.hooks.inject(io)?;
+        let mut batch = std::mem::take(&mut io.batch);
         loop {
-            let pending = std::mem::take(&mut self.live.lock().pending);
-            if pending.is_empty() {
+            // The emptied batch goes back as `pending`, its capacity with it
+            std::mem::swap(&mut self.live.lock().pending, &mut batch);
+            if batch.is_empty() {
+                io.batch = batch;
                 return Ok(());
             }
-            for idx in pending {
+            for idx in batch.drain(..) {
                 self.flush_one(io, idx)?;
             }
         }
@@ -3994,6 +4001,54 @@ pub(crate) mod test {
         // A CQE for an entry that is not counted does not underflow the count
         ring.retire(&ring.entries[0], None);
         assert_eq!(ring.live.lock().in_kernel, 0);
+    }
+
+    /// Not a check but a measurement: nanoseconds per 4 KiB READ of the ring's own path, with
+    /// no kernel and no filesystem: `handle_fetch` (the header copy, the request's parse), a
+    /// `fill_stale` reply, and `flush_pending` of its commit, whose SQE is captured instead of
+    /// submitted. It is what fuser spends per request that libfuse may not.
+    ///
+    /// `cargo test --release --features io-uring --lib -- --ignored ring_path_cost --nocapture`
+    #[test]
+    #[ignore = "a measurement; run it with --ignored"]
+    fn ring_path_cost() {
+        let Some(mut io) = try_ring_io(64, 128) else {
+            return;
+        };
+        io.hooks.captured = Some(Vec::new());
+        let ring = fake_ring(1, true);
+        ring.ring_thread.set(thread::current().id()).ok();
+        let e = &ring.entries[0];
+        let read_in = abi::fuse_read_in {
+            fh: 1,
+            offset: 0,
+            size: 4096,
+            read_flags: 0,
+            lock_owner: 0,
+            flags: 0,
+            padding: 0,
+        };
+        let mut handler = |commit: RingCommit, request: SplitRequest<'_>| {
+            let request = request.parse().unwrap();
+            std::hint::black_box(request.operation().unwrap());
+            commit.fill_stale(4096, |buf| Ok(buf.len())).unwrap();
+        };
+        set_in_kernel(&ring, 0, 0);
+        let n = 200_000u64;
+        for round in 0..5 {
+            let start = Instant::now();
+            for i in 0..n {
+                let unique = round * n + i + 1;
+                fake_fetch(e, unique, fuse_opcode::FUSE_READ, read_in.as_bytes(), &[]);
+                ring.handle_fetch(e, &mut handler);
+                ring.flush_pending(&mut io).unwrap();
+                io.hooks.captured.as_mut().unwrap().clear();
+            }
+            let ns = start.elapsed().as_nanos() as f64 / n as f64;
+            eprintln!("ring path: {ns:.0} ns per 4 KiB READ (round {round})");
+        }
+        *e.state.lock() = EntryState::Dead;
+        ring.live.lock().in_kernel = 0;
     }
 
     /// The commit from inside the handler must not self-deadlock

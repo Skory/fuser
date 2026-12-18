@@ -15,6 +15,8 @@
 #           cpu-clock samples land mostly in idle): per syscall number its count, total time
 #           and the part of it spent off CPU; time in user space between syscalls; and with
 #           PROFILE_FIO=1 the same for the reader, fio (LABEL.lat)
+#   fuse    bpftrace of the kernel's FUSE_READs during the run: count, reply sizes, send-to-reply
+#           times, most in flight at once (LABEL.fuse)
 set -eu
 phase=$1 label=$2 pid=$3
 out=${PROFILE_OUT:-/var/out/profile}
@@ -70,6 +72,28 @@ start_lat() {
   kill -0 "$(cat "$state")" || { echo "profile.sh: bpftrace failed" >&2; exit 1; }
 }
 
+# fuse mode: the kernel's FUSE_READs during the run, whichever mount serves them (one runs at
+# a time): replies' sizes, send-to-reply time, and the most in flight at once
+start_fuse() {
+  bpftrace -q -o "$out/$label.fuse" -e '
+    tracepoint:fuse:fuse_request_send /args.opcode == 15/ {
+      @sent[args.unique] = nsecs; @in_flight = @in_flight + 1;
+      if (@in_flight > @max_in_flight) { @max_in_flight = @in_flight; }
+      @reads = count();
+    }
+    tracepoint:fuse:fuse_request_end /@sent[args.unique]/ {
+      @reply_bytes = hist(args.len - 16);
+      @reply_us = hist((nsecs - @sent[args.unique]) / 1000);
+      @reply_us_sum = sum((nsecs - @sent[args.unique]) / 1000);
+      @in_flight = @in_flight - 1; delete(@sent[args.unique]);
+    }
+    END { clear(@sent); }
+  ' &
+  echo $! > "$state"
+  sleep 3
+  kill -0 "$(cat "$state")" || { echo "profile.sh: bpftrace failed" >&2; exit 1; }
+}
+
 case $phase.$mode in
   start.stat)
     perf stat -x, -o "$out/$label.stat" -p "$pid" \
@@ -92,6 +116,7 @@ case $phase.$mode in
     done ;;
   start.bpf) start_bpf ;;
   start.lat) start_lat ;;
+  start.fuse) start_fuse ;;
   stop.record)
     p=$(cat "$state")
     kill $(cat /proc/$p/task/*/children)
