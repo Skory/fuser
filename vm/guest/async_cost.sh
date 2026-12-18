@@ -12,9 +12,12 @@
 #   async-dio  async_zc_passthrough --zero-copy --direct-io (FOPEN_DIRECT_IO and parallel
 #              direct writes on O_DIRECT opens, as bench_fs --cached)
 #   sync-dio   zc_passthrough --zero-copy --direct-io
-#   async-dio-y  async-dio --yield-once: reads and writes wait once, so they answer from a
-#              runtime thread, as a filesystem whose data arrives later does
-#   async-dio-y-wN  async-dio-y on a runtime of N worker threads (--runtime-workers N)
+# An async arm takes options after a +, each its own: +yield, +sleep, +blocking or +task make
+# reads and writes wait first (--wait: a wake that comes at once, a tokio timer of WAIT_US
+# (50), an empty job on tokio's blocking pool, an answer from a runtime task over a channel),
+# so they answer once woken, as a filesystem whose data arrives later does; +wN runs on a
+# runtime of N worker threads (--runtime-workers N); +ring polls a method that waits on its
+# ring thread (--resume ring, AsyncAdapter::resume_on). E.g. async-dio+sleep+ring.
 # ARM@TAG runs the arm on the binary EXAMPLE-TAG beside the example (a build of another commit).
 # Rows (ROWS): rw:bs:jobs, e.g. read:128k:1. REPS (5), SECS (5 s per run), PERF (a directory
 # under /var/out: after the measured runs, per arm and row one run under perf stat of the
@@ -46,24 +49,31 @@ for arm in $arms; do
   # ARM@TAG runs the binary EXAMPLE-TAG beside the example, such as a build of another commit
   tag=
   case $arm in *@*) tag=-${arm#*@} ;; esac
-  case ${arm%@*} in
+  name=${arm%@*}
+  # The options after the arm's name, as arguments
+  opts=
+  for opt in $(echo "$name" | tr + ' ' | cut -d' ' -f2- -s); do
+    case $opt in
+      yield|sleep|blocking|task) opts="$opts --wait $opt --wait-us ${WAIT_US:-50}" ;;
+      w[0-9]*) opts="$opts --runtime-workers ${opt#w}" ;;
+      ring) opts="$opts --resume ring" ;;
+      *) echo "unknown option $opt of $arm"; exit 2 ;;
+    esac
+  done
+  case ${name%%+*} in
     bench) set -- "$ex/bench_fs$tag" "$mnt" $common --io-uring --io-uring-zero-copy --cached \
              --backing /tmp/b/d/data ;;
     sync) set -- "$ex/zc_passthrough$tag" "$mnt" $common --zero-copy --backing /tmp/b/d ;;
     sync-dio) set -- "$ex/zc_passthrough$tag" "$mnt" $common --zero-copy --direct-io \
                 --backing /tmp/b/d ;;
-    async) set -- "$ex/async_zc_passthrough$tag" "$mnt" $common --zero-copy \
+    async) set -- "$ex/async_zc_passthrough$tag" "$mnt" $common --zero-copy $opts \
              --backing /tmp/b/d ;;
     async-dio) set -- "$ex/async_zc_passthrough$tag" "$mnt" $common --zero-copy --direct-io \
-                 --backing /tmp/b/d ;;
-    async-dio-y) set -- "$ex/async_zc_passthrough$tag" "$mnt" $common --zero-copy --direct-io \
-                   --yield-once --backing /tmp/b/d ;;
-    async-dio-y-w*) set -- "$ex/async_zc_passthrough$tag" "$mnt" $common --zero-copy \
-                      --direct-io --yield-once --runtime-workers "${arm##*-w}" --backing /tmp/b/d ;;
+                 $opts --backing /tmp/b/d ;;
     *) echo "unknown arm $arm"; exit 2 ;;
   esac
   RUST_LOG=warn,fuser::session=debug "$@" > "/tmp/log-$arm" 2>&1 &
-  eval "pid_$(echo "$arm" | tr -- -@ __)=$!"
+  eval "pid_$(echo "$arm" | tr -- -@+ ___)=$!"
   pids="$pids $!"
   n=0
   until grep -q " $mnt " /proc/mounts; do
@@ -74,7 +84,7 @@ for arm in $arms; do
   grep -m1 'mode' "/tmp/log-$arm" || true
 done
 
-pid_of() { eval "echo \$pid_$(echo "$1" | tr -- -@ __)"; }
+pid_of() { eval "echo \$pid_$(echo "$1" | tr -- -@+ ___)"; }
 
 # Context switches (voluntary + involuntary) of every thread of $1, and its CPU ticks
 csw() { cat /proc/"$1"/task/*/status | awk '/ctxt_switches/ { n += $2 } END { print n }'; }
@@ -131,7 +141,7 @@ if [ -n "${PERF:-}" ]; then
   for row in $rows; do
     for arm in $arms; do
       pid=$(pid_of "$arm")
-      tag=$(echo "$arm" | tr @ -)-$(echo "$row" | tr : -)
+      tag=$(echo "$arm" | tr @+ --)-$(echo "$row" | tr : -)
       # Counts of the server's threads alone, then a system-wide profile of another run
       perf stat -e "$events" -p "$pid" -o "$dir/$tag.stat.txt" -- sleep "$secs" &
       rec=$!

@@ -14,6 +14,7 @@ pub(crate) mod fetch;
 pub(crate) mod mem;
 pub(crate) mod policy;
 pub(crate) mod ring;
+pub(crate) mod tasks;
 
 use std::fmt;
 use std::fs;

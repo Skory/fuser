@@ -50,8 +50,9 @@ rmp-serde = "1.3.1"
 serde = { version = "1.0.229", features = ["std", "derive"] }
 tempfile = "3.27.0"
 nix = { version = "0.32.0", features = ["poll", "fs", "ioctl", "mman"] }
-# The locks of the examples and of the tests of the async API, which need no runtime
-tokio = { version = "1.54.1", features = ["sync"] }
+# The locks of the examples and of the tests of the async API, which need no runtime, and the
+# timers of `async_zc_passthrough --wait sleep`
+tokio = { version = "1.54.1", features = ["sync", "time"] }
 
 [build-dependencies]
 pkg-config = "0.3.34"
