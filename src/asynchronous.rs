@@ -3878,6 +3878,8 @@ mod tests {
     #[derive(Debug, PartialEq)]
     enum Event {
         Started,
+        /// Of an `InterruptTeller`
+        Interrupted,
         Dropped,
         Destroyed,
     }
@@ -4014,6 +4016,33 @@ mod tests {
             self.send(Event::Started);
             self.let_go.notified().await;
             Ok(())
+        }
+    }
+
+    /// A `Waiter` whose `flush`, still waiting, sends on once it was polled after its request
+    /// was interrupted: then the method was not dropped where it waits for the interrupt
+    struct InterruptTeller(Waiter);
+
+    impl AsyncFilesystem for InterruptTeller {
+        async fn flush(
+            &self,
+            context: &RequestContext,
+            ino: INodeNo,
+            fh: FileHandle,
+            lock_owner: LockOwner,
+        ) -> Result<()> {
+            let mut flush = pin!(self.0.flush(context, ino, fh, lock_owner));
+            let mut told = false;
+            poll_fn(|cx| {
+                let flushed = flush.as_mut().poll(cx);
+                // Leaves the waker for an interrupt that comes later
+                if flushed.is_pending() && !told && context.interrupt.poll_interrupted(cx) {
+                    told = true;
+                    self.0.send(Event::Interrupted);
+                }
+                flushed
+            })
+            .await
         }
     }
 
@@ -6301,7 +6330,20 @@ mod tests {
     /// kernel interrupts each of those flushes
     #[test]
     fn a_flush_is_not_interrupted() {
-        assert_eq!(reply_despite_an_interrupt(flush_request()), (0, vec![]));
+        let (fs, events) = Waiter::new();
+        let let_go = fs.let_go.clone();
+        let (se, mut kernel) = event_loop(InterruptTeller(fs));
+        let event = || events.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        let flush = flush_request();
+        let unique = flush.unique();
+        let handled = dispatch_apart(&se, flush);
+        assert_eq!(event(), Event::Started);
+        dispatch(&se, interrupt_request(unique));
+        assert_eq!(event(), Event::Interrupted);
+        let_go.notify_one();
+        assert_eq!(reply(&mut kernel), (0, vec![]));
+        handled.join().unwrap();
     }
 
     /// The kernel interrupts such a flush as soon as it was read, so that another event loop

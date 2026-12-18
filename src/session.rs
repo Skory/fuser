@@ -2494,8 +2494,12 @@ mod test {
 
         use crate::RequestId;
 
-        /// How long interrupts are answered `EAGAIN` for
+        /// How long interrupts are answered `EAGAIN` for at least, so that they are passed on
+        /// again several times
         const RECORDING: Duration = Duration::from_millis(300);
+        /// How long they are at most, should the other request not be answered meanwhile, so
+        /// that the test fails rather than hangs
+        const GIVE_UP: Duration = Duration::from_secs(5);
 
         #[derive(Default)]
         struct Shared {
@@ -2503,6 +2507,9 @@ mod test {
             caller: AtomicU32,
             /// That request is held, and its session thread with it
             holding: AtomicBool,
+            /// Another request was answered, so that interrupts need no longer be answered
+            /// `EAGAIN`
+            other_answered: AtomicBool,
             interrupted: Mutex<bool>,
             wake: parking_lot::Condvar,
             /// When interrupt() was first called, and how often it has been
@@ -2542,7 +2549,9 @@ mod test {
             fn interrupt(&self, _req: &Request, _unique: RequestId) -> Result<(), Errno> {
                 self.0.calls.fetch_add(1, Ordering::SeqCst);
                 let first = *self.0.first.lock().get_or_insert_with(Instant::now);
-                if first.elapsed() < RECORDING {
+                let recorded =
+                    self.0.other_answered.load(Ordering::SeqCst) && first.elapsed() >= RECORDING;
+                if !recorded && first.elapsed() < GIVE_UP {
                     return Err(Errno::EAGAIN);
                 }
                 *self.0.interrupted.lock() = true;
@@ -2616,11 +2625,10 @@ mod test {
             "the interrupt reached the filesystem"
         );
 
-        // Another request, while the interrupt is answered EAGAIN
-        let asked = Instant::now();
+        // Another request, while the interrupt is answered EAGAIN, as it is until then
         let other = std::fs::metadata(&mountpoint);
-        let took = asked.elapsed();
-        let still_eagain = fs.first.lock().unwrap().elapsed() < RECORDING;
+        let taken_meanwhile = *fs.interrupted.lock();
+        fs.other_answered.store(true, Ordering::SeqCst);
 
         let result = caller.join().unwrap();
         let calls = fs.calls.load(Ordering::SeqCst);
@@ -2629,8 +2637,8 @@ mod test {
 
         assert_eq!(other.unwrap_err().raw_os_error(), Some(libc::EIO));
         assert!(
-            still_eagain && took < RECORDING / 2,
-            "another request took {took:?} while an interrupt was answered EAGAIN"
+            !taken_meanwhile,
+            "another request was answered only once the interrupt was no longer answered EAGAIN"
         );
         assert_eq!(
             result
