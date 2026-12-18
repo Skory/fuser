@@ -30,13 +30,13 @@ use crate::interrupt::LoopRequests;
 use crate::ll::Generation;
 use crate::ll::INodeNo;
 use crate::ll::flags::fopen_flags::FopenFlags;
+use crate::ll::reply::CopyCount;
 use crate::ll::reply::DirEntList;
 use crate::ll::reply::DirEntOffset;
 use crate::ll::reply::DirEntPlusList;
 use crate::ll::reply::DirEntry;
 use crate::ll::reply::DirEntryPlus;
 use crate::ll::reply::Response;
-use crate::ll::reply::WriteCount;
 use crate::ll::{self};
 use crate::passthrough::BackingId;
 #[cfg(all(feature = "io-uring", target_os = "linux"))]
@@ -1788,21 +1788,21 @@ impl ReplyXattr {
 #[derive(Debug)]
 pub struct ReplyCopy {
     reply: ReplyRaw,
-    count: WriteCount,
+    count: CopyCount,
 }
 
 impl Reply for ReplyCopy {
     fn new(unique: ll::RequestId, sender: ReplySender) -> ReplyCopy {
         ReplyCopy {
             reply: Reply::new(unique, sender),
-            count: WriteCount::U32,
+            count: CopyCount::U32,
         }
     }
 }
 
 impl ReplyCopy {
     /// This reply, for a request whose count goes back in `count`
-    pub(crate) fn with_count(mut self, count: WriteCount) -> Self {
+    pub(crate) fn with_count(mut self, count: CopyCount) -> Self {
         self.count = count;
         self
     }
@@ -1815,8 +1815,8 @@ impl ReplyCopy {
     /// would answer a count larger than it asked for.
     pub fn copied(self, count: u64) {
         match self.count {
-            WriteCount::U64 => self.reply.send_ll(&ll::ResponseStruct::new_copy(count)),
-            WriteCount::U32 => match u32::try_from(count) {
+            CopyCount::U64 => self.reply.send_ll(&ll::ResponseStruct::new_copy(count)),
+            CopyCount::U32 => match u32::try_from(count) {
                 Ok(count) => self.reply.send_ll(&ll::ResponseStruct::new_write(count)),
                 Err(_) => {
                     error!("ReplyCopy: count {count} does not fit the 32-bit reply");
@@ -2199,7 +2199,7 @@ mod test {
             ],
         });
         let reply: ReplyCopy = Reply::new(ll::RequestId(0xdeadbeef), sender);
-        reply.with_count(WriteCount::U64).copied(0x5_1122_3344);
+        reply.with_count(CopyCount::U64).copied(0x5_1122_3344);
     }
 
     /// A count that a 32-bit reply cannot hold is answered with `EIO`, not cut short
