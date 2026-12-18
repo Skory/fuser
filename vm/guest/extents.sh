@@ -159,9 +159,17 @@ midchain() {
   ends_within $pid 30 || { fail "$name: server alive 30 s after the teardown"; kill -9 $pid; }
   wait $pid 2>/dev/null
   wait $reader 2>/dev/null
+  # One list, taken once per pass, is both the check and the message
   i=0
-  while [ -n "$(d_state)" ] && [ $i -lt 50 ]; do sleep 0.2; i=$((i + 1)); done
-  [ -z "$(d_state)" ] || fail "$name: tasks in D state: $(d_state)"
+  stuck=$(d_state)
+  while [ -n "$stuck" ] && [ $i -lt 50 ]; do sleep 0.2; i=$((i + 1)); stuck=$(d_state); done
+  if [ -n "$stuck" ]; then
+    fail "$name: tasks in D state: $stuck"
+    for task in $stuck; do
+      echo "--- /proc/${task%%/*}/stack ($task)"
+      cat "/proc/${task%%/*}/stack" 2>/dev/null
+    done
+  fi
   if grep -q " $mnt " /proc/self/mountinfo; then fail "$name: still mounted"; umount -l "$mnt"; fi
   if grep -q panicked "$log"; then fail "$name: server panicked"; cat "$log"; fi
 }

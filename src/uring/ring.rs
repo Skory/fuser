@@ -88,7 +88,9 @@ const FIXED_OP: u64 = 1 << 62;
 /// answered with what landed: io_uring punts or polls regular files, pipes and sockets instead
 /// of returning `-EAGAIN`, so reaching this means a source that never makes progress.
 const OP_RETRIES: u32 = 1000;
-/// Extents of a zero-copied READ read at once beside its first (`Lanes`).
+/// Extents of a zero-copied READ read at once beside its first (`Lanes`). Each is a CQE the
+/// ring may owe, so a zero-copy ring's CQ is sized for `1 + LANES` per entry (`ring_sizes`),
+/// and an entry of a ring too large for that gets fewer (`lane_window`).
 const LANES: usize = 16;
 /// Where a fixed operation's `user_data` carries its lane, between the `qid` and `FIXED_OP`:
 /// 0 for the operation's own read or write, `slot + 1` for the lane in `Lanes::slots[slot]`.
@@ -149,10 +151,14 @@ pub(crate) enum Setup {
 }
 
 /// Submission and completion queue sizes for a ring of `entries` entries. The kernel needs
-/// `cq >= sq` when the CQ size is given explicitly.
-pub(crate) fn ring_sizes(entries: usize) -> (u32, u32) {
+/// `cq >= sq` when the CQ size is given explicitly. An entry owes at most one CQE at a time,
+/// its command's or its fixed operation's, except on a `zero_copy` ring, where a READ's lanes
+/// add up to `LANES` more: the CQ holds them all, up to the kernel's limit, past which
+/// `lane_window` gives each entry fewer lanes.
+pub(crate) fn ring_sizes(entries: usize, zero_copy: bool) -> (u32, u32) {
     let sq = entries.next_power_of_two().clamp(8, IORING_MAX_ENTRIES);
-    let cq = (2 * entries)
+    let per_entry = if zero_copy { 1 + LANES } else { 2 };
+    let cq = (per_entry * entries)
         .next_power_of_two()
         .clamp(sq, 2 * IORING_MAX_ENTRIES);
     if entries > IORING_MAX_ENTRIES {
@@ -162,6 +168,16 @@ pub(crate) fn ring_sizes(entries: usize) -> (u32, u32) {
         );
     }
     (sq as u32, cq as u32)
+}
+
+/// Lanes each entry of a zero-copy ring of `entries` entries may have in flight beside its own
+/// read: what the CQ of `ring_sizes` holds, so that the ring never owes more CQEs than fit,
+/// up to `LANES` and at least 1 (the CQ holds two per entry at the least).
+fn lane_window(entries: usize) -> usize {
+    let (_, cq) = ring_sizes(entries, true);
+    (cq as usize / entries.max(1))
+        .saturating_sub(1)
+        .clamp(1, LANES)
 }
 
 /// The io_uring instance, owned by the ring thread alone; nothing else may touch it.
@@ -696,14 +712,15 @@ struct FixedOp {
 /// into its place in the pages, up to `LANES` in flight beside the first extent's read. The
 /// reply is the bytes up to the first extent that ended early (its file ended, or it failed),
 /// so it is a contiguous prefix of the extents, as on the copied path; lanes after that one
-/// are not pushed, and those already in flight are waited for.
-#[derive(Debug)]
+/// are not pushed, and those already in flight are waited for, so a reply that ends early
+/// still waits for a slow source (a pipe, a network file) behind it.
+#[derive(Debug, Default)]
 struct Lanes {
     lanes: Vec<Lane>,
     /// Lanes pushed so far, in order.
     next: usize,
-    /// The lane in flight under each tag (`LANE_SHIFT`): `LANES` of them, or one per lane
-    /// when there are fewer.
+    /// The lane in flight under each tag (`LANE_SHIFT`): the ring's `lane_window`, or one per
+    /// lane when there are fewer.
     slots: Vec<Option<usize>>,
     /// The outcome of the first extent's read, once its last CQE came.
     lead: Option<Result<u32, Errno>>,
@@ -734,8 +751,9 @@ enum LaneState {
 }
 
 impl Lanes {
-    /// `extents` in order, the first landing `at` bytes into the pages.
-    fn new(extents: impl IntoIterator<Item = Extent>, mut at: u32) -> Self {
+    /// `extents` in order, the first landing `at` bytes into the pages, at most `window` in
+    /// flight.
+    fn new(extents: impl IntoIterator<Item = Extent>, mut at: u32, window: usize) -> Self {
         let lanes: Vec<Lane> = extents
             .into_iter()
             .map(|extent| {
@@ -752,7 +770,7 @@ impl Lanes {
             .collect();
         Self {
             cut: lanes.len(),
-            slots: vec![None; lanes.len().min(LANES)],
+            slots: vec![None; lanes.len().min(window)],
             lanes,
             next: 0,
             lead: None,
@@ -914,18 +932,19 @@ impl FixedOp {
             done: 0,
             retries: 0,
             then,
-            lanes: Lanes::new([], 0),
+            lanes: Lanes::default(),
         }
     }
 
-    /// The `READ_FIXED`s of `extents`, in order, into a READ's pages; `None` when none has a
-    /// byte to read. Empty extents are dropped here, so a zero-byte result always means the
-    /// file ended, never an extent with nothing to read.
-    fn read(extents: impl IntoIterator<Item = Extent>) -> Option<Self> {
+    /// The `READ_FIXED`s of `extents`, in order, into a READ's pages, at most `window` lanes
+    /// at once beside the first; `None` when none has a byte to read. Empty extents are dropped
+    /// here, so a zero-byte result always means the file ended, never an extent with nothing
+    /// to read.
+    fn read(extents: impl IntoIterator<Item = Extent>, window: usize) -> Option<Self> {
         let mut extents = extents.into_iter().filter(|extent| extent.len > 0);
         let first = extents.next()?;
         Some(Self {
-            lanes: Lanes::new(extents, first.len),
+            lanes: Lanes::new(extents, first.len, window),
             ..Self::new(
                 OpFile::File(first.file),
                 first.offset,
@@ -1355,7 +1374,7 @@ impl RingCommit {
             self.commit_errno(Errno::EINVAL);
             return Ok(());
         }
-        let Some(op) = FixedOp::read(extents) else {
+        let Some(op) = FixedOp::read(extents, lane_window(self.ring.entries.len())) else {
             let header = success_header(self.commit_id, 0);
             return self.commit(&[IoSlice::new(header.as_bytes())]);
         };
@@ -2744,16 +2763,16 @@ impl Ring {
             };
             self.push_lane(io, e, slot, sqe)?;
         }
-        let (commit_id, outcome) = match &*e.state.lock() {
+        let (commit_id, outcome, then) = match &*e.state.lock() {
             EntryState::Io {
                 commit_id,
                 op,
                 pushed: true,
-            } => (*commit_id, op.lanes.outcome()),
+            } => (*commit_id, op.lanes.outcome(), op.then.clone()),
             _ => return Ok(()),
         };
         if let Some(outcome) = outcome {
-            self.answer_op(e, commit_id, &Then::ReadReply, outcome);
+            self.answer_op(e, commit_id, &then, outcome);
         }
         Ok(())
     }
@@ -3090,7 +3109,8 @@ impl Ring {
         // A pipe route that ended early may have left bytes in the pipe, which the entry's
         // next request must not find
         if let EntryState::Io { op: fixed, .. } = &op {
-            let whole = matches!(outcome, Ok(n) if n == fixed.len);
+            // The operation's own bytes: a READ's outcome counts its lanes too
+            let whole = fixed.done == fixed.len;
             if !whole && matches!(fixed.file, OpFile::PipeTo(_) | OpFile::PipeFrom) {
                 if let Some(pipe) = self.entry_pipe(e) {
                     pipe.discard();
@@ -4460,17 +4480,81 @@ pub(crate) mod test {
 
     #[test]
     fn sizes_follow_the_kernel_limits() {
-        for entries in [1, 2, 3, 8, 9, 3584, 32768, 40_000, 100_000] {
-            let (sq, cq) = ring_sizes(entries);
-            assert!(sq.is_power_of_two(), "{entries}");
-            assert!((8..=32768).contains(&sq), "{entries}");
-            assert!(cq >= sq, "{entries}: cq {cq} < sq {sq}");
-            assert!(cq <= 65536, "{entries}");
-            assert!(cq as usize >= (2 * entries).min(65536), "{entries}");
+        for zero_copy in [false, true] {
+            for entries in [1, 2, 3, 8, 9, 3584, 32768, 40_000, 100_000] {
+                let (sq, cq) = ring_sizes(entries, zero_copy);
+                assert!(sq.is_power_of_two(), "{entries}");
+                assert!((8..=32768).contains(&sq), "{entries}");
+                assert!(cq >= sq, "{entries}: cq {cq} < sq {sq}");
+                assert!(cq <= 65536, "{entries}");
+                assert!(cq as usize >= (2 * entries).min(65536), "{entries}");
+            }
         }
-        assert_eq!(ring_sizes(2), (8, 8));
-        assert_eq!(ring_sizes(3584), (4096, 8192));
-        assert_eq!(ring_sizes(100_000), (32768, 65536));
+        assert_eq!(ring_sizes(2, false), (8, 8));
+        assert_eq!(ring_sizes(3584, false), (4096, 8192));
+        assert_eq!(ring_sizes(100_000, false), (32768, 65536));
+        // A zero-copy ring's CQ holds every lane of every entry
+        assert_eq!(ring_sizes(2, true), (8, 64));
+        assert_eq!(ring_sizes(64, true), (64, 2048));
+    }
+
+    /// An entry's own read and its lanes never owe more CQEs than the CQ holds, at any ring
+    /// size: all `LANES` where the CQ has room for them, fewer on the largest rings
+    #[test]
+    fn lanes_fit_the_completion_queue() {
+        for entries in (1..=IORING_MAX_ENTRIES)
+            .step_by(97)
+            .chain([IORING_MAX_ENTRIES])
+        {
+            let (_, cq) = ring_sizes(entries, true);
+            let window = lane_window(entries);
+            assert!((1..=LANES).contains(&window), "{entries}: {window}");
+            assert!(
+                entries * (1 + window) <= cq as usize,
+                "{entries} entries of {window} lanes overflow a CQ of {cq}"
+            );
+        }
+        assert_eq!(lane_window(64), LANES);
+        assert_eq!(lane_window(IORING_MAX_ENTRIES), 1);
+    }
+
+    /// Two entries each read 17 extents at once on a ring of the size `ring_sizes` gives two
+    /// entries: every CQE fits the CQ. With the CQ of a ring without zero-copy (two CQEs per
+    /// entry), the same reads overflow it, so the check bites
+    #[test]
+    fn lanes_never_overflow_the_completion_queue() {
+        let overflows = |(sq, cq): (u32, u32)| -> Option<bool> {
+            let mut io = try_ring_io(sq, cq)?;
+            io.enable().unwrap();
+            let ring = zero_copy_ring(1, 2, 2, 8192);
+            let file = Arc::new(tempfile::tempfile().unwrap());
+            let window = lane_window(ring.entries.len());
+            for e in &ring.entries {
+                ring.live.lock().in_kernel += 1;
+                let extents = (0..17u64).map(|i| Extent::new(Arc::clone(&file), i * 100, 10));
+                *e.state.lock() = EntryState::Io {
+                    commit_id: 7,
+                    op: FixedOp::read(extents, window).expect("extents"),
+                    pushed: false,
+                };
+                ring.flush_one(&mut io, e.idx).unwrap();
+            }
+            io.submit().unwrap();
+            let _ = io.io.submitter().submit_and_wait(1);
+            let overflow = io.io.submission().cq_overflow();
+            drop(io);
+            for e in &ring.entries {
+                *e.state.lock() = EntryState::Dead;
+            }
+            ring.live.lock().in_kernel = 0;
+            ring.live.lock().pending.clear();
+            Some(overflow)
+        };
+        let Some(overflow) = overflows(ring_sizes(2, true)) else {
+            return;
+        };
+        assert!(!overflow, "the lanes overflowed the CQ");
+        assert_eq!(overflows(ring_sizes(2, false)), Some(true));
     }
 
     /// The one test that fails rather than skips when io_uring is unavailable
@@ -4485,7 +4569,7 @@ pub(crate) mod test {
     #[test]
     fn small_rings_open() {
         for entries in [1, 2, 3] {
-            let (sq, cq) = ring_sizes(entries);
+            let (sq, cq) = ring_sizes(entries, true);
             if try_ring_io(sq, cq).is_none() {
                 return;
             }
@@ -6948,8 +7032,11 @@ pub(crate) mod test {
             let extent = |i: usize, offset, len| Extent::new(Arc::clone(&files[i]), offset, len);
             *e.state.lock() = EntryState::Io {
                 commit_id,
-                op: FixedOp::read([extent(0, 1000, 300), extent(1, 50, 200), extent(2, 7, 100)])
-                    .expect("extents with bytes to read"),
+                op: FixedOp::read(
+                    [extent(0, 1000, 300), extent(1, 50, 200), extent(2, 7, 100)],
+                    LANES,
+                )
+                .expect("extents with bytes to read"),
                 pushed: false,
             };
             ring.flush_one(io, e.idx).unwrap();
@@ -7109,7 +7196,7 @@ pub(crate) mod test {
         let extents = (0..=count as u64).map(|i| Extent::new(Arc::clone(&file), i * 100, 10));
         *e.state.lock() = EntryState::Io {
             commit_id: 7,
-            op: FixedOp::read(extents).expect("extents with bytes to read"),
+            op: FixedOp::read(extents, LANES).expect("extents with bytes to read"),
             pushed: false,
         };
         ring.flush_one(&mut io, e.idx).unwrap();
@@ -7153,6 +7240,95 @@ pub(crate) mod test {
             "nothing pushed after the short extent"
         );
         assert_eq!(u32_at(&header_bytes(e), PAYLOAD_SZ_OFFSET), 20);
+
+        *e.state.lock() = EntryState::Dead;
+        ring.live.lock().in_kernel = 0;
+        ring.live.lock().pending.clear();
+    }
+
+    /// A lane's `-EAGAIN` count starts again after progress: two runs of retries that together
+    /// exceed `OP_RETRIES`, with bytes between them, do not end the lane
+    #[test]
+    fn lane_retries_reset_after_progress() {
+        let Some(mut io) = try_ring_io(2048, 4096) else {
+            return;
+        };
+        let ring = zero_copy_ring(1, 2, 2, 8192);
+        let file = Arc::new(tempfile::tempfile().unwrap());
+        let e = &ring.entries[1];
+        ring.live.lock().in_kernel = 1;
+        let extents = [
+            Extent::new(Arc::clone(&file), 0, 100),
+            Extent::new(Arc::clone(&file), 1000, 300),
+        ];
+        *e.state.lock() = EntryState::Io {
+            commit_id: 8,
+            op: FixedOp::read(extents, LANES).expect("extents with bytes to read"),
+            pushed: false,
+        };
+        ring.flush_one(&mut io, e.idx).unwrap();
+        let half = OP_RETRIES / 2 + 1;
+        ring.lane_done(&mut io, e, 0, 10).unwrap();
+        for _ in 0..half {
+            ring.lane_done(&mut io, e, 0, -libc::EAGAIN).unwrap();
+        }
+        ring.lane_done(&mut io, e, 0, 10).unwrap();
+        for _ in 0..half {
+            ring.lane_done(&mut io, e, 0, -libc::EAGAIN).unwrap();
+        }
+        ring.lane_done(&mut io, e, 0, 280).unwrap();
+        ring.op_done(&mut io, e, 100, &mut no_dispatch()).unwrap();
+        assert_eq!(state_name(e), "Pending");
+        assert_eq!(
+            u32_at(&header_bytes(e), PAYLOAD_SZ_OFFSET),
+            400,
+            "the lane was not given up on"
+        );
+
+        *e.state.lock() = EntryState::Dead;
+        ring.live.lock().in_kernel = 0;
+        ring.live.lock().pending.clear();
+    }
+
+    /// A lane that cannot be submitted (a full SQ whose submit fails) ends where it stands:
+    /// its slot is freed, no lane after it is pushed, and the READ is answered with the bytes
+    /// before it once the rest in flight are done
+    #[test]
+    fn a_lane_that_cannot_be_pushed_ends_the_read_there() {
+        let Some(mut io) = try_ring_io(8, 16) else {
+            return;
+        };
+        let ring = zero_copy_ring(1, 2, 2, 8192);
+        let file = Arc::new(tempfile::tempfile().unwrap());
+        let e = &ring.entries[1];
+        ring.live.lock().in_kernel = 1;
+        let extents = (0..11u64).map(|i| Extent::new(Arc::clone(&file), i * 100, 10));
+        *e.state.lock() = EntryState::Io {
+            commit_id: 9,
+            op: FixedOp::read(extents, LANES).expect("extents with bytes to read"),
+            pushed: false,
+        };
+        // The SQ takes the first extent's read and 7 lanes; the 8th lane's push submits, which
+        // fails
+        io.hooks.fail_submit = Some(libc::EBUSY);
+        ring.flush_one(&mut io, e.idx).unwrap();
+        assert_eq!(ring.hooks.op_sqes.lock().len(), 9, "8 pushed, 1 refused");
+        ring.op_done(&mut io, e, 10, &mut no_dispatch()).unwrap();
+        for slot in 0..7 {
+            assert_eq!(state_name(e), "Io");
+            ring.lane_done(&mut io, e, slot, 10).unwrap();
+        }
+        assert_eq!(
+            state_name(e),
+            "Pending",
+            "answered without the refused lane"
+        );
+        assert_eq!(u32_at(&header_bytes(e), PAYLOAD_SZ_OFFSET), 80);
+        assert_eq!(
+            ring.hooks.op_sqes.lock().len(),
+            9,
+            "nothing pushed after it"
+        );
 
         *e.state.lock() = EntryState::Dead;
         ring.live.lock().in_kernel = 0;
@@ -7291,7 +7467,7 @@ pub(crate) mod test {
                     done: 0,
                     retries: 0,
                     then: Then::WriteOut(reply_buf),
-                    lanes: Lanes::new([], 0),
+                    lanes: Lanes::default(),
                 },
                 pushed: true,
             };
@@ -7385,7 +7561,7 @@ pub(crate) mod test {
                     done: 0,
                     retries: 0,
                     then: Then::ReadReply,
-                    lanes: Lanes::new([], 0),
+                    lanes: Lanes::default(),
                 },
                 pushed: true,
             };
@@ -7459,7 +7635,7 @@ pub(crate) mod test {
                 done: 0,
                 retries: 0,
                 then: Then::ReadReply,
-                lanes: Lanes::new([], 0),
+                lanes: Lanes::default(),
             },
             pushed: true,
         };
@@ -7590,7 +7766,7 @@ pub(crate) mod test {
                 done: 0,
                 retries: 0,
                 then: Then::ReadReply,
-                lanes: Lanes::new([], 0),
+                lanes: Lanes::default(),
             },
             pushed: true,
         };
@@ -7711,7 +7887,7 @@ pub(crate) mod test {
                     done: 0,
                     retries: 0,
                     then: Then::ReadReply,
-                    lanes: Lanes::new([], 0),
+                    lanes: Lanes::default(),
                 },
                 pushed: true,
             };
@@ -7794,7 +7970,7 @@ pub(crate) mod test {
                 done: 0,
                 retries: 0,
                 then: Then::ReadReply,
-                lanes: Lanes::new([], 0),
+                lanes: Lanes::default(),
             },
             pushed: true,
         };

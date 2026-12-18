@@ -289,7 +289,7 @@ impl RingSet {
         for (index, qids) in rings.into_iter().enumerate() {
             let cpu = pinned.then(|| qids[0]);
             // The cheapest and likeliest refusal (a sandbox without io_uring) comes first
-            let (sq, cq) = ring_sizes(qids.len() * depth as usize);
+            let (sq, cq) = ring_sizes(qids.len() * depth as usize, set.zero_copy);
             // Once a ring pinned its pools, falling back would drop what was asked for
             let registered = set.pools_registered;
             let mut io = RingIo::open(sq, cq).map_err(|err| {
