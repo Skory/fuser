@@ -67,8 +67,8 @@ replaces every step's timeout.
 `PROVE_LOCKING`, `DEBUG_LIST`, `DEBUG_ATOMIC_SLEEP` and the hung task detector (60 s), for the
 abort and teardown tests: a use-after-free, a lock-order inversion, list corruption or a sleep in
 atomic context shows up in `dmesg`, which `test.sh` and `teardown.sh` check. FUSE, its io_uring
-transport, CUSE, io_uring, virtio and 9p are built in, so the guest needs no modules. It boots in
-about 25 seconds and runs the suite about twice as slowly as the release kernel.
+transport, CUSE, io_uring, virtio and 9p are built in, so the guest needs no modules. `make vm_test`
+takes about 1.5 times as long on it (2771 s against 1813 s; see `vm/results/e9`).
 
 The kernel is not downloaded but built, once, in the image, as the calling user:
 
