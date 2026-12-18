@@ -195,8 +195,21 @@ What sets each row:
   the ring thread. The wake count is the same, and at x4 E11's worker batches better. A
   filesystem built around tasks of its own should keep `Resume::Runtime`.
 - **no wait** (E11's inline path, unchanged by E12) is in the full table. Read x4 and both
-  write rows are 1.00. Read x1 is 0.96 (0/7) with overlapping ranges, which the ready-path
-  run below checks.
+  write rows are 1.00. Read x1 is 0.96 (0/7) with overlapping ranges. Rotating 11 arms by one
+  kept `async-dio` right after `async-dio@e11` in every repetition, so the ready-path run
+  below repeats the comparison with three arms whose order does vary.
+
+### The ready path alone (`ready/`)
+
+9 repetitions with three arms, which the rotation puts in every order:
+
+| row | E11 clat µs | E12 build clat µs | E12/E11 rate (won) | sync clat µs |
+|---|---|---|---|---|
+| read x1 | 20.3 (19.5-21.4) | 20.3 (19.1-21.5) | 1.00 (4/9) | 20.0 |
+| read x4 | 21.9 (21.2-23.5) | 21.6 (21.1-22.1) | 1.00 (7/9) | 21.1 |
+
+There is no measurable difference, so the main run's 0.96 was an order effect. The only cost
+that E12 adds to a ring pass is two uncontended lock operations, on an empty woken list.
 
 ### E10's 300 µs per request, rechecked on beast (`recheck/`)
 
