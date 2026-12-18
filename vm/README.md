@@ -85,7 +85,9 @@ repetitions whose host "other" load is high.
   entry whose command is being cancelled ends with `-ECANCELED`
   (`fuse_uring_send_in_task`, `fs/fuse/dev_uring.c`). On a host it only runs as root.
 - On a host with `fuse.enable_uring=Y` and fusectl mounted, as non-root,
-  `ring_session_ends_cleanly_after_abort` and `teardown_ends_a_ring_whose_entries_are_all_held`
-  fail every time: after the abort they detach the mount with `umount2`, which needs root
-  for a `fusermount3` mount, and each run leaves its mount behind in `/tmp`
-  (`fusermount3 -u -z` removes them). Both pass as root in the guest.
+  `ring_session_ends_cleanly_after_abort`, `teardown_ends_a_ring_whose_entries_are_all_held`
+  and, with the `tokio` feature,
+  `a_ring_session_resumes_methods_on_its_ring_threads_and_ends_after_abort` fail every time:
+  after the abort they detach the mount with `umount2`, which needs root for a `fusermount3`
+  mount. The failed test then detaches its mount with `fusermount3 -u -z` and removes its
+  directory in `/tmp`. All three pass as root in the guest.
