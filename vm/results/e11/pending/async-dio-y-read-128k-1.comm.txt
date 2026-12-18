@@ -1,0 +1,31 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 47K of event 'cpu-clock'
+# Event count (approx.): 11796750000
+#
+# Overhead  Command        
+# ........  ...............
+#
+    76.99%  swapper        
+     5.83%  tokio-rt-worker
+     5.72%  fuser-ring-1   
+     4.80%  fuser-ring-0   
+     3.17%  fio            
+     2.89%  fuser-ring-2   
+     0.23%  python3        
+     0.18%  fuser-ring-3   
+     0.07%  awk            
+     0.04%  perf           
+     0.03%  async_cost.sh  
+     0.02%  sleep          
+     0.01%  cat            
+     0.01%  kworker/2:1-eve
+     0.00%  kworker/1:1-mm_
+
+
+#
+# (Tip: To trace calls using Processor Trace use perf record -e intel_pt// ... ; perf script --call-trace. Then use perf script --time A-B --insn-trace to look at region of interest.)
+#

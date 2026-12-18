@@ -147,7 +147,8 @@ pub(crate) enum Transport {
     LibfuseZc,
     /// async_zc_passthrough, an AsyncFilesystem on tokio, over zero-copy queues (Linux 7.3 as
     /// root, needs --backing-dir): reads answered with ReadResponse::from_file and writes with
-    /// ZeroCopyWriteData::write_to
+    /// ZeroCopyWriteData::write_to; in the plan suite O_DIRECT opens get FOPEN_DIRECT_IO with
+    /// parallel direct writes (--direct-io), as bench_fs --cached gives them
     AsyncZc,
     /// async_zc_passthrough over zero-copy queues answering from memory: ReadResponse::new and
     /// the default write_zero_copy, so the pages go through the ring's bounce file
@@ -1135,6 +1136,11 @@ impl Servers<'_> {
             command.arg("--zero-copy").arg("--backing").arg(backing_dir);
             if transport == Transport::AsyncBounce {
                 command.args(["--reply-data", "--bounce-writes"]);
+            }
+            // O_DIRECT opens get FOPEN_DIRECT_IO with parallel direct writes, as bench_fs
+            // --cached gives them
+            if self.suite == Suite::Plan {
+                command.arg("--direct-io");
             }
             if let Some(max_write) = self.max_write {
                 command.arg(format!("--max-write={max_write}"));

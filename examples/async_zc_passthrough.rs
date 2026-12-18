@@ -122,6 +122,21 @@ mod linux {
         /// Let the kernel cache writes (`FUSE_WRITEBACK_CACHE`)
         #[clap(long)]
         writeback: bool,
+        /// Wait once in `read`, `write` and `write_zero_copy` before answering, as a filesystem
+        /// whose data arrives later does: with the `tokio` feature they then answer from a
+        /// thread of the runtime instead of the session's
+        #[clap(long)]
+        yield_once: bool,
+        /// Run on a tokio runtime of this many worker threads, given to the adapter with
+        /// `AsyncAdapter::with_runtime`, instead of the adapter's own (one per CPU)
+        #[cfg(feature = "tokio")]
+        #[clap(long)]
+        runtime_workers: Option<usize>,
+        /// Open O_DIRECT files with `FOPEN_DIRECT_IO | FOPEN_PARALLEL_DIRECT_WRITES`, as
+        /// libfuse's passthrough_hp and bench_fs --cached do, so the kernel sends their reads
+        /// and writes as they come and runs concurrent direct writes to one file in parallel
+        #[clap(long)]
+        direct_io: bool,
         /// Largest request the kernel may send, in bytes
         #[clap(long)]
         max_write: Option<u32>,
@@ -140,12 +155,11 @@ mod linux {
         nlookup: u64,
     }
 
-    /// Reads served and how many were answered from a file, writes served and how many arrived
-    /// zero-copied; printed at unmount.
+    /// Reads and writes served, and how many arrived zero-copied; printed at unmount.
     #[derive(Default)]
     struct Counts {
         reads: AtomicU64,
-        reads_from_file: AtomicU64,
+        zero_copied_reads: AtomicU64,
         writes: AtomicU64,
         zero_copied_writes: AtomicU64,
     }
@@ -161,6 +175,8 @@ mod linux {
         bounce_writes: bool,
         zero_copy_writes: bool,
         writeback: bool,
+        direct_io: bool,
+        yield_once: bool,
         max_write: Option<u32>,
         counts: Counts,
     }
@@ -228,6 +244,8 @@ mod linux {
                 bounce_writes: args.bounce_writes,
                 zero_copy_writes: !args.no_zero_copy_writes,
                 writeback: args.writeback,
+                direct_io: args.direct_io,
+                yield_once: args.yield_once,
                 max_write: args.max_write,
                 counts: Counts::default(),
             })
@@ -304,6 +322,17 @@ mod linux {
             Ok(EntryResponse::new(TTL, TTL, self.attr(&st), Generation(0)))
         }
 
+        /// What an open with the kernel's `flags` is answered: zero-copy, kept only on
+        /// zero-copy queues (the session drops it everywhere else), and with `--direct-io`
+        /// direct I/O with parallel writes for an `O_DIRECT` open.
+        fn open_flags(&self, flags: i32) -> FopenFlags {
+            if self.direct_io && flags & libc::O_DIRECT != 0 {
+                ZERO_COPY | FopenFlags::FOPEN_DIRECT_IO | FopenFlags::FOPEN_PARALLEL_DIRECT_WRITES
+            } else {
+                ZERO_COPY
+            }
+        }
+
         /// The flags a backing file is opened with for the kernel's `flags`: no creation flags,
         /// no `O_DIRECT` (the backing page cache serves the mount), and with the writeback cache,
         /// write-only files readable and no `O_APPEND`, since the kernel reads and places partial
@@ -348,6 +377,21 @@ mod linux {
         }
     }
 
+    /// Pending once, after waking its waker, then ready: the method that awaits it goes on
+    /// where its executor polls it next.
+    async fn yield_once() {
+        let mut yielded = false;
+        std::future::poll_fn(|cx| {
+            if yielded {
+                return std::task::Poll::Ready(());
+            }
+            yielded = true;
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        })
+        .await;
+    }
+
     impl AsyncFilesystem for AsyncZcPassthrough {
         fn zero_copy_writes(&self) -> bool {
             self.zero_copy_writes
@@ -369,12 +413,11 @@ mod linux {
 
         async fn destroy(&self) {
             let counts = &self.counts;
-            // An `AsyncFilesystem` cannot see which reads arrived zero-copied, only which it
-            // answered from a file; zc.sh's line format
+            // zc.sh's line format, zc_passthrough's
             eprintln!(
-                "async_zc_passthrough: {} reads, {} from a file; {} writes, {} zero-copied",
+                "async_zc_passthrough: {} reads, {} zero-copied; {} writes, {} zero-copied",
                 counts.reads.load(Ordering::Relaxed),
-                counts.reads_from_file.load(Ordering::Relaxed),
+                counts.zero_copied_reads.load(Ordering::Relaxed),
                 counts.writes.load(Ordering::Relaxed),
                 counts.zero_copied_writes.load(Ordering::Relaxed),
             );
@@ -498,7 +541,7 @@ mod linux {
             )
             .map_err(errno)?;
             let entry = self.lookup_at(parent, name)?;
-            let opened = OpenResponse::new(self.add_file(file), ZERO_COPY);
+            let opened = OpenResponse::new(self.add_file(file), self.open_flags(flags.0));
             Ok((entry, opened))
         }
 
@@ -534,7 +577,10 @@ mod linux {
                 Mode::empty(),
             )
             .map_err(errno)?;
-            Ok(OpenResponse::new(self.add_file(file), ZERO_COPY))
+            Ok(OpenResponse::new(
+                self.add_file(file),
+                self.open_flags(flags.0),
+            ))
         }
 
         async fn release(
@@ -551,7 +597,7 @@ mod linux {
 
         async fn read(
             &self,
-            _context: &RequestContext,
+            context: &RequestContext,
             _ino: INodeNo,
             file_handle: FileHandle,
             offset: u64,
@@ -559,10 +605,17 @@ mod linux {
             _flags: OpenFlags,
             _lock: Option<LockOwner>,
         ) -> Result<ReadResponse> {
+            if self.yield_once {
+                yield_once().await;
+            }
             let file = self.file(file_handle)?;
             self.counts.reads.fetch_add(1, Ordering::Relaxed);
+            if context.is_zero_copy() {
+                self.counts
+                    .zero_copied_reads
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             if !self.reply_data {
-                self.counts.reads_from_file.fetch_add(1, Ordering::Relaxed);
                 return Ok(ReadResponse::from_file(file, offset, size));
             }
             let mut buf = vec![0; size as usize];
@@ -590,6 +643,9 @@ mod linux {
             _flags: OpenFlags,
             _lock_owner: Option<LockOwner>,
         ) -> Result<u32> {
+            if self.yield_once {
+                yield_once().await;
+            }
             self.counts.writes.fetch_add(1, Ordering::Relaxed);
             let file = self.file(file_handle)?;
             // As pwrite answers: the bytes written before a failure, the error only when none
@@ -617,6 +673,9 @@ mod linux {
             _flags: OpenFlags,
             _lock_owner: Option<LockOwner>,
         ) -> Result<ZeroCopyWriteResponse> {
+            if self.yield_once {
+                yield_once().await;
+            }
             self.counts
                 .zero_copied_writes
                 .fetch_add(1, Ordering::Relaxed);
@@ -710,7 +769,24 @@ mod linux {
             config.io_uring = true;
             config.io_uring_zero_copy = true;
         }
-        let fs = AsyncAdapter::new(AsyncZcPassthrough::new(&args)?);
+        let fs = AsyncZcPassthrough::new(&args)?;
+        #[cfg(feature = "tokio")]
+        let runtime = args
+            .runtime_workers
+            .map(|workers| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(workers)
+                    .enable_all()
+                    .build()
+            })
+            .transpose()?;
+        #[cfg(feature = "tokio")]
+        let fs = match &runtime {
+            Some(runtime) => AsyncAdapter::with_runtime(fs, runtime.handle().clone()),
+            None => AsyncAdapter::new(fs),
+        };
+        #[cfg(not(feature = "tokio"))]
+        let fs = AsyncAdapter::new(fs);
         let session = Session::new(fs, &args.common_args.mount_point, &config)?;
         eprintln!(
             "async_zc_passthrough: io_uring mode {:?} on {} rings",
