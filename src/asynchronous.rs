@@ -1385,10 +1385,19 @@ use executor::Executor;
 /// A method starts on the session thread that read its request, in the runtime's context,
 /// and moves to the runtime's threads at the first `.await` that is not ready. A method that
 /// has nothing to wait for is thus answered without waking a thread of the runtime, and the
-/// session's thread after it. What a method does before it first waits runs on the session's
-/// thread, as the methods of a [`Filesystem`] do: work there that takes long holds up the
-/// requests behind it on that thread, and belongs after an `.await`, such as of
-/// `spawn_blocking`.
+/// session's thread after it.
+///
+/// What a method does before it first waits runs on the session's thread, as the methods of
+/// a [`Filesystem`] do:
+///
+/// - Blocking there holds the session's thread, and the requests behind it on that thread
+///   wait. Work that takes long belongs after an `.await`, such as of `spawn_blocking`.
+/// - A method that blocks there until another request is answered deadlocks if that request
+///   is behind it on the same thread. Wait for it with an `.await` instead.
+/// - It runs in the runtime's context but not in a task: timers, sockets and `tokio::spawn`
+///   work, but `tokio::task::id()` panics, which answers the request with `EIO`, and
+///   `tokio::task::try_id()` returns `None`. They work after the first `.await` that is not
+///   ready.
 ///
 /// [`new()`](Self::new) starts a runtime for the filesystem alone. Use it in a program that
 /// has no other async code.
@@ -7382,6 +7391,96 @@ mod tests {
         assert_eq!(reply(&mut kernel), (libc::ENOENT, vec![]));
         let went_on = threads.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_ne!(Ok(went_on), this_thread);
+    }
+
+    /// The threads of the runtime of `a_method_that_is_ready_at_once_never_reaches_the_runtime`
+    #[cfg(feature = "tokio")]
+    const READY_ONLY: &str = "ready-only-runtime";
+
+    /// How many threads named `READY_ONLY` have panicked, as a panic hook counts them: tokio
+    /// catches the panic of a task, so only the hook sees it
+    #[cfg(feature = "tokio")]
+    fn ready_only_panics() -> &'static AtomicUsize {
+        static PANICS: AtomicUsize = AtomicUsize::new(0);
+        static HOOKED: OnceLock<()> = OnceLock::new();
+        HOOKED.get_or_init(|| {
+            let previous = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                if thread::current().name() == Some(READY_ONLY) {
+                    PANICS.fetch_add(1, Ordering::SeqCst);
+                }
+                previous(info);
+            }));
+        });
+        &PANICS
+    }
+
+    /// With tokio, a method with nothing to wait for runs once, on the thread that passes its
+    /// request on, and its task never reaches the runtime, whose threads neither run it nor
+    /// panic polling it again
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn a_method_that_is_ready_at_once_never_reaches_the_runtime() {
+        const REQUESTS: usize = 16;
+        let panics = ready_only_panics();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name(READY_ONLY)
+            .build()
+            .unwrap();
+        let (sender, threads) = mpsc::channel();
+        let adapter = AsyncAdapter::with_runtime(ThreadMover(sender), runtime.handle().clone());
+        let (se, mut kernel) = event_loop_with(adapter);
+        for _ in 0..REQUESTS {
+            dispatch(&se, getattr_request(INodeNo::ROOT));
+            assert_eq!(reply(&mut kernel), (libc::ENOENT, vec![]));
+        }
+        // The runtime's one thread takes the tasks spawned from outside it in order, so this
+        // one runs after any that the requests handed to it
+        runtime.block_on(async { tokio::spawn(async {}).await.unwrap() });
+        let ran_on: Vec<_> = threads.try_iter().collect();
+        assert_eq!(ran_on, vec![thread::current().id(); REQUESTS]);
+        assert_eq!(
+            panics.load(Ordering::SeqCst),
+            0,
+            "a runtime thread panicked"
+        );
+    }
+
+    /// Answers a `getattr` of the root with whether it ran in a task, and of any other inode
+    /// with the id of its task
+    #[cfg(feature = "tokio")]
+    struct TaskTeller;
+
+    #[cfg(feature = "tokio")]
+    impl AsyncFilesystem for TaskTeller {
+        async fn getattr(
+            &self,
+            _: &RequestContext,
+            ino: INodeNo,
+            _: Option<FileHandle>,
+        ) -> Result<AttrResponse> {
+            if ino == INodeNo::ROOT {
+                return match tokio::task::try_id() {
+                    Some(_) => Err(Errno::EEXIST),
+                    None => Err(Errno::ENOENT),
+                };
+            }
+            let _ = tokio::task::id();
+            Err(Errno::ENOENT)
+        }
+    }
+
+    /// With tokio, a method before its first wait is in no task, as the docs of
+    /// `AsyncAdapter` say: `try_id` finds none, and `id` panics, which answers `EIO`
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn a_method_is_in_no_task_before_it_waits() {
+        let (se, mut kernel) = event_loop(TaskTeller);
+        dispatch(&se, getattr_request(INodeNo::ROOT));
+        assert_eq!(reply(&mut kernel), (libc::ENOENT, vec![]));
+        dispatch(&se, getattr_request(INodeNo(2)));
+        assert_eq!(reply(&mut kernel), (libc::EIO, vec![]));
     }
 
     /// Panics in its `getattr` of the root

@@ -167,7 +167,11 @@ New features:
   method with nothing to wait for is answered without waking a runtime thread and the ring
   thread after it: on io_uring zero-copy queues, 128 KiB reads of `async_zc_passthrough` run 2.7
   times as fast and cost one context switch per request instead of four, as fast as the sync
-  `zc_passthrough`. Code before a method's first `.await` now runs on the session's thread
+  `zc_passthrough`. Code before a method's first `.await` that is not ready now runs on the
+  session's thread, in the runtime's context but not in a task: blocking there holds that
+  thread, a method that blocks there until another request on the same thread is answered
+  deadlocks, and `tokio::task::id()` panics there (the request is answered `EIO`) while
+  `try_id()` returns `None`
 * The `zc_passthrough` and `async_zc_passthrough` examples take `--direct-io`, which answers
   `O_DIRECT` opens with `FOPEN_DIRECT_IO | FOPEN_PARALLEL_DIRECT_WRITES`. Without it the kernel
   sends one `O_DIRECT` write to a file at a time, so several writers of one file run no faster
