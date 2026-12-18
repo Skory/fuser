@@ -6925,6 +6925,101 @@ pub(crate) mod uring_test {
         m.finish();
     }
 
+    /// A mounted `AsyncFilesystem` with `Resume::RingThread`: a read that waits for a tokio
+    /// timer goes on on its ring's thread and answers, and a session whose method waits on a
+    /// ring's thread when the connection is aborted ends cleanly
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn a_ring_session_resumes_methods_on_its_ring_threads_and_ends_after_abort() {
+        use crate::asynchronous::AsyncAdapter;
+        use crate::asynchronous::AsyncFilesystem;
+        use crate::asynchronous::AttrResponse;
+        use crate::asynchronous::EntryResponse;
+        use crate::asynchronous::ReadResponse;
+        use crate::asynchronous::RequestContext;
+        use crate::asynchronous::Resume;
+
+        const TTL: Duration = Duration::from_secs(1);
+        /// Reads `hello.txt` after a timer, and never answers a read of `other.txt`
+        struct Waiting(Mutex<mpsc::Sender<String>>);
+        impl AsyncFilesystem for Waiting {
+            async fn lookup(
+                &self,
+                _: &RequestContext,
+                _: INodeNo,
+                name: &OsStr,
+            ) -> crate::asynchronous::Result<EntryResponse> {
+                let ino = RingFs::ino_of(name).ok_or(Errno::ENOENT)?;
+                Ok(EntryResponse::new(
+                    TTL,
+                    TTL,
+                    RingFs::attr(ino),
+                    Generation(0),
+                ))
+            }
+            async fn getattr(
+                &self,
+                _: &RequestContext,
+                ino: INodeNo,
+                _: Option<FileHandle>,
+            ) -> crate::asynchronous::Result<AttrResponse> {
+                Ok(AttrResponse::new(TTL, RingFs::attr(ino)))
+            }
+            async fn read(
+                &self,
+                _: &RequestContext,
+                ino: INodeNo,
+                _: FileHandle,
+                offset: u64,
+                size: u32,
+                _: crate::OpenFlags,
+                _: Option<crate::LockOwner>,
+            ) -> crate::asynchronous::Result<ReadResponse> {
+                if ino == OTHER_INO {
+                    std::future::pending::<()>().await;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                let name = thread::current().name().unwrap_or("?").to_string();
+                self.0.lock().send(name).unwrap();
+                Ok(ReadResponse::new(RingFs::content(ino, offset, size)))
+            }
+        }
+
+        let _serial = serial();
+        let test = "a_ring_session_resumes_methods_on_its_ring_threads_and_ends_after_abort";
+        if let Some(why) = uring_unavailable() {
+            eprintln!("skipping {test}: {why}");
+            return;
+        }
+        let Some(_fusectl) = super::test::Fusectl::ensure() else {
+            eprintln!("skipping {test}: no fusectl");
+            return;
+        };
+        let m = Mounted::new();
+        let (went_on, threads) = mpsc::channel();
+        let fs = AsyncAdapter::new(Waiting(Mutex::new(went_on))).resume_on(Resume::RingThread);
+        let session = Session::new(fs, &m.mountpoint, &ring_config()).unwrap();
+        assert!(session.ring.is_some(), "the kernel offered the ring");
+        let bg = session.spawn().unwrap();
+
+        assert_eq!(std::fs::read(m.path("hello.txt")).unwrap(), HELLO);
+        let went_on = threads.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(went_on.starts_with("fuser-ring-"), "went on on {went_on}");
+
+        let other = m.path("other.txt");
+        let reader = thread::spawn(move || std::fs::read(other));
+        thread::sleep(Duration::from_millis(200));
+        assert!(!reader.is_finished(), "the read of other.txt waits");
+        let abort_path =
+            super::test::fusectl_abort_path(&m.mountpoint).expect("fusectl is mounted");
+        std::fs::write(abort_path, b"1").unwrap();
+        assert!(reader.join().unwrap().is_err(), "the aborted read fails");
+        umount_and_join_within(bg, Duration::from_secs(5))
+            .expect("session must end cleanly after the connection was aborted");
+        let _ = nix::mount::umount2(&m.mountpoint, nix::mount::MntFlags::MNT_DETACH);
+        m.finish();
+    }
+
     /// The kernel sends the interrupt of a request that came over a ring through `/dev/fuse`,
     /// and it reaches the filesystem as it does over `/dev/fuse` alone
     #[test]
