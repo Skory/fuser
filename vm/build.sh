@@ -1,8 +1,9 @@
 #!/bin/sh
 # Builds what the guest runs, inside the fuser-uring-vm image so the binaries match its
 # userspace: the examples (debug, io-uring feature; async_zc_passthrough with tokio too),
-# bench_fs, zc_passthrough, async_zc_passthrough and fuser-tests (release), and the test
-# binaries of `cargo test --features io-uring`, listed in target/vm/tests.list.
+# bench_fs, zc_passthrough, async_zc_passthrough and fuser-tests (release), the test binaries
+# of `cargo test --features io-uring`, listed in target/vm/tests.list, and the library's tests
+# with tokio too (`--features io-uring,tokio --lib`), in target/vm/tests-tokio.list.
 # Runs as the calling user; output goes to target/vm. Environment: VM_JOBS (8), BENCH_ONLY (1
 # for only what transport-bench and guest/async_cost.sh run: bench_fs, zc_passthrough,
 # async_zc_passthrough and fuser-tests, release).
@@ -26,13 +27,17 @@ exec docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e JOBS="${VM_JOBS:
       --example zc_passthrough
     cargo build -j "$JOBS" --release --features io-uring,tokio --example async_zc_passthrough
     cargo build -j "$JOBS" --release -p fuser-tests
-    cargo test -j "$JOBS" --features io-uring --no-run --message-format=json \
-      | python3 -c "
+    # The test executables a cargo test --no-run of "$@" built
+    tests() {
+      cargo test -j "$JOBS" --no-run --message-format=json "$@" | python3 -c "
 import json, sys
 for line in sys.stdin:
     msg = json.loads(line)
     if msg.get(\"reason\") == \"compiler-artifact\" and msg[\"profile\"][\"test\"] and msg[\"executable\"]:
         print(msg[\"executable\"])
-" > target/vm/tests.list
-    echo "test binaries:"; cat target/vm/tests.list
+"
+    }
+    tests --features io-uring > target/vm/tests.list
+    tests --features io-uring,tokio --lib > target/vm/tests-tokio.list
+    echo "test binaries:"; cat target/vm/tests.list target/vm/tests-tokio.list
   '

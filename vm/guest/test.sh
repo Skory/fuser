@@ -1,7 +1,8 @@
 #!/bin/sh
 # Guest side of `make vm_test`: the io_uring smoke test, the library tests of
-# `cargo test --features io-uring`, `fuser-tests linux-io-uring` and `simple`, the zero-copy
-# read checks (zc.sh), and pjdfstest over io_uring, all as root. Prints a PASS/FAIL line per step and fails if any step did.
+# `cargo test --features io-uring` and of the library with tokio too, `fuser-tests
+# linux-io-uring` and `simple`, the zero-copy read checks (zc.sh), and pjdfstest over io_uring,
+# all as root. Prints a PASS/FAIL line per step and fails if any step did.
 set -u
 target=/work/target/vm
 export FUSER_TESTS_IN_DOCKER=true FUSER_TESTS_PREBUILT=$target
@@ -29,6 +30,10 @@ step "io_uring smoke" /work/vm/guest/smoke.sh
 while read -r exe; do
   step "cargo test $(basename "$exe")" "$exe" -q
 done < "$target/tests.list"
+# The library's tests with the tokio feature, where an async method starts on the ring thread
+while read -r exe; do
+  step "cargo test $(basename "$exe") (tokio)" "$exe" -q
+done < "$target/tests-tokio.list"
 step "fuser-tests linux-io-uring" "$target/release/fuser-tests" linux-io-uring
 step "fuser-tests simple" "$target/release/fuser-tests" simple
 # Buffer pools exist from Linux 7.3 (FUSE 7.46); the session uses them by default
