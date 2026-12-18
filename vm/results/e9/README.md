@@ -93,8 +93,33 @@ the host, 40 runs:
 - Built by `vm/kernel/build-debug.sh` in the VM image at `-j 16` (3.3 GB tree, about 6 minutes).
 - The bzImage is pinned by `vm/kernel/7.3.9-debug.sha256`; the full config is
   `vm/kernel/7.3.9-debug.config`.
-- The bzImage (28 MB, kept out of git) and its config were left in
-  `/tmp/e9-kernel/build/out/` on the build host.
+- The bzImage (28 MB) is kept out of git, in the build host's `vm/.cache/7.3.9-debug/`, which
+  `vm.sh` boots from.
 
 The guest's dmesg showed lockdep on. The pinned config has `KASAN`, `KASAN_GENERIC`,
 `KASAN_INLINE`, `PROVE_LOCKING`, `DEBUG_LIST`, `DEBUG_ATOMIC_SLEEP` and `DETECT_HUNG_TASK`.
+
+## Master merge c9c15d7 (E10, E11, E8, E12) and follow-ups
+
+- E12 records a ring's exit inside `serve` on every path, where it used to be set after an error
+  only. That is ring teardown, so `make vm_test`, the teardown matrix included, ran again on both
+  kernels. On v7.3.9 all of it passed in 2443 s, with the teardown matrix 20 of 20 and the lib
+  tests at 606, 616 with tokio, and 606 with registered pools. On 7.3.9-debug all of it passed in
+  3052 s, with the teardown matrix 20 of 20 and no splat.
+- Spot preemptions of the build host cut four VM runs short. Every shutdown in the journal is
+  an ACPI power-key press, including one with no VM running, so the runs did not cause them.
+- `cargo clippy -p fuser-tests -- -D warnings` passes: `fuse_conf.rs` no longer uses `format!`
+  per line, and libfuse 2's fusermount is `Fusermount::Fusermount2`.
+- The release kernel is pinned like the debug one. `vm/kernel/v7.3.9.sha256` holds the sha256 of
+  the `vmlinuz` unpacked from the pinned debs, which is what boots. `vm.sh` refuses a mismatch with
+  exit 3, checked with a cache whose `vmlinuz` had one byte appended.
+- Review round (verify-E9):
+  - F1: `PinBudget::from_parts` parses its inputs as text and is unit-tested.
+    `memlock_refusal` requires the pre-check's own "would pin". cargo-mutants on the budget
+    gives 21 caught and 0 missed, where 11 survived before.
+  - F4: `after_registration` takes the errno from the cause before adding context, so a refused
+    `io_uring_setup` answers EPERM, not EACCES, and a failed thread spawn EMFILE, not EIO.
+  - F2, F3, F8: one doc line each.
+  - F5, F6, F9: one payload-size function, no `as` casts in the budget, boundary asserts.
+  - These came after the VM runs above, which ran at the merge, before them. F1 and F4 change no
+    path that a passing VM test takes, except the text that `memlock_refusal` now requires.
