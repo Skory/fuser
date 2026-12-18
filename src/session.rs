@@ -5417,6 +5417,154 @@ pub(crate) mod uring_test {
         release(&commit);
     }
 
+    /// With `Resume::RingThread`, a method whose request came over a ring goes on on that
+    /// ring's thread once it has waited, here for a tokio timer that a runtime thread drives.
+    /// With `Resume::Runtime`, it goes on on a thread of the runtime
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn a_method_that_waits_goes_on_where_its_adapter_resumes_it() {
+        use crate::asynchronous::AsyncAdapter;
+        use crate::asynchronous::AsyncFilesystem;
+        use crate::asynchronous::AttrResponse;
+        use crate::asynchronous::RequestContext;
+        use crate::asynchronous::Resume;
+        use crate::uring::fetch::SplitRequest;
+        use crate::uring::ring::RingCommit;
+        use crate::uring::ring::test::ServedFetches;
+
+        struct Sleeper(mpsc::Sender<thread::ThreadId>);
+        impl AsyncFilesystem for Sleeper {
+            async fn getattr(
+                &self,
+                _: &RequestContext,
+                _: INodeNo,
+                _: Option<FileHandle>,
+            ) -> crate::asynchronous::Result<AttrResponse> {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                self.0.send(thread::current().id()).unwrap();
+                Err(Errno::ENOENT)
+            }
+        }
+
+        for resume in [Resume::RingThread, Resume::Runtime] {
+            let (went_on, thread) = mpsc::channel();
+            let fs = AsyncAdapter::new(Sleeper(went_on)).resume_on(resume);
+            let se = unconnected_event_loop(fs);
+            let handler = move |commit: RingCommit, request: SplitRequest<'_>| {
+                se.handle_fetch(commit, request);
+            };
+            let Some(served) = ServedFetches::start(1, Box::new(handler)) else {
+                return;
+            };
+            served.fetch(0, 50, abi::fuse_opcode::FUSE_GETATTR, &[0; 16]);
+            assert_eq!(
+                served.replied(Duration::from_secs(10)),
+                Some((0, -libc::ENOENT)),
+                "{resume:?}"
+            );
+            let on_ring = thread.recv().unwrap() == served.ring_thread();
+            assert_eq!(on_ring, resume == Resume::RingThread, "{resume:?}");
+            served.finish();
+        }
+    }
+
+    /// A method that waits on a ring's thread when its runtime shuts down is answered `EIO`
+    /// once woken, as the runtime would drop it as a task of its own
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn a_method_on_a_ring_is_failed_once_its_runtime_shut_down() {
+        use crate::asynchronous::AsyncAdapter;
+        use crate::asynchronous::AsyncFilesystem;
+        use crate::asynchronous::AttrResponse;
+        use crate::asynchronous::RequestContext;
+        use crate::asynchronous::Resume;
+        use crate::uring::fetch::SplitRequest;
+        use crate::uring::ring::RingCommit;
+        use crate::uring::ring::test::ServedFetches;
+
+        struct Waiter(Mutex<Option<tokio::sync::oneshot::Receiver<()>>>);
+        impl AsyncFilesystem for Waiter {
+            async fn getattr(
+                &self,
+                _: &RequestContext,
+                _: INodeNo,
+                _: Option<FileHandle>,
+            ) -> crate::asynchronous::Result<AttrResponse> {
+                let woken = self.0.lock().take().unwrap();
+                let _ = woken.await;
+                Err(Errno::ENOENT)
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let (wake, woken) = tokio::sync::oneshot::channel();
+        let fs =
+            AsyncAdapter::with_runtime(Waiter(Mutex::new(Some(woken))), runtime.handle().clone())
+                .resume_on(Resume::RingThread);
+        let se = unconnected_event_loop(fs);
+        let handler = move |commit: RingCommit, request: SplitRequest<'_>| {
+            se.handle_fetch(commit, request);
+        };
+        let Some(served) = ServedFetches::start(1, Box::new(handler)) else {
+            return;
+        };
+        served.fetch(0, 70, abi::fuse_opcode::FUSE_GETATTR, &[0; 16]);
+        assert_eq!(served.replied(Duration::from_millis(50)), None, "it waits");
+        drop(runtime);
+        wake.send(()).unwrap();
+        assert_eq!(
+            served.replied(Duration::from_secs(10)),
+            Some((0, -libc::EIO))
+        );
+        served.finish();
+    }
+
+    /// A FUSE_DESTROY over a ring while a method waits on that ring's thread: `destroy()`
+    /// interrupts the method, which a runtime thread then ends, as the ring's thread waits
+    /// for it in `destroy()`
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn a_destroy_over_a_ring_ends_the_methods_that_wait_on_it() {
+        use crate::asynchronous::AsyncAdapter;
+        use crate::asynchronous::AsyncFilesystem;
+        use crate::asynchronous::AttrResponse;
+        use crate::asynchronous::RequestContext;
+        use crate::asynchronous::Resume;
+        use crate::uring::fetch::SplitRequest;
+        use crate::uring::ring::RingCommit;
+        use crate::uring::ring::test::ServedFetches;
+
+        struct Waiter;
+        impl AsyncFilesystem for Waiter {
+            async fn getattr(
+                &self,
+                _: &RequestContext,
+                _: INodeNo,
+                _: Option<FileHandle>,
+            ) -> crate::asynchronous::Result<AttrResponse> {
+                std::future::pending().await
+            }
+        }
+
+        let se = unconnected_event_loop(AsyncAdapter::new(Waiter).resume_on(Resume::RingThread));
+        let handler = move |commit: RingCommit, request: SplitRequest<'_>| {
+            se.handle_fetch(commit, request);
+        };
+        let Some(served) = ServedFetches::start(2, Box::new(handler)) else {
+            return;
+        };
+        served.fetch(0, 60, abi::fuse_opcode::FUSE_GETATTR, &[0; 16]);
+        assert_eq!(served.replied(Duration::from_millis(50)), None, "it waits");
+        served.fetch(1, 61, abi::fuse_opcode::FUSE_DESTROY, &[]);
+        let mut replies = [(); 2].map(|()| served.replied(Duration::from_secs(10)));
+        replies.sort_unstable();
+        assert_eq!(replies, [Some((0, -libc::EINTR)), Some((1, 0))]);
+        served.finish();
+    }
+
     /// An event loop of a session that is not connected to a kernel, for requests that tests
     /// hand to `handle_fetch` from made-up ring commits
     fn unconnected_event_loop<FS: Filesystem>(fs: FS) -> SessionEventLoop<FS> {
@@ -6773,6 +6921,101 @@ pub(crate) mod uring_test {
         );
         assert!(logged(log::Level::Error, "ring 0").is_empty());
         // The dead mount stays in the table after an abort, as after any abort
+        let _ = nix::mount::umount2(&m.mountpoint, nix::mount::MntFlags::MNT_DETACH);
+        m.finish();
+    }
+
+    /// A mounted `AsyncFilesystem` with `Resume::RingThread`: a read that waits for a tokio
+    /// timer goes on on its ring's thread and answers, and a session whose method waits on a
+    /// ring's thread when the connection is aborted ends cleanly
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn a_ring_session_resumes_methods_on_its_ring_threads_and_ends_after_abort() {
+        use crate::asynchronous::AsyncAdapter;
+        use crate::asynchronous::AsyncFilesystem;
+        use crate::asynchronous::AttrResponse;
+        use crate::asynchronous::EntryResponse;
+        use crate::asynchronous::ReadResponse;
+        use crate::asynchronous::RequestContext;
+        use crate::asynchronous::Resume;
+
+        const TTL: Duration = Duration::from_secs(1);
+        /// Reads `hello.txt` after a timer, and never answers a read of `other.txt`
+        struct Waiting(Mutex<mpsc::Sender<String>>);
+        impl AsyncFilesystem for Waiting {
+            async fn lookup(
+                &self,
+                _: &RequestContext,
+                _: INodeNo,
+                name: &OsStr,
+            ) -> crate::asynchronous::Result<EntryResponse> {
+                let ino = RingFs::ino_of(name).ok_or(Errno::ENOENT)?;
+                Ok(EntryResponse::new(
+                    TTL,
+                    TTL,
+                    RingFs::attr(ino),
+                    Generation(0),
+                ))
+            }
+            async fn getattr(
+                &self,
+                _: &RequestContext,
+                ino: INodeNo,
+                _: Option<FileHandle>,
+            ) -> crate::asynchronous::Result<AttrResponse> {
+                Ok(AttrResponse::new(TTL, RingFs::attr(ino)))
+            }
+            async fn read(
+                &self,
+                _: &RequestContext,
+                ino: INodeNo,
+                _: FileHandle,
+                offset: u64,
+                size: u32,
+                _: crate::OpenFlags,
+                _: Option<crate::LockOwner>,
+            ) -> crate::asynchronous::Result<ReadResponse> {
+                if ino == OTHER_INO {
+                    std::future::pending::<()>().await;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                let name = thread::current().name().unwrap_or("?").to_string();
+                self.0.lock().send(name).unwrap();
+                Ok(ReadResponse::new(RingFs::content(ino, offset, size)))
+            }
+        }
+
+        let _serial = serial();
+        let test = "a_ring_session_resumes_methods_on_its_ring_threads_and_ends_after_abort";
+        if let Some(why) = uring_unavailable() {
+            eprintln!("skipping {test}: {why}");
+            return;
+        }
+        let Some(_fusectl) = super::test::Fusectl::ensure() else {
+            eprintln!("skipping {test}: no fusectl");
+            return;
+        };
+        let m = Mounted::new();
+        let (went_on, threads) = mpsc::channel();
+        let fs = AsyncAdapter::new(Waiting(Mutex::new(went_on))).resume_on(Resume::RingThread);
+        let session = Session::new(fs, &m.mountpoint, &ring_config()).unwrap();
+        assert!(session.ring.is_some(), "the kernel offered the ring");
+        let bg = session.spawn().unwrap();
+
+        assert_eq!(std::fs::read(m.path("hello.txt")).unwrap(), HELLO);
+        let went_on = threads.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(went_on.starts_with("fuser-ring-"), "went on on {went_on}");
+
+        let other = m.path("other.txt");
+        let reader = thread::spawn(move || std::fs::read(other));
+        thread::sleep(Duration::from_millis(200));
+        assert!(!reader.is_finished(), "the read of other.txt waits");
+        let abort_path =
+            super::test::fusectl_abort_path(&m.mountpoint).expect("fusectl is mounted");
+        std::fs::write(abort_path, b"1").unwrap();
+        assert!(reader.join().unwrap().is_err(), "the aborted read fails");
+        umount_and_join_within(bg, Duration::from_secs(5))
+            .expect("session must end cleanly after the connection was aborted");
         let _ = nix::mount::umount2(&m.mountpoint, nix::mount::MntFlags::MNT_DETACH);
         m.finish();
     }

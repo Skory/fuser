@@ -84,6 +84,8 @@ mod linux {
     use fuser::asynchronous::ReadResponse;
     use fuser::asynchronous::RequestContext;
     use fuser::asynchronous::Result;
+    #[cfg(feature = "tokio")]
+    use fuser::asynchronous::Resume;
     use fuser::asynchronous::SetAttr;
     use fuser::asynchronous::StatfsResponse;
     use fuser::asynchronous::WriteData;
@@ -122,11 +124,19 @@ mod linux {
         /// Let the kernel cache writes (`FUSE_WRITEBACK_CACHE`)
         #[clap(long)]
         writeback: bool,
-        /// Wait once in `read`, `write` and `write_zero_copy` before answering, as a filesystem
-        /// whose data arrives later does: with the `tokio` feature they then answer from a
-        /// thread of the runtime instead of the session's
-        #[clap(long)]
-        yield_once: bool,
+        /// What `read`, `write` and `write_zero_copy` wait for before they answer, as a
+        /// filesystem whose data arrives later does: with the `tokio` feature, a method that
+        /// waits then answers from where `--resume` says
+        #[clap(long, value_enum, default_value_t = Wait::None)]
+        wait: Wait,
+        /// How long `--wait sleep` sleeps, in microseconds
+        #[clap(long, default_value_t = 50)]
+        wait_us: u64,
+        /// Where a method that waited goes on: on a thread of the runtime, or on the ring
+        /// thread that read its request (`AsyncAdapter::resume_on`)
+        #[cfg(feature = "tokio")]
+        #[clap(long, value_enum, default_value_t = ResumeArg::Runtime)]
+        resume: ResumeArg,
         /// Run on a tokio runtime of this many worker threads, given to the adapter with
         /// `AsyncAdapter::with_runtime`, instead of the adapter's own (one per CPU)
         #[cfg(feature = "tokio")]
@@ -176,10 +186,43 @@ mod linux {
         zero_copy_writes: bool,
         writeback: bool,
         direct_io: bool,
-        yield_once: bool,
+        wait: Wait,
+        #[cfg(feature = "tokio")]
+        wait_for: Duration,
+        /// Answers each job of `Wait::Task`: a task of the runtime, started by `init`
+        #[cfg(feature = "tokio")]
+        backend: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<Job>>,
         max_write: Option<u32>,
         counts: Counts,
     }
+
+    /// `--resume`, as `Resume`
+    #[cfg(feature = "tokio")]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+    enum ResumeArg {
+        Runtime,
+        Ring,
+    }
+
+    /// What `--wait` makes reads and writes wait for
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+    enum Wait {
+        /// Nothing: they answer at once
+        None,
+        /// A wake that comes at once, from the method itself
+        Yield,
+        /// A tokio timer of `--wait-us` (tokio only)
+        Sleep,
+        /// An empty job on tokio's blocking pool, as `tokio::fs` runs each call (tokio only)
+        Blocking,
+        /// An answer over a channel from a task of the runtime, as from a backend's client
+        /// (tokio only)
+        Task,
+    }
+
+    /// A job for the backend of `Wait::Task`: the backend answers it at once
+    #[cfg(feature = "tokio")]
+    type Job = tokio::sync::oneshot::Sender<()>;
 
     /// `/proc/self/fd/N` of `fd`, through which calls that take no descriptor reach its file.
     fn proc_path(fd: BorrowedFd<'_>) -> PathBuf {
@@ -245,7 +288,11 @@ mod linux {
                 zero_copy_writes: !args.no_zero_copy_writes,
                 writeback: args.writeback,
                 direct_io: args.direct_io,
-                yield_once: args.yield_once,
+                wait: args.wait,
+                #[cfg(feature = "tokio")]
+                wait_for: Duration::from_micros(args.wait_us),
+                #[cfg(feature = "tokio")]
+                backend: std::sync::OnceLock::new(),
                 max_write: args.max_write,
                 counts: Counts::default(),
             })
@@ -392,6 +439,34 @@ mod linux {
         .await;
     }
 
+    impl AsyncZcPassthrough {
+        /// Waits for what `--wait` says
+        async fn wait(&self) {
+            match self.wait {
+                Wait::None => {}
+                Wait::Yield => yield_once().await,
+                #[cfg(feature = "tokio")]
+                Wait::Sleep => tokio::time::sleep(self.wait_for).await,
+                #[cfg(feature = "tokio")]
+                Wait::Blocking => {
+                    let _ = tokio::task::spawn_blocking(|| {}).await;
+                }
+                #[cfg(feature = "tokio")]
+                Wait::Task => {
+                    let (job, done) = tokio::sync::oneshot::channel();
+                    let backend = self.backend.get().expect("init starts the backend");
+                    if backend.send(job).is_ok() {
+                        let _ = done.await;
+                    }
+                }
+                #[cfg(not(feature = "tokio"))]
+                Wait::Sleep | Wait::Blocking | Wait::Task => {
+                    unreachable!("main refuses the waits that need tokio")
+                }
+            }
+        }
+    }
+
     impl AsyncFilesystem for AsyncZcPassthrough {
         fn zero_copy_writes(&self) -> bool {
             self.zero_copy_writes
@@ -407,6 +482,16 @@ mod linux {
                 config
                     .add_capabilities(InitFlags::FUSE_WRITEBACK_CACHE)
                     .map_err(|_| io::Error::other("the kernel has no writeback cache"))?;
+            }
+            #[cfg(feature = "tokio")]
+            if self.wait == Wait::Task {
+                let (backend, mut jobs) = tokio::sync::mpsc::unbounded_channel::<Job>();
+                tokio::spawn(async move {
+                    while let Some(job) = jobs.recv().await {
+                        let _ = job.send(());
+                    }
+                });
+                let _ = self.backend.set(backend);
             }
             Ok(())
         }
@@ -605,9 +690,7 @@ mod linux {
             _flags: OpenFlags,
             _lock: Option<LockOwner>,
         ) -> Result<ReadResponse> {
-            if self.yield_once {
-                yield_once().await;
-            }
+            self.wait().await;
             let file = self.file(file_handle)?;
             self.counts.reads.fetch_add(1, Ordering::Relaxed);
             if context.is_zero_copy() {
@@ -643,9 +726,7 @@ mod linux {
             _flags: OpenFlags,
             _lock_owner: Option<LockOwner>,
         ) -> Result<u32> {
-            if self.yield_once {
-                yield_once().await;
-            }
+            self.wait().await;
             self.counts.writes.fetch_add(1, Ordering::Relaxed);
             let file = self.file(file_handle)?;
             // As pwrite answers: the bytes written before a failure, the error only when none
@@ -673,9 +754,7 @@ mod linux {
             _flags: OpenFlags,
             _lock_owner: Option<LockOwner>,
         ) -> Result<ZeroCopyWriteResponse> {
-            if self.yield_once {
-                yield_once().await;
-            }
+            self.wait().await;
             self.counts
                 .zero_copied_writes
                 .fetch_add(1, Ordering::Relaxed);
@@ -769,6 +848,14 @@ mod linux {
             config.io_uring = true;
             config.io_uring_zero_copy = true;
         }
+        if cfg!(not(feature = "tokio"))
+            && matches!(args.wait, Wait::Sleep | Wait::Blocking | Wait::Task)
+        {
+            return Err(io::Error::other(format!(
+                "--wait {:?} needs the tokio feature",
+                args.wait
+            )));
+        }
         let fs = AsyncZcPassthrough::new(&args)?;
         #[cfg(feature = "tokio")]
         let runtime = args
@@ -784,7 +871,11 @@ mod linux {
         let fs = match &runtime {
             Some(runtime) => AsyncAdapter::with_runtime(fs, runtime.handle().clone()),
             None => AsyncAdapter::new(fs),
-        };
+        }
+        .resume_on(match args.resume {
+            ResumeArg::Runtime => Resume::Runtime,
+            ResumeArg::Ring => Resume::RingThread,
+        });
         #[cfg(not(feature = "tokio"))]
         let fs = AsyncAdapter::new(fs);
         let session = Session::new(fs, &args.common_args.mount_point, &config)?;
