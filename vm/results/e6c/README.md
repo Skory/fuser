@@ -147,7 +147,7 @@ repetitions each, µs per 1 MiB READ (`profiles/committed-618`, `profiles/commit
 | 7.3.9 `uring-reg` | 20.3 / 21.1 / 29.8 | 5.8 / 8.6 / 10.9 | 7.2-8.0 (bufpool) | 1 pread, 1 io_uring_enter |
 
 The `/dev/fuse` server's on-CPU time per 1M READ went from 249-287 to 152-186 µs (the pread,
-65-69 µs, is gone). At 128k it hardly moves (80-125 against 90-134 µs), which fits verify's
+63-69 µs, is gone). At 128k it hardly moves (80-125 against 90-134 µs), which fits verify's
 1.03 there.
 
 What the earlier runs used, from their `meta.txt` and the branch's history:
@@ -182,6 +182,7 @@ checks against the new tests, each run:
 |---|---|
 | M5, slot count without the offset | `an_unaligned_range_gets_its_extra_slot` |
 | M10, pipe reused after a failed final splice | `a_failed_reply_leaves_nothing_for_the_next` |
+| MD3, pipe kept after a file declined with the header already in it (found by recheck-E6c) | `a_declined_splice_leaves_no_header_behind` |
 | M6, `SPLICE_F_MOVE` to the device | `splice_check.sh`'s page-cache check: after a buffered read through a cached ext4 mount every page of the backing file is still resident (mincore). The mutant leaves 66076672 of 67121209 bytes; tmpfs pages cannot be moved, so only ext4 shows it |
 | the old blocking splice | `short_chunks_neither_hang_nor_shorten_the_reply`, after its 10 s timeout |
 
