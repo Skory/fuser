@@ -155,6 +155,9 @@ pub(crate) fn ring_sizes(entries: usize) -> (u32, u32) {
 /// The io_uring instance, owned by the ring thread alone; nothing else may touch it.
 pub(crate) struct RingIo {
     io: IoUring<squeue::Entry128, cqueue::Entry>,
+    /// The batch `flush_pending` swaps with `Live::pending`, kept so that neither allocates
+    /// per request.
+    batch: Vec<u32>,
     #[cfg(test)]
     hooks: test::IoHooks,
 }
@@ -173,6 +176,7 @@ impl RingIo {
             .build(sq_entries)?;
         Ok(Self {
             io,
+            batch: Vec::new(),
             #[cfg(test)]
             hooks: test::IoHooks::default(),
         })
@@ -745,6 +749,18 @@ impl fmt::Debug for RingCommit {
             .field("zero_copy", &self.zero_copy)
             .finish()
     }
+}
+
+/// Outcome of `Ring::flush_pending`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Flushed {
+    /// The ring still serves. `quiet`: userspace holds no entry, none is queued, and every
+    /// entry is counted in the kernel, which every `idle` ring is; the converse needs the
+    /// entries' own states, which `idle` checks before anything is released.
+    Serving { quiet: bool },
+    /// The ring is done: nothing is in the kernel and the connection ended, the session shut
+    /// down, or a fatal error left no request held.
+    Drained,
 }
 
 /// Outcome of `RingCommit::begin`.
@@ -2088,15 +2104,32 @@ impl Ring {
     /// Pushes the COMMIT_AND_FETCH of every `Pending` entry and the fixed read of every
     /// queued `Io` one, until none is left. `Err` only for a ring-level failure; a per-entry
     /// failure retires the entry, or answers its read, and continues.
-    fn flush_pending(&self, io: &mut RingIo) -> io::Result<()> {
+    ///
+    /// Under the lock that finds `pending` empty it also decides whether the ring is done (see
+    /// `serve`), so a pass of `serve` takes `live` once: `Drained` has set `live.exited`.
+    fn flush_pending(&self, io: &mut RingIo) -> io::Result<Flushed> {
         #[cfg(test)]
         self.hooks.inject(io)?;
+        let mut batch = std::mem::take(&mut io.batch);
         loop {
-            let pending = std::mem::take(&mut self.live.lock().pending);
-            if pending.is_empty() {
-                return Ok(());
+            {
+                let mut live = self.live.lock();
+                // The emptied batch goes back as `pending`, its capacity with it
+                std::mem::swap(&mut live.pending, &mut batch);
+                if batch.is_empty() {
+                    io.batch = batch;
+                    let drained = live.conn_dead
+                        || live.shutdown
+                        || (live.fatal.is_some() && live.outstanding == 0);
+                    if live.in_kernel == 0 && drained {
+                        live.exited = true;
+                        return Ok(Flushed::Drained);
+                    }
+                    let quiet = live.outstanding == 0 && live.in_kernel == self.entries.len();
+                    return Ok(Flushed::Serving { quiet });
+                }
             }
-            for idx in pending {
+            for idx in batch.drain(..) {
                 self.flush_one(io, idx)?;
             }
         }
@@ -2533,13 +2566,19 @@ impl Ring {
     /// Whether every entry waits in the kernel for a request: none is held by userspace, has
     /// a reply or a fixed operation queued, or is in a fixed operation.
     fn idle(&self) -> bool {
-        let live = self.live.lock();
-        live.outstanding == 0
-            && live.pending.is_empty()
-            && self
-                .entries
-                .iter()
-                .all(|e| matches!(*e.state.lock(), EntryState::InKernel { .. }))
+        {
+            let live = self.live.lock();
+            if live.outstanding != 0 || !live.pending.is_empty() {
+                return false;
+            }
+        }
+        // Each state is locked with `live` released, as the lock order wants: a late or
+        // duplicate commit holds an entry's state while it waits for `live`. Only the ring
+        // thread, which is here, moves an entry out of `InKernel`, so an entry found there
+        // stays there until this returns
+        self.entries
+            .iter()
+            .all(|e| matches!(*e.state.lock(), EntryState::InKernel { .. }))
     }
 
     /// Releases the payload buffers' pages after an idle wait of `serve` timed out, if the ring
@@ -2592,17 +2631,9 @@ impl Ring {
         let mut released = false;
         loop {
             tasks::run_woken(self);
-            self.flush_pending(io)?;
-            {
-                let mut live = self.live.lock();
-                let drained = live.conn_dead
-                    || live.shutdown
-                    || (live.fatal.is_some() && live.outstanding == 0);
-                if live.in_kernel == 0 && drained {
-                    live.exited = true;
-                    return Ok(());
-                }
-            }
+            let Flushed::Serving { quiet } = self.flush_pending(io)? else {
+                return Ok(());
+            };
             #[cfg(test)]
             self.hooks
                 .exit_checks
@@ -2611,8 +2642,7 @@ impl Ring {
             let woken = !self.woken.lock().is_empty();
             // Once the eventfd poll is dead foreign commits cannot wake this thread, so the
             // wait is bounded and flush_pending runs on every pass; the idle wait is then off
-            let idle_wait =
-                idle_release.filter(|_| !woken && !wake_dead && !released && self.idle());
+            let idle_wait = idle_release.filter(|_| !woken && !wake_dead && !released && quiet);
             let timeout = if wake_dead {
                 Some(Duration::from_millis(10))
             } else {
@@ -3404,6 +3434,88 @@ pub(crate) mod test {
             let byte = unsafe { ring.mem.payload(1).as_ptr().read() };
             assert_eq!(byte == 0, released, "{case}: payload byte {byte:#x}");
         }
+    }
+
+    /// A commit that waits for `live` while holding an entry's state, as a late or duplicate
+    /// one does in `begin`, does not deadlock with the ring thread checking whether it is idle
+    #[test]
+    fn an_idle_check_takes_no_entry_lock_under_live() {
+        let ring = fake_ring(2, true);
+        for idx in 0..2 {
+            set_in_kernel(&ring, idx, 0);
+        }
+        let (held_tx, held) = mpsc::channel();
+        let committer = thread::spawn({
+            let ring = Arc::clone(&ring);
+            move || {
+                let _state = ring.entries[0].state.lock();
+                held_tx.send(()).unwrap();
+                // Long enough for the idle check to be waiting for this state
+                thread::sleep(Duration::from_millis(100));
+                let _live = ring.live.lock();
+            }
+        });
+        held.recv().unwrap();
+        let (idle_tx, idle) = mpsc::channel();
+        thread::spawn({
+            let ring = Arc::clone(&ring);
+            move || idle_tx.send(ring.idle()).unwrap()
+        });
+        assert_eq!(
+            idle.recv_timeout(Duration::from_secs(10)),
+            Ok(true),
+            "the idle check and a commit holding an entry's state deadlocked"
+        );
+        committer.join().unwrap();
+        for idx in 0..2 {
+            *ring.entries[idx].state.lock() = EntryState::Dead;
+        }
+        ring.live.lock().in_kernel = 0;
+    }
+
+    /// The counts can say idle while an entry is not waiting in the kernel: one in a fixed
+    /// operation is counted in `in_kernel`. A ring releases its payloads only when every
+    /// entry's own state says it waits there
+    #[test]
+    fn an_idle_ring_keeps_its_payloads_while_an_entry_is_in_a_fixed_operation() {
+        let Some(mut io) = try_ring_io(16, 32) else {
+            return;
+        };
+        io.enable().unwrap();
+        let ring = fake_ring(2, true);
+        ring.release_idle_after(Duration::from_millis(1));
+        set_in_kernel(&ring, 0, 0);
+        for idx in 0..2 {
+            // SAFETY: test-owned buffer of `buf_size` bytes, no command pending on it.
+            unsafe {
+                ring.mem
+                    .payload(idx)
+                    .as_ptr()
+                    .write_bytes(0xcd, ring.buf_size())
+            };
+        }
+        *ring.entries[1].state.lock() = EntryState::Io {
+            commit_id: 5,
+            op: FixedOp::new(OpFile::Bounce, 0, 4096, Then::ReadReply),
+            pushed: true,
+        };
+        ring.live.lock().in_kernel += 1;
+        {
+            let live = ring.live.lock();
+            assert!(live.outstanding == 0 && live.pending.is_empty());
+            assert_eq!(live.in_kernel, ring.entries.len(), "the counts say idle");
+        }
+        assert!(
+            !ring.release_if_idle(&mut io),
+            "released with an entry in a fixed operation"
+        );
+        // SAFETY: nothing else touches entry 1's buffer.
+        let byte = unsafe { ring.mem.payload(1).as_ptr().read() };
+        assert_eq!(byte, 0xcd);
+        for idx in 0..2 {
+            *ring.entries[idx].state.lock() = EntryState::Dead;
+        }
+        ring.live.lock().in_kernel = 0;
     }
 
     /// A ring with an entry held by userspace is not idle: it does not release its payloads,
@@ -4271,6 +4383,54 @@ pub(crate) mod test {
         // A CQE for an entry that is not counted does not underflow the count
         ring.retire(&ring.entries[0], None);
         assert_eq!(ring.live.lock().in_kernel, 0);
+    }
+
+    /// Not a check but a measurement: nanoseconds per 4 KiB READ of the ring's own path, with
+    /// no kernel and no filesystem: `handle_fetch` (the header copy, the request's parse), a
+    /// `fill_stale` reply, and `flush_pending` of its commit, whose SQE is captured instead of
+    /// submitted. It is what fuser spends per request that libfuse may not.
+    ///
+    /// `cargo test --release --features io-uring --lib -- --ignored ring_path_cost --nocapture`
+    #[test]
+    #[ignore = "a measurement; run it with --ignored"]
+    fn ring_path_cost() {
+        let Some(mut io) = try_ring_io(64, 128) else {
+            return;
+        };
+        io.hooks.captured = Some(Vec::new());
+        let ring = fake_ring(1, true);
+        ring.ring_thread.set(thread::current().id()).ok();
+        let e = &ring.entries[0];
+        let read_in = abi::fuse_read_in {
+            fh: 1,
+            offset: 0,
+            size: 4096,
+            read_flags: 0,
+            lock_owner: 0,
+            flags: 0,
+            padding: 0,
+        };
+        let mut handler = |commit: RingCommit, request: SplitRequest<'_>| {
+            let request = request.parse().unwrap();
+            std::hint::black_box(request.operation().unwrap());
+            commit.fill_stale(4096, |buf| Ok(buf.len())).unwrap();
+        };
+        set_in_kernel(&ring, 0, 0);
+        let n = 200_000u64;
+        for round in 0..5 {
+            let start = Instant::now();
+            for i in 0..n {
+                let unique = round * n + i + 1;
+                fake_fetch(e, unique, fuse_opcode::FUSE_READ, read_in.as_bytes(), &[]);
+                ring.handle_fetch(e, &mut handler);
+                ring.flush_pending(&mut io).unwrap();
+                io.hooks.captured.as_mut().unwrap().clear();
+            }
+            let ns = start.elapsed().as_nanos() as f64 / n as f64;
+            eprintln!("ring path: {ns:.0} ns per 4 KiB READ (round {round})");
+        }
+        *e.state.lock() = EntryState::Dead;
+        ring.live.lock().in_kernel = 0;
     }
 
     /// The commit from inside the handler must not self-deadlock

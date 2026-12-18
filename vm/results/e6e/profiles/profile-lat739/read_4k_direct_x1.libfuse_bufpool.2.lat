@@ -1,0 +1,39 @@
+Lost 252840 events
+@entered[290]: 225405832094
+@entered[291]: 225434824122
+@entered[289]: 225456815429
+@entered[288]: 225462080276
+@left[290]: 225405830692
+@left[291]: 225434822389
+@left[289]: 225456814096
+@left[288]: 225462078653
+@nr[289]: 426
+@nr[290]: 426
+@nr[288]: 426
+@nr[291]: 426
+@out_at[290]: 225405870852
+@out_at[291]: 225434857662
+@out_at[289]: 225456848558
+@out_at[288]: 225462088618
+@sys_n[server, 257]: 8
+@sys_n[server, 3]: 8
+@sys_n[server, 262]: 19
+@sys_n[server, 17]: 262144
+@sys_n[server, 426]: 262163
+@sys_ns[server, 3]: 18659
+@sys_ns[server, 262]: 43677
+@sys_ns[server, 257]: 464178
+@sys_ns[server, 17]: 297832476
+@sys_ns[server, 426]: 12420549085
+@sys_off_ns[server, 3]: 0
+@sys_off_ns[server, 17]: 0
+@sys_off_ns[server, 262]: 0
+@sys_off_ns[server, 257]: 292860
+@sys_off_ns[server, 426]: 11359492512
+@user_ns[server]: 357344814
+@wakeups[kworker/2:1, 2]: 1
+@wakeups[tokio-rt-worker, 2]: 3
+@wakeups[fio, 3]: 34195
+@wakeups[fio, 0]: 42802
+@wakeups[fio, 1]: 80306
+@wakeups[fio, 2]: 104856

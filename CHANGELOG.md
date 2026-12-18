@@ -180,7 +180,9 @@ New features:
   gives the pages of its payload buffers back to the system with `MADV_DONTNEED`, so that a
   server's memory falls back after a burst of large requests; the next request faults them in
   again. `None` keeps them. Rings whose buffers are registered with the kernel (registered
-  buffer pools, zero-copy queues) keep theirs. The examples take `--io-uring-idle-release-ms`
+  buffer pools, zero-copy queues) keep theirs. A busy ring decides from its counts whether it
+  may be idle, and checks its entries one by one only when an idle wait has run out. The
+  examples take `--io-uring-idle-release-ms`
 * Add `RequestContext::is_zero_copy()` to the async API, the counterpart of
   `ReplyData::is_zero_copy()`: true in `AsyncFilesystem::read` when the read is zero-copied, so
   that a filesystem that holds bytes in memory can answer with them where they are copied anyway

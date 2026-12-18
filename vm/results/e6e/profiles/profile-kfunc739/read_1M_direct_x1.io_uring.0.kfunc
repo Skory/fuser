@@ -1,0 +1,4 @@
+@calls[get_user_pages_fast]: 1
+@calls[get_user_pages_remote]: 33
+@calls[__get_user_pages]: 33
+@reads: 364

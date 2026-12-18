@@ -1,0 +1,19 @@
+@entered[293]: 75261213586
+@entered[290]: 75263898032
+@left[293]: 75261209810
+@left[290]: 75263888899
+@nr[290]: 426
+@nr[293]: 426
+
+@out_at[293]: 75261327236
+@out_at[290]: 75263907927
+@sys_n[server, 17]: 1024
+@sys_n[server, 426]: 1037
+@sys_ns[server, 17]: 87714596
+@sys_ns[server, 426]: 1266966218
+@sys_off_ns[server, 17]: 0
+@sys_off_ns[server, 426]: 1154896288
+@user_ns[server]: 8785053
+@wakeups[tokio-rt-worker, 3]: 2
+@wakeups[fio, 0]: 404
+@wakeups[fio, 3]: 631

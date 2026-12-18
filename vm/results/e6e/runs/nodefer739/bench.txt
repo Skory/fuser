@@ -1,0 +1,85 @@
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+workload (rate)                                 io_uring             libfuse bufpool                io_uring (B)
+read 4k direct x1                     339 (290-441) MB/s          392 (360-480) MB/s          330 (286-394) MB/s
+read 1M direct x1                  4837 (4793-4994) MB/s       5773 (5396-6391) MB/s       4474 (4295-4751) MB/s
+read 1M buffered x1                   176 (61-2015) MB/s         1339 (62-2200) MB/s         2360 (65-2796) MB/s
+median (min-max) of 3 runs
+
+workload (server CPU)                           io_uring             libfuse bufpool                io_uring (B)
+read 4k direct x1              1.960 (1.500-2.270) s/GiB   1.650 (1.350-1.800) s/GiB   2.040 (1.700-2.340) s/GiB
+read 1M direct x1              0.180 (0.180-0.190) s/GiB   0.160 (0.130-0.160) s/GiB   0.190 (0.190-0.210) s/GiB
+read 1M buffered x1            0.180 (0.170-0.256) s/GiB   0.185 (0.130-0.400) s/GiB   0.170 (0.160-0.243) s/GiB
+median (min-max) of 3 runs
+
+workload (server RSS after)                     io_uring             libfuse bufpool                io_uring (B)
+read 4k direct x1                      6.2 (2.2-9.2) MiB        33.1 (33.1-33.2) MiB          9.2 (2.2-10.2) MiB
+read 1M direct x1                      6.2 (4.2-9.2) MiB        33.1 (33.1-33.1) MiB          9.2 (4.2-10.2) MiB
+read 1M buffered x1                   9.2 (6.2-10.2) MiB        33.1 (33.1-33.1) MiB         10.2 (9.2-10.2) MiB
+median (min-max) of 3 runs
+
+workload (server anon RSS after)                    io_uring             libfuse bufpool                io_uring (B)
+read 4k direct x1                      4.5 (0.5-7.5) MiB        32.5 (32.5-32.5) MiB           7.5 (0.6-8.5) MiB
+read 1M direct x1                      4.5 (2.5-7.5) MiB        32.5 (32.5-32.5) MiB           7.5 (2.5-8.5) MiB
+read 1M buffered x1                    7.5 (4.5-8.5) MiB        32.5 (32.5-32.5) MiB           8.5 (7.5-8.5) MiB
+median (min-max) of 3 runs
+
+load per repetition, mean (max) over its runs: guest busy % and steal % of all vCPUs during each run, guest load1 at each run's start; host busy % of all CPUs and 'other', host busy minus this VM's container
+ rep   seconds      guest busy     guest steal   guest load1    host load1       host busy      host other
+   1        97     12.5 (20.5)       0.9 (2.6)     1.1 (1.6)   29.4 (41.0)     34.6 (59.4)     33.1 (58.5)
+   2        55     10.3 (17.9)       0.0 (0.3)     1.6 (1.7)   31.5 (42.5)     13.0 (31.9)     11.3 (31.2)
+   3        50      9.8 (14.7)      2.0 (15.3)     1.4 (1.7)   17.6 (21.7)     20.6 (98.0)     19.2 (96.5)
+
