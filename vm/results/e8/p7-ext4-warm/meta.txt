@@ -1,0 +1,11 @@
+run: p7-ext4-warm
+date: 2026-12-17T21:53:40Z
+commit: 9fc3104906bf207955974fa7db8dfbae74132834
+image: sha256:28bdc3622f9f03711b7a85e2935a5dfea62e54d1c7eaaf85c76a9117bc42fce8
+layers: sha256:9889f63490ea8b0a8f50b8918d78e9612ebb15fcf8b680a03f552cd000336c4c
+kernel: v7.3.9 (2 debs pinned)
+host: Linux 7.0.0-1021-gcp, 48 CPUs, AMD EPYC 9B45
+cpuset: 1,10,11,13,14,15, guest: 4 vCPUs, 5G
+backing: ext4 on vm/out/bench-disk.img (virtio-blk, cache=none)
+guest command: env BENCH_DISK=/dev/vda BENCH_FS=ext4 /work/vm/guest/bench.sh --n-threads 4 --max-write 1048576 --reps 7 --suite plan --transports uring-zc,uring-zc-link --backing-cache warm --time-based 5 --workloads "read 4k direct,read 128k direct,read 1M direct"
+exit: 0
