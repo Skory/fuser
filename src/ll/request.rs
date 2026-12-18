@@ -25,6 +25,7 @@ use crate::ll::flags::init_flags::InitFlags;
 use crate::ll::fuse_abi as abi;
 use crate::ll::fuse_abi::fuse_in_header;
 use crate::ll::fuse_abi::fuse_opcode;
+use crate::ll::reply::CopyCount;
 
 /// Error that may occur while reading and parsing a request from the kernel driver.
 #[derive(Debug)]
@@ -276,6 +277,7 @@ mod op {
     use crate::ll::flags::read_flags::ReadFlags;
     use crate::ll::flags::release_flags::ReleaseFlags;
     use crate::ll::flags::statx_flags::StatxMask;
+    use crate::ll::reply::CopyCount;
     use crate::ll::request::FileHandle;
     use crate::ll::request::FilenameInDir;
     use crate::ll::request::INodeNo;
@@ -1728,13 +1730,32 @@ mod op {
                 offset,
             })
         }
-        /// Number of bytes to copy
+        /// Number of bytes to copy, at most what the reply can report: `FUSE_COPY_FILE_RANGE`
+        /// reports it in 32 bits, and a kernel before 7.45 may ask for more than that
         pub(crate) fn len(&self) -> u64 {
-            self.arg.len
+            match self.count() {
+                CopyCount::U32 => self.arg.len.min(max_copy_len_32()),
+                CopyCount::U64 => self.arg.len,
+            }
         }
         pub(crate) fn flags(&self) -> CopyFileRangeFlags {
             CopyFileRangeFlags::from_bits_retain(self.arg.flags)
         }
+        /// How the reply reports the number of bytes copied
+        pub(crate) fn count(&self) -> CopyCount {
+            if self.header.opcode == fuse_opcode::FUSE_COPY_FILE_RANGE_64 as u32 {
+                CopyCount::U64
+            } else {
+                CopyCount::U32
+            }
+        }
+    }
+
+    /// The longest copy a `FUSE_COPY_FILE_RANGE` request is passed on for: the largest multiple
+    /// of the page size that its 32-bit reply holds, the length the kernel itself cuts it to
+    /// from 7.45 on
+    fn max_copy_len_32() -> u64 {
+        u64::from(u32::MAX) & !(page_size::get() as u64 - 1)
     }
 
     /// Synchronize the whole filesystem.
@@ -2027,10 +2048,12 @@ mod op {
                 header,
                 arg: data.fetch()?,
             }),
-            fuse_opcode::FUSE_COPY_FILE_RANGE => Operation::CopyFileRange(CopyFileRange {
-                header,
-                arg: data.fetch()?,
-            }),
+            fuse_opcode::FUSE_COPY_FILE_RANGE | fuse_opcode::FUSE_COPY_FILE_RANGE_64 => {
+                Operation::CopyFileRange(CopyFileRange {
+                    header,
+                    arg: data.fetch()?,
+                })
+            }
             fuse_opcode::FUSE_SYNCFS => Operation::SyncFs(SyncFs {
                 header,
                 arg: data.fetch()?,
@@ -2285,7 +2308,11 @@ impl fmt::Display for Operation<'_> {
             ),
             Operation::CopyFileRange(x) => write!(
                 f,
-                "COPY_FILE_RANGE src {:?}, dest {:?}, len {}",
+                "{} src {:?}, dest {:?}, len {}",
+                match x.count() {
+                    CopyCount::U32 => "COPY_FILE_RANGE",
+                    CopyCount::U64 => "COPY_FILE_RANGE_64",
+                },
                 x.src(),
                 x.dest(),
                 x.len()
@@ -3086,6 +3113,76 @@ mod tests {
         assert!(req.operation().is_err());
     }
 
+    // 40 byte header + 56 byte fuse_copy_file_range_in
+    #[cfg(target_endian = "little")]
+    const COPY_FILE_RANGE_64_REQUEST: AlignedData<[u8; 96]> = AlignedData([
+        0x60, 0x00, 0x00, 0x00, 0x35, 0x00, 0x00, 0x00, // len, opcode (53)
+        0x0d, 0xf0, 0xad, 0xba, 0xef, 0xbe, 0xad, 0xde, // unique
+        0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, // nodeid
+        0x0d, 0xd0, 0x01, 0xc0, 0xfe, 0xca, 0x01, 0xc0, // uid, gid
+        0x5e, 0xba, 0xde, 0xc0, 0x00, 0x00, 0x00, 0x00, // pid, padding
+        0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // fh_in
+        0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, // off_in (4 GiB)
+        0x22, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // nodeid_out
+        0x11, 0x10, 0x0f, 0x0e, 0x0d, 0x0c, 0x0b, 0x0a, // fh_out
+        0x00, 0x10, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, // off_out (8 GiB + 4096)
+        0x00, 0x00, 0x00, 0x80, 0x01, 0x00, 0x00, 0x00, // len (6 GiB)
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // flags
+    ]);
+
+    #[cfg(target_endian = "big")]
+    const COPY_FILE_RANGE_64_REQUEST: AlignedData<[u8; 96]> = AlignedData([
+        0x00, 0x00, 0x00, 0x60, 0x00, 0x00, 0x00, 0x35, // len, opcode (53)
+        0xde, 0xad, 0xbe, 0xef, 0xba, 0xad, 0xf0, 0x0d, // unique
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, // nodeid
+        0xc0, 0x01, 0xd0, 0x0d, 0xc0, 0x01, 0xca, 0xfe, // uid, gid
+        0xc0, 0xde, 0xba, 0x5e, 0x00, 0x00, 0x00, 0x00, // pid, padding
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, // fh_in
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, // off_in (4 GiB)
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x22, // nodeid_out
+        0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, // fh_out
+        0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x10, 0x00, // off_out (8 GiB + 4096)
+        0x00, 0x00, 0x00, 0x01, 0x80, 0x00, 0x00, 0x00, // len (6 GiB)
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // flags
+    ]);
+
+    /// `FUSE_COPY_FILE_RANGE_64` asks for its whole length, and is answered in 64 bits
+    #[test]
+    fn copy_file_range_64() {
+        let req = AnyRequest::try_from(&COPY_FILE_RANGE_64_REQUEST[..]).unwrap();
+        assert_eq!(req.header.opcode, 53);
+        let Operation::CopyFileRange(x) = req.operation().unwrap() else {
+            panic!("not a copy: {req}");
+        };
+        let src = x.src().unwrap();
+        assert_eq!(src.inode, INodeNo(0x1122_3344_5566_7788));
+        assert_eq!(src.file_handle, FileHandle(0x0102_0304_0506_0708));
+        assert_eq!(src.offset, 1 << 32);
+        let dest = x.dest().unwrap();
+        assert_eq!(dest.inode, INodeNo(0x22));
+        assert_eq!(dest.file_handle, FileHandle(0x0a0b_0c0d_0e0f_1011));
+        assert_eq!(dest.offset, (2 << 32) + 4096);
+        assert_eq!(x.len(), 6 << 30);
+        assert_eq!(x.count(), CopyCount::U64);
+        assert!(format!("{req}").contains("COPY_FILE_RANGE_64 "), "{req}");
+    }
+
+    /// The same request as `FUSE_COPY_FILE_RANGE`, whose reply holds 32 bits, asks for no more
+    /// than that holds, in whole pages
+    #[test]
+    fn copy_file_range_asks_for_what_its_reply_holds() {
+        let mut data = COPY_FILE_RANGE_64_REQUEST;
+        data.0[4..8].copy_from_slice(&47u32.to_ne_bytes());
+        let req = AnyRequest::try_from(&data[..]).unwrap();
+        let Operation::CopyFileRange(x) = req.operation().unwrap() else {
+            panic!("not a copy: {req}");
+        };
+        let page = page_size::get() as u64;
+        assert_eq!(x.len(), u64::from(u32::MAX) / page * page);
+        assert_eq!(x.count(), CopyCount::U32);
+        assert!(format!("{req}").contains("COPY_FILE_RANGE src"), "{req}");
+    }
+
     // 40 byte header + 16 byte fuse_create_in + the placeholder name "/".
     // O_TMPFILE, and so this operation, exists on Linux alone
     #[cfg(all(target_os = "linux", target_endian = "little"))]
@@ -3376,6 +3473,10 @@ mod tests {
                 (FUSE_LSEEK, vec![Struct(size_of::<fuse_lseek_in>())]),
                 (
                     FUSE_COPY_FILE_RANGE,
+                    vec![Struct(size_of::<fuse_copy_file_range_in>())],
+                ),
+                (
+                    FUSE_COPY_FILE_RANGE_64,
                     vec![Struct(size_of::<fuse_copy_file_range_in>())],
                 ),
                 (FUSE_SYNCFS, vec![Struct(size_of::<fuse_syncfs_in>())]),

@@ -1,0 +1,56 @@
+
+@latency_sum_us[4]: 91718
+@latency_sum_us[46]: 487940
+@latency_us[4]:
+[32, 64)              12 |                                                    |
+[64, 128)            841 |@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@|
+[128, 256)           166 |@@@@@@@@@@                                          |
+[256, 512)             5 |                                                    |
+
+@latency_us[46]:
+[2, 4)                 1 |                                                    |
+[4, 8)                 3 |                                                    |
+[8, 16)                0 |                                                    |
+[16, 32)               4 |                                                    |
+[32, 64)               5 |                                                    |
+[64, 128)              1 |                                                    |
+[128, 256)           341 |@@@@@@@@@@@@@@@@@@@@@@@@@@                          |
+[256, 512)           662 |@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@|
+[512, 1K)             14 |@                                                   |
+[1K, 2K)               0 |                                                    |
+[2K, 4K)               0 |                                                    |
+[4K, 8K)               0 |                                                    |
+[8K, 16K)              0 |                                                    |
+[16K, 32K)             0 |                                                    |
+[32K, 64K)             0 |                                                    |
+[64K, 128K)            2 |                                                    |
+
+
+
+
+@punted[4]: 1024
+@submitted[4]: 1024
+@submitted[46]: 1036
+@worker_wait_us[
+        perf_trace_sched_switch+21
+        __schedule+1091
+        preempt_schedule+75
+        preempt_schedule_thunk+22
+        try_to_wake_up+862
+        wake_up_state+16
+        io_req_local_work_add+192
+        io_req_complete_post+410
+        io_issue_sqe+383
+        io_wq_submit_work+516
+        io_worker_handle_work+351
+        io_wq_worker+229
+]: 41
+@worker_wait_us[
+        perf_trace_sched_switch+21
+        __schedule+1091
+        schedule+40
+        schedule_timeout+136
+        io_wq_worker+591
+        ret_from_fork+407
+        ret_from_fork_asm+26
+]: 328103

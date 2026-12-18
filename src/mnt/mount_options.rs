@@ -103,7 +103,10 @@ pub struct Config {
     /// (`io_uring_bufpool` on a kernel that has them). Default false.
     ///
     /// The kernel then copies request and reply payloads through the pools' pinned pages
-    /// instead of mapping the server's memory for each request. The pools are pinned in full
+    /// instead of mapping the server's memory for each request. That mapping pins the pages
+    /// one at a time (a 1 MiB READ makes 252 `get_user_pages_fast` calls on Linux 7.3.9) and
+    /// costs about 15-20 µs of server CPU per 1 MiB request, so with it off 1 MiB direct reads
+    /// reach about 0.9 of libfuse's registered pools. The pools are pinned in full
     /// for the life of the session: `possible CPUs x io_uring_bufpool_buffers x
     /// max(8192, max_write)` bytes, 512 MiB for 4 CPUs, 8 buffers and the default 16 MiB
     /// `max_write`, so set a smaller `max_write` with it. Without `CAP_IPC_LOCK` the pinned
@@ -157,6 +160,29 @@ pub struct Config {
     ///
     /// [`Session::io_uring_mode`]: crate::Session::io_uring_mode
     pub io_uring_zero_copy: bool,
+    /// With `io_uring_zero_copy`, choose per zero-copied request how its pages move, so that
+    /// zero-copy is not slower than copying where an io_uring worker would otherwise do the
+    /// move. A request whose file cannot be read or written without blocking (buffered writes
+    /// on ext4 and tmpfs, reads on tmpfs), or a buffered write to a file that already has one
+    /// in flight, moves through a pipe: a fixed operation between the pages and the pipe, and
+    /// a `splice` between the pipe and the file. A read's splice runs in the thread that
+    /// replies with `read_from` (on the ring's thread after its first read of a descriptor),
+    /// a write's on the ring's thread once its fixed write is done. Every other request keeps
+    /// the fixed operation on the file, as do writes to files open `O_APPEND`, which `splice`
+    /// refuses. From 256 KiB, buffered writes that would wait in a worker take whichever way
+    /// has cost less per byte on their filesystem lately. The bytes moved are the same either
+    /// way.
+    ///
+    /// Needs a pipe per ring entry, of the largest request plus a page (`max_write`, or
+    /// `fs.fuse.max_pages_limit` pages where that is less: 1 MiB by default), which beyond
+    /// `/proc/sys/fs/pipe-max-size` needs `CAP_SYS_RESOURCE`. The pipes take two descriptors
+    /// per entry, `2 x possible CPUs x io_uring_queue_depth` in all (64 at 4 CPUs and depth 8,
+    /// 2048 at 128 CPUs), and at most a quarter of the soft `RLIMIT_NOFILE`, split evenly
+    /// over the rings and, within a ring, round-robin over its queues, so that each queue gets some
+    /// while a ring has at least as many pipes as queues. An entry without a pipe, and a read
+    /// larger than its entry's pipe (the sysctl raised after the session started), keep the fixed
+    /// operation on the file; the first entry without one is logged. Off by default.
+    pub io_uring_zero_copy_adaptive: bool,
     /// How long a ring waits with nothing to do before it gives its payload buffers' pages
     /// back to the kernel (`MADV_DONTNEED`), so that an idle server does not keep the memory
     /// of its last burst: up to queues x buffers x `max_write` bytes. The next requests fault
@@ -199,6 +225,7 @@ impl Default for Config {
             io_uring_bufpool_buffers: None,
             io_uring_register_bufpool: false,
             io_uring_zero_copy: false,
+            io_uring_zero_copy_adaptive: false,
             io_uring_idle_release: Some(Duration::from_secs(10)),
         }
     }

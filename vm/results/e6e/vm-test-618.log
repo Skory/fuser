@@ -1,0 +1,257 @@
+kernel=6.18.68-061868-generic cpus=4 possible=0-3
+enable_uring=Y io_uring_disabled=0
+uid=0 memlock=8192 mem=4003812 kB
+=== io_uring smoke
+[2026-12-18T02:58:45Z DEBUG fuser::session] capability FUSE_INIT_RESERVED not supported nor requested
+[2026-12-18T02:58:45Z DEBUG fuser::session] INIT response: ABI 7.44, flags 0x20000400021, max readahead 131072, max write 16777216
+[2026-12-18T02:58:45Z DEBUG fuser::uring::ring] io_uring: ring 0 registered 32 entries
+smoke: hello.txt read over io_uring
+--- PASS io_uring smoke (1 s)
+=== cargo test macos_nfs_interrupt-be858b67df1c2625
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+--- PASS cargo test macos_nfs_interrupt-be858b67df1c2625 (1 s)
+=== cargo test macos_mount_lifecycle-dc59b95dea37a519
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+--- PASS cargo test macos_mount_lifecycle-dc59b95dea37a519 (0 s)
+=== cargo test macos_mount_ready-7de1c5f513823a40
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+--- PASS cargo test macos_mount_ready-7de1c5f513823a40 (0 s)
+=== cargo test fuser-dce48e06cd348d54
+
+running 590 tests
+....................................................................................... 87/590
+....................................................................................... 174/590
+....................................................................................... 261/590
+....................................................................................... 348/590
+....................................................................................... 435/590
+....................................................................................... 522/590
+.........................................i..........................
+test result: ok. 589 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 17.69s
+
+--- PASS cargo test fuser-dce48e06cd348d54 (18 s)
+=== fuser-tests linux-io-uring
+enable_uring=true kernel_has_bufpool=false
+Starting hello --io-uring  on /tmp/.tmpPVrOAj
+Waiting for mount...
+Running: mount
+Running: mount
+[32mOK read hello.txt[39m
+Running: mount
+Running: umount /tmp/.tmpPVrOAj
+Running: mount
+[32mOK read served over io_uring, queue depth 2, mode PerEntry, registered pools false[39m
+Starting hello --io-uring --no-io-uring-bufpool on /tmp/.tmp6DOWm2
+Waiting for mount...
+Running: mount
+Running: mount
+[32mOK read hello.txt[39m
+Running: mount
+Running: umount /tmp/.tmp6DOWm2
+Running: mount
+[32mOK read served over io_uring, queue depth 2, mode PerEntry, registered pools false[39m
+Waiting for mount...
+Running: mount
+Running: mount
+Running: mount
+Running: umount /tmp/.tmprUD1y7
+Running: mount
+[32mOK 8 concurrent 1 MiB writes with one pool buffer per queue[39m
+Waiting for mount...
+Running: mount
+Running: mount
+Running: mount
+Running: mount
+Running: umount /tmp/.tmp4yl1ER
+Running: mount
+[32mOK 8 concurrent 1 MiB reads back with one pool buffer per queue[39m
+[32mAll io_uring tests passed![39m
+--- PASS fuser-tests linux-io-uring (2 s)
+=== fuser-tests simple
+Data dir: "/tmp/.tmp8hgZGh"
+Mount dir: "/tmp/.tmp7bGZrV"
+Starting simple filesystem...
+Waiting for mount...
+[2026-12-18T02:59:07.013119628Z INFO  fuser::session] Mounting /tmp/.tmp7bGZrV
+[2026-12-18T02:59:07.020610334Z DEBUG fuser::session] capability FUSE_ASYNC_READ enabled
+[2026-12-18T02:59:07.020712627Z DEBUG fuser::session] capability FUSE_POSIX_LOCKS not requested by client
+[2026-12-18T02:59:07.020925827Z DEBUG fuser::session] capability FUSE_FILE_OPS not supported nor requested
+[2026-12-18T02:59:07.021018907Z DEBUG fuser::session] capability FUSE_ATOMIC_O_TRUNC not requested by client
+[2026-12-18T02:59:07.021116233Z DEBUG fuser::session] capability FUSE_EXPORT_SUPPORT not requested by client
+[2026-12-18T02:59:07.021268692Z DEBUG fuser::session] capability FUSE_BIG_WRITES enabled
+[2026-12-18T02:59:07.021363554Z DEBUG fuser::session] capability FUSE_DONT_MASK not requested by client
+[2026-12-18T02:59:07.021460419Z DEBUG fuser::session] capability FUSE_SPLICE_WRITE not requested by client
+[2026-12-18T02:59:07.021557365Z DEBUG fuser::session] capability FUSE_SPLICE_MOVE not requested by client
+[2026-12-18T02:59:07.021658726Z DEBUG fuser::session] capability FUSE_SPLICE_READ not requested by client
+[2026-12-18T02:59:07.021937114Z DEBUG fuser::session] capability FUSE_FLOCK_LOCKS not requested by client
+[2026-12-18T02:59:07.022037345Z DEBUG fuser::session] capability FUSE_HAS_IOCTL_DIR not requested by client
+[2026-12-18T02:59:07.022124475Z DEBUG fuser::session] capability FUSE_AUTO_INVAL_DATA not requested by client
+[2026-12-18T02:59:07.022280980Z DEBUG fuser::session] capability FUSE_DO_READDIRPLUS not requested by client
+[2026-12-18T02:59:07.022381761Z DEBUG fuser::session] capability FUSE_READDIRPLUS_AUTO not requested by client
+[2026-12-18T02:59:07.022481320Z DEBUG fuser::session] capability FUSE_ASYNC_DIO not requested by client
+[2026-12-18T02:59:07.022574159Z DEBUG fuser::session] capability FUSE_WRITEBACK_CACHE not requested by client
+[2026-12-18T02:59:07.022672397Z DEBUG fuser::session] capability FUSE_NO_OPEN_SUPPORT not requested by client
+[2026-12-18T02:59:07.022891696Z DEBUG fuser::session] capability FUSE_PARALLEL_DIROPS not requested by client
+[2026-12-18T02:59:07.023004876Z DEBUG fuser::session] capability FUSE_HANDLE_KILLPRIV not requested by client
+[2026-12-18T02:59:07.023034530Z DEBUG fuser::session] capability FUSE_POSIX_ACL not requested by client
+[2026-12-18T02:59:07.023048932Z DEBUG fuser::session] capability FUSE_ABORT_ERROR not requested by client
+[2026-12-18T02:59:07.023063083Z DEBUG fuser::session] capability FUSE_MAX_PAGES enabled
+[2026-12-18T02:59:07.023075732Z DEBUG fuser::session] capability FUSE_CACHE_SYMLINKS not requested by client
+[2026-12-18T02:59:07.023090885Z DEBUG fuser::session] capability FUSE_NO_OPENDIR_SUPPORT not requested by client
+[2026-12-18T02:59:07.023171245Z DEBUG fuser::session] capability FUSE_EXPLICIT_INVAL_DATA not requested by client
+[2026-12-18T02:59:07.023322272Z DEBUG fuser::session] capability FUSE_MAP_ALIGNMENT not supported nor requested
+[2026-12-18T02:59:07.023424435Z DEBUG fuser::session] capability FUSE_SUBMOUNTS not supported nor requested
+[2026-12-18T02:59:07.023522061Z DEBUG fuser::session] capability FUSE_HANDLE_KILLPRIV_V2 enabled
+[2026-12-18T02:59:07.023618386Z DEBUG fuser::session] capability FUSE_SETXATTR_EXT not requested by client
+[2026-12-18T02:59:07.023713699Z DEBUG fuser::session] capability FUSE_INIT_RESERVED not supported nor requested
+[2026-12-18T02:59:07.023920690Z DEBUG fuser::session] capability FUSE_SECURITY_CTX not requested by client
+[2026-12-18T02:59:07.023951396Z DEBUG fuser::session] capability FUSE_HAS_INODE_DAX not requested by client
+[2026-12-18T02:59:07.023966188Z DEBUG fuser::session] capability FUSE_CREATE_SUPP_GROUP not requested by client
+[2026-12-18T02:59:07.024038526Z DEBUG fuser::session] capability FUSE_HAS_EXPIRE_ONLY not requested by client
+[2026-12-18T02:59:07.024137765Z DEBUG fuser::session] capability FUSE_DIRECT_IO_ALLOW_MMAP not requested by client
+[2026-12-18T02:59:07.024257224Z DEBUG fuser::session] capability FUSE_PASSTHROUGH not requested by client
+[2026-12-18T02:59:07.024359468Z DEBUG fuser::session] capability FUSE_NO_EXPORT_SUPPORT not requested by client
+[2026-12-18T02:59:07.024458526Z DEBUG fuser::session] capability FUSE_HAS_RESEND not requested by client
+[2026-12-18T02:59:07.024560599Z DEBUG fuser::session] capability FUSE_ALLOW_IDMAP not requested by client
+[2026-12-18T02:59:07.024655882Z DEBUG fuser::session] capability FUSE_OVER_IO_URING not requested by client
+[2026-12-18T02:59:07.024871065Z DEBUG fuser::session] capability FUSE_REQUEST_TIMEOUT not requested by client
+[2026-12-18T02:59:07.024980329Z DEBUG fuser::session] capability FUSE_HAS_IO_URING_BUFPOOL not supported nor requested
+[2026-12-18T02:59:07.025123494Z DEBUG fuser::session] INIT response: ABI 7.44, flags 0x10400021, max readahead 131072, max write 16777216
+Running: mount
+Mount verified successfully
+Testing touch file operations...
+[2026-12-18T02:59:08.983581510Z DEBUG fuser::request] FUSE(  4) ino 0x0000000000000001 LOOKUP name "a" thread=fuser-0
+[2026-12-18T02:59:08.987641150Z DEBUG fuser::request] FUSE(  6) ino 0x0000000000000001 CREATE name "a", mode 0o100644, flags 0x8241 thread=fuser-0
+[2026-12-18T02:59:08.988933429Z DEBUG simple] create() called with INodeNo(1) "a"
+[2026-12-18T02:59:08.992142622Z DEBUG fuser::request] FUSE(  8) ino 0x0000000000000002 FLUSH fh FileHandle(4611686018427387905), lock owner LockOwner(438829303024933015) thread=fuser-0
+[2026-12-18T02:59:08.992350214Z WARN  fuser] [Not Implemented] flush(ino: INodeNo(
+        0x2,
+    ), fh: 4611686018427387905, lock_owner: LockOwner(438829303024933015))
+[2026-12-18T02:59:08.992942602Z DEBUG fuser::request] FUSE( 10) ino 0x0000000000000002 RELEASE fh FileHandle(4611686018427387905), flags 0x8001, flush false, lock owner None thread=fuser-0
+[2026-12-18T02:59:08.994059147Z DEBUG fuser::request] FUSE( 12) ino 0x0000000000000001 LOOKUP name "b" thread=fuser-0
+[2026-12-18T02:59:08.994609142Z DEBUG fuser::request] FUSE( 14) ino 0x0000000000000001 CREATE name "b", mode 0o100644, flags 0x8241 thread=fuser-0
+[2026-12-18T02:59:08.994815712Z DEBUG simple] create() called with INodeNo(1) "b"
+[32mOK touch file[39m
+Running: mount
+[2026-12-18T02:59:08.995693218Z DEBUG fuser::request] FUSE( 16) ino 0x0000000000000003 RELEASE fh FileHandle(4611686018427387906), flags 0x8001, flush false, lock owner None thread=fuser-0
+Running: umount /tmp/.tmp7bGZrV
+Running: mount
+[32mAll simple tests passed![39m
+--- PASS fuser-tests simple (3 s)
+=== spliced reads over /dev/fuse
+ok   tmpfs bs=4k iflag=direct
+ok   tmpfs bs=4k buffered
+ok   tmpfs bs=8k iflag=direct
+ok   tmpfs bs=8k buffered
+ok   tmpfs bs=64k iflag=direct
+ok   tmpfs bs=64k buffered
+ok   tmpfs bs=128k iflag=direct
+ok   tmpfs bs=128k buffered
+ok   tmpfs bs=1M iflag=direct
+ok   tmpfs bs=1M buffered
+ok   tmpfs: 32 splices for 16 1M reads
+ok   tmpfs cached bs=4k iflag=direct
+ok   tmpfs cached bs=4k buffered
+ok   tmpfs cached bs=8k iflag=direct
+ok   tmpfs cached bs=8k buffered
+ok   tmpfs cached bs=64k iflag=direct
+ok   tmpfs cached bs=64k buffered
+ok   tmpfs cached bs=128k iflag=direct
+ok   tmpfs cached bs=128k buffered
+ok   tmpfs cached bs=1M iflag=direct
+ok   tmpfs cached bs=1M buffered
+ok   tmpfs cached: backing file still cached after a buffered read (67125248 of 67121209)
+ok   tmpfs cached: 32 splices for 16 1M reads
+ok   ext4 bs=4k iflag=direct
+ok   ext4 bs=4k buffered
+ok   ext4 bs=8k iflag=direct
+ok   ext4 bs=8k buffered
+ok   ext4 bs=64k iflag=direct
+ok   ext4 bs=64k buffered
+ok   ext4 bs=128k iflag=direct
+ok   ext4 bs=128k buffered
+ok   ext4 bs=1M iflag=direct
+ok   ext4 bs=1M buffered
+ok   ext4: 32 splices for 16 1M reads
+ok   ext4 cached bs=4k iflag=direct
+ok   ext4 cached bs=4k buffered
+ok   ext4 cached bs=8k iflag=direct
+ok   ext4 cached bs=8k buffered
+ok   ext4 cached bs=64k iflag=direct
+ok   ext4 cached bs=64k buffered
+ok   ext4 cached bs=128k iflag=direct
+ok   ext4 cached bs=128k buffered
+ok   ext4 cached bs=1M iflag=direct
+ok   ext4 cached bs=1M buffered
+ok   ext4 cached: backing file still cached after a buffered read (67125248 of 67121209)
+ok   ext4 cached: 32 splices for 16 1M reads
+ok   ext4 small pipes bs=4k iflag=direct
+ok   ext4 small pipes bs=4k buffered
+ok   ext4 small pipes bs=8k iflag=direct
+ok   ext4 small pipes bs=8k buffered
+ok   ext4 small pipes bs=64k iflag=direct
+ok   ext4 small pipes bs=64k buffered
+ok   ext4 small pipes bs=128k iflag=direct
+ok   ext4 small pipes bs=128k buffered
+ok   ext4 small pipes bs=1M iflag=direct
+ok   ext4 small pipes bs=1M buffered
+ok   ext4 small pipes: 0 splices for 16 1M reads
+splice_check: all ok
+--- PASS spliced reads over /dev/fuse (61 s)
+=== read_from_extents (extents)
+=== entry: root, --io-uring --no-io-uring-bufpool --n-threads 4
+ok j0: [4095, 1, 4097]
+ok j1: [4096, 4096, 4096]
+ok j2: [1048577, 0, 4097]
+ok j3: [1, 1048577, 4095]
+ok j4: [0, 0, 1]
+ok j5: [4097, 1048577, 1]
+ok j6: [1048577, 1048577, 1048577]
+ok empty: [0, 0, 0]
+ok gap: [4097, 4096, 4096] (short chunk)
+ok gapbig: [1048577, 1048577, 1] (short chunk)
+extents: io_uring mode PerEntry on 4 rings
+extents: 2110 reads, 0 zero-copied
+=== dev: root, --n-threads 4
+ok j0: [4095, 1, 4097]
+ok j1: [4096, 4096, 4096]
+ok j2: [1048577, 0, 4097]
+ok j3: [1, 1048577, 4095]
+ok j4: [0, 0, 1]
+ok j5: [4097, 1048577, 1]
+ok j6: [1048577, 1048577, 1048577]
+ok empty: [0, 0, 0]
+ok gap: [4097, 4096, 4096] (short chunk)
+ok gapbig: [1048577, 1048577, 1] (short chunk)
+extents: io_uring mode Off on 0 rings
+extents: 2110 reads, 0 zero-copied
+extents passed on 6.18.68-061868-generic
+--- PASS read_from_extents (extents) (3 s)
+=== pjdfstest over io_uring (PerEntry)
+pjdfs: io_uring mode PerEntry
+/opt/pjdfstest/tests/utimensat/08.t ........ ok
+/opt/pjdfstest/tests/utimensat/09.t ........ ok
+All tests successful.
+Files=205, Tests=2732, 472 wallclock secs ( 1.34 usr  1.30 sys + 48.63 cusr 131.35 csys = 182.62 CPU)
+Result: PASS
+--- PASS pjdfstest over io_uring (PerEntry) (473 s)
+=== pjdfstest over io_uring (PerEntry)
+pjdfs: io_uring mode PerEntry
+/opt/pjdfstest/tests/utimensat/08.t ........ ok
+/opt/pjdfstest/tests/utimensat/09.t ........ ok
+All tests successful.
+Files=205, Tests=2732, 484 wallclock secs ( 1.47 usr  1.34 sys + 49.49 cusr 136.04 csys = 188.34 CPU)
+Result: PASS
+--- PASS pjdfstest over io_uring (PerEntry) (485 s)
+vm_test passed on 6.18.68-061868-generic

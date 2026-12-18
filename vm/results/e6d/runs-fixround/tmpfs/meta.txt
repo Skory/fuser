@@ -1,0 +1,11 @@
+run: e6d-tmpfs
+date: 2026-12-18T10:22:55Z
+commit: 7a6abd99417b4ff764af495d37937a2b109853f4
+image: sha256:cc3e66bc93aafe4746672fffde54719c03ad47d8bd857f3b89d138182a118d11
+layers: sha256:06bc8275a4d54e21c18fbd4ce8e9635cbf031a062f2c22a0afe478ba49d95b87
+kernel: v7.3.9 (2 debs pinned)
+host: Linux 7.0.0-1021-gcp, 48 CPUs, AMD EPYC 9B45
+cpuset: 7,31,5,29,4,28, guest: 4 vCPUs, 5G
+backing: tmpfs
+guest command: env  /work/vm/guest/bench.sh --n-threads 4 --max-write 1048576 --reps 5 --suite plan --transports uring,uring-zc,uring-zc-adaptive --workloads "read 4k direct x1" 
+exit: 0

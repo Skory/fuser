@@ -1,0 +1,62 @@
+
+@latency_sum_us[4]: 3042503
+@latency_sum_us[46]: 46377730
+@latency_us[4]:
+[2, 4)               646 |                                                    |
+[4, 8)              3311 |@                                                   |
+[8, 16)           159542 |@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@|
+[16, 32)           16508 |@@@@@                                               |
+[32, 64)            2812 |                                                    |
+[64, 128)           3728 |@                                                   |
+[128, 256)            47 |                                                    |
+
+@latency_us[46]:
+[2, 4)               759 |                                                    |
+[4, 8)              2131 |                                                    |
+[8, 16)              811 |                                                    |
+[16, 32)             349 |                                                    |
+[32, 64)               4 |                                                    |
+[64, 128)         116476 |@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@|
+[128, 256)         65096 |@@@@@@@@@@@@@@@@@@@@@@@@@@@@@                       |
+[256, 512)           966 |                                                    |
+[512, 1K)              1 |                                                    |
+[1K, 2K)               0 |                                                    |
+[2K, 4K)               0 |                                                    |
+[4K, 8K)               0 |                                                    |
+[8K, 16K)              1 |                                                    |
+[16K, 32K)             0 |                                                    |
+[32K, 64K)             1 |                                                    |
+[64K, 128K)            2 |                                                    |
+[128K, 256K)           1 |                                                    |
+[256K, 512K)           0 |                                                    |
+[512K, 1M)             2 |                                                    |
+[1M, 2M)               1 |                                                    |
+[2M, 4M)               0 |                                                    |
+[4M, 8M)               1 |                                                    |
+[8M, 16M)              1 |                                                    |
+
+
+
+
+@punted[4]: 186594
+@submitted[4]: 186594
+@submitted[46]: 186607
+@worker_wait_us[
+        perf_trace_sched_switch+21
+        __schedule+1091
+        preempt_schedule+75
+        preempt_schedule_thunk+22
+        _raw_spin_unlock+45
+        io_worker_handle_work+285
+        io_wq_worker+229
+        ret_from_fork+407
+]: 11
+@worker_wait_us[
+        perf_trace_sched_switch+21
+        __schedule+1091
+        schedule+40
+        schedule_timeout+136
+        io_wq_worker+591
+        ret_from_fork+407
+        ret_from_fork_asm+26
+]: 49657413

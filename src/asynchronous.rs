@@ -107,6 +107,7 @@ use crate::PollNotifier;
 use crate::RenameFlags;
 use crate::ReplyAttr;
 use crate::ReplyBmap;
+use crate::ReplyCopy;
 use crate::ReplyCreate;
 use crate::ReplyData;
 use crate::ReplyDirectory;
@@ -1031,14 +1032,6 @@ fn seek_whence(_whence: i32) -> Option<Whence> {
     None
 }
 
-/// The longest copy that one `copy_file_range` request is passed on for. The reply holds the
-/// number of bytes copied in 32 bits, and an older kernel may ask for more than that. Newer
-/// kernels cut the length to this themselves: the largest multiple of the page size that the
-/// reply can hold
-fn max_copy_len() -> u64 {
-    u64::from(u32::MAX) & !(page_size::get() as u64 - 1)
-}
-
 /// Answers a request with the entry that its method found or made
 fn reply_entry(reply: ReplyEntry, entry: Result<EntryResponse>) {
     match entry {
@@ -1095,6 +1088,8 @@ mod executor {
     use std::panic::AssertUnwindSafe;
     use std::panic::catch_unwind;
     use std::panic::resume_unwind;
+    #[cfg(all(feature = "io-uring", target_os = "linux"))]
+    use std::pin::Pin;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;
@@ -1280,14 +1275,14 @@ mod executor {
         runtime: Handle,
         /// The runtime's [`Watch`]
         alive: Arc<AtomicBool>,
-        task: std::pin::Pin<Box<F>>,
+        task: Pin<Box<F>>,
     }
 
     #[cfg(all(feature = "io-uring", target_os = "linux"))]
     impl<F: Future<Output = ()> + Send> Future for OnRing<F> {
         type Output = ();
 
-        fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
             // As a runtime that shuts down drops its tasks: dropped, so its reply is EIO
             if !self.alive.load(Ordering::Acquire) {
                 return Poll::Ready(());
@@ -1299,8 +1294,8 @@ mod executor {
 
     #[cfg(all(feature = "io-uring", target_os = "linux"))]
     impl<F: Future<Output = ()> + Send + 'static> crate::uring::tasks::RingTask for OnRing<F> {
-        fn evict(self: std::pin::Pin<Box<Self>>) {
-            let Self { runtime, task, .. } = *std::pin::Pin::into_inner(self);
+        fn evict(self: Pin<Box<Self>>) {
+            let Self { runtime, task, .. } = *Pin::into_inner(self);
             runtime.spawn(task);
         }
     }
@@ -2451,20 +2446,16 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
         offset_out: u64,
         len: u64,
         flags: CopyFileRangeFlags,
-        reply: ReplyWrite,
+        reply: ReplyCopy,
     ) {
         let (context, request) = self.interruptible(req);
-        // No more is copied than the reply can report. The caller asks again for the rest
-        let len = len.min(max_copy_len());
         let inner = self.inner.clone();
         self.spawn(async move {
             let copy = inner.copy_file_range(
                 &context, ino_in, fh_in, offset_in, ino_out, fh_out, offset_out, len, flags,
             );
             match request.run(copy).await {
-                // More than `len` is a mistake of the filesystem, which the kernel answers
-                // with `EIO`. It is not to wrap around into a count that looks valid
-                Ok(copied) => reply.written(u32::try_from(copied).unwrap_or(u32::MAX)),
+                Ok(copied) => reply.copied(copied),
                 Err(e) => reply.error(e),
             }
         });
@@ -3636,9 +3627,10 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
     /// that were copied. That may be fewer than `len`, for example when the source ends
     /// first: the caller then asks again for the rest.
     ///
-    /// `len` is never more than about 4 GiB, which is the most that the reply to the kernel
-    /// can report. fuser cuts a longer request down to that, so that no more is copied than
-    /// the caller is told of.
+    /// `len` may be more than 4 GiB from a kernel with FUSE 7.45 or later, whose reply holds
+    /// the count in 64 bits. An older kernel's reply holds 32 bits, and fuser cuts its request
+    /// down to the most that fits, about 4 GiB, so that no more is copied than the caller is
+    /// told of.
     ///
     /// The default answers `ENOSYS`. The kernel then stops asking, and copies by reading
     /// from one file and writing to the other.
@@ -3984,6 +3976,8 @@ mod tests {
     #[derive(Debug, PartialEq)]
     enum Event {
         Started,
+        /// Of an `InterruptTeller`
+        Interrupted,
         Dropped,
         Destroyed,
     }
@@ -4036,6 +4030,10 @@ mod tests {
         /// The thread whose requests for the root wait, where the filesystem is mounted:
         /// others fail
         caller: Arc<AtomicU32>,
+        /// The thread whose flushes wait, where the filesystem is mounted: others are answered
+        /// at once, such as that of a child that another test forks while the file is open,
+        /// which closes its copy as it execs
+        flusher: Arc<AtomicU32>,
     }
 
     impl Waiter {
@@ -4045,6 +4043,7 @@ mod tests {
                 events,
                 let_go: Arc::default(),
                 caller: Arc::default(),
+                flusher: Arc::default(),
             };
             (waiter, received)
         }
@@ -4099,11 +4098,14 @@ mod tests {
 
         async fn flush(
             &self,
-            _: &RequestContext,
+            context: &RequestContext,
             _: INodeNo,
             _: FileHandle,
             _: LockOwner,
         ) -> Result<()> {
+            if context.process_id() != self.flusher.load(Ordering::SeqCst) {
+                return Ok(());
+            }
             self.send(Event::Started);
             self.let_go.notified().await;
             Ok(())
@@ -4120,6 +4122,33 @@ mod tests {
             self.send(Event::Started);
             self.let_go.notified().await;
             Ok(())
+        }
+    }
+
+    /// A `Waiter` whose `flush`, still waiting, sends on once it was polled after its request
+    /// was interrupted: then the method was not dropped where it waits for the interrupt
+    struct InterruptTeller(Waiter);
+
+    impl AsyncFilesystem for InterruptTeller {
+        async fn flush(
+            &self,
+            context: &RequestContext,
+            ino: INodeNo,
+            fh: FileHandle,
+            lock_owner: LockOwner,
+        ) -> Result<()> {
+            let mut flush = pin!(self.0.flush(context, ino, fh, lock_owner));
+            let mut told = false;
+            poll_fn(|cx| {
+                let flushed = flush.as_mut().poll(cx);
+                // Leaves the waker for an interrupt that comes later
+                if flushed.is_pending() && !told && context.interrupt.poll_interrupted(cx) {
+                    told = true;
+                    self.0.send(Event::Interrupted);
+                }
+                flushed
+            })
+            .await
         }
     }
 
@@ -6417,7 +6446,20 @@ mod tests {
     /// kernel interrupts each of those flushes
     #[test]
     fn a_flush_is_not_interrupted() {
-        assert_eq!(reply_despite_an_interrupt(flush_request()), (0, vec![]));
+        let (fs, events) = Waiter::new();
+        let let_go = fs.let_go.clone();
+        let (se, mut kernel) = event_loop(InterruptTeller(fs));
+        let event = || events.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        let flush = flush_request();
+        let unique = flush.unique();
+        let handled = dispatch_apart(&se, flush);
+        assert_eq!(event(), Event::Started);
+        dispatch(&se, interrupt_request(unique));
+        assert_eq!(event(), Event::Interrupted);
+        let_go.notify_one();
+        assert_eq!(reply(&mut kernel), (0, vec![]));
+        handled.join().unwrap();
     }
 
     /// The kernel interrupts such a flush as soon as it was read, so that another event loop
@@ -7205,6 +7247,12 @@ mod tests {
         raw_request(fuse_opcode::FUSE_COPY_FILE_RANGE, ino.0, &copy_in)
     }
 
+    /// `copy_request` as the kernel sends it from 7.45 on, whose reply holds 64 bits
+    fn copy_64_request(ino: INodeNo, offset: u64, len: u64) -> AlignedRequest {
+        let copy_in = [FILE_HANDLE.0, offset, 8, DIR_HANDLE.0, 8192, len, 0];
+        raw_request(fuse_opcode::FUSE_COPY_FILE_RANGE_64, ino.0, &copy_in)
+    }
+
     /// An fallocate, an lseek of each kind and a copy reach their methods with what the
     /// kernel sent, and the kernel is answered with what was found or copied, or why not
     #[test]
@@ -7272,6 +7320,28 @@ mod tests {
         assert_eq!(reply(&mut kernel), (0, 2_u64.to_ne_bytes().to_vec()));
     }
 
+    /// A 64-bit copy is asked for whole, and its count goes back in 64 bits
+    #[test]
+    fn a_64_bit_copy_is_asked_for_and_answered_whole() {
+        let (sender, ranged) = mpsc::channel();
+        let (se, mut kernel) = event_loop(Ranger(sender));
+        let ino = INodeNo(6);
+        let mut copied = |offset: u64, len: u64| {
+            dispatch(&se, copy_64_request(ino, offset, len));
+            let asked = match ranged.recv_timeout(Duration::from_secs(10)).unwrap() {
+                Ranged::Copy(_, _, len, _) => len,
+                other => panic!("not a copy: {other:?}"),
+            };
+            let (error, copied) = reply(&mut kernel);
+            let copied = u64::from_ne_bytes(copied.try_into().unwrap());
+            (asked, error, copied)
+        };
+        assert_eq!(copied(0, 1 << 33), (1 << 33, 0, 1 << 33));
+        assert_eq!(copied(0, 4096), (4096, 0, 4096));
+        // The kernel answers a count of more than it asked for with EIO itself
+        assert_eq!(copied(MISCOUNTED, 4096), (4096, 0, (1 << 32) + 1));
+    }
+
     /// An offset that is too large for the kernel is an error. A copy is not asked for
     /// beyond what the reply can report, so that no more is copied than the kernel is told
     #[test]
@@ -7286,7 +7356,9 @@ mod tests {
                 other => panic!("not a copy: {other:?}"),
             };
             let (error, written) = reply(&mut kernel);
-            let written = u32::from_ne_bytes(written[0..4].try_into().unwrap());
+            let written = written
+                .get(0..4)
+                .map(|w| u32::from_ne_bytes(w.try_into().unwrap()));
             (asked, error, written)
         };
         // The most that a reply can hold, in whole pages
@@ -7294,13 +7366,14 @@ mod tests {
         assert_eq!(most as usize % page_size::get(), 0);
 
         // As a kernel that does not cut the length itself may ask
-        assert_eq!(copied(0, 1 << 33), (u64::from(most), 0, most));
-        assert_eq!(copied(0, u64::from(u32::MAX)), (u64::from(most), 0, most));
+        assert_eq!(copied(0, 1 << 33), (u64::from(most), 0, Some(most)));
+        let all = u64::from(u32::MAX);
+        assert_eq!(copied(0, all), (u64::from(most), 0, Some(most)));
         // What fits is asked for as it is
-        assert_eq!(copied(0, u64::from(most)), (u64::from(most), 0, most));
-        assert_eq!(copied(0, 4096), (4096, 0, 4096));
-        // A count of more than was asked for does not wrap around
-        assert_eq!(copied(MISCOUNTED, 4096), (4096, 0, u32::MAX));
+        assert_eq!(copied(0, u64::from(most)), (u64::from(most), 0, Some(most)));
+        assert_eq!(copied(0, 4096), (4096, 0, Some(4096)));
+        // A count of more than the reply holds is not cut into one that looks valid
+        assert_eq!(copied(MISCOUNTED, 4096), (4096, libc::EIO, None));
 
         dispatch(&se, lseek_request(ino, i64::MAX, libc::SEEK_DATA));
         assert_eq!(reply(&mut kernel), (libc::EOVERFLOW, vec![]));
@@ -7322,6 +7395,7 @@ mod tests {
         let lseek = lseek_request(ino, 0, libc::SEEK_DATA);
         assert_eq!(answer(lseek), not_implemented);
         assert_eq!(answer(copy_request(ino, 0, 1, 0)), not_implemented);
+        assert_eq!(answer(copy_64_request(ino, 0, 1)), not_implemented);
     }
 
     /// `init` is given what the kernel offers, and what it asks for is what the kernel is
@@ -8087,6 +8161,7 @@ mod tests {
 
         let (fs, events) = Waiter::new();
         let let_go = fs.let_go.clone();
+        let flusher = fs.flusher.clone();
         let tmp = ManuallyDrop::new(tempfile::tempdir().unwrap());
         let mountpoint = tmp.path().canonicalize().unwrap();
         // Two session threads: without tokio, the one that runs the method reads no interrupt
@@ -8103,6 +8178,7 @@ mod tests {
         let (opened, closer_tid) = mpsc::channel();
         let closer = std::thread::spawn(move || {
             unblock_sigusr1();
+            flusher.store(nix::unistd::gettid().as_raw() as u32, Ordering::SeqCst);
             let file = File::open(mountpoint.join("file")).unwrap();
             opened.send(nix::unistd::gettid().as_raw() as u32).unwrap();
             // SAFETY: the descriptor is the file's own, which gives it up
@@ -8120,7 +8196,14 @@ mod tests {
         // The release waits to be let go as well
         let releasing = events.recv_timeout(Duration::from_secs(10));
         let_go.notify_one();
-        drop(bg);
+        // Off this thread: the session ends once no method waits, so that one still waiting
+        // fails the test rather than hangs it
+        let (ended, session_ended) = mpsc::channel();
+        thread::spawn(move || {
+            drop(bg);
+            let _ = ended.send(());
+        });
+        let session_ended = session_ended.recv_timeout(Duration::from_secs(10));
         ManuallyDrop::into_inner(tmp);
 
         assert_eq!(flushing, Ok(Event::Started));
@@ -8128,5 +8211,6 @@ mod tests {
         assert_eq!(meanwhile, Err(mpsc::RecvTimeoutError::Timeout));
         assert_eq!(closed, 0, "close(2) failed: {error}");
         assert_eq!(releasing, Ok(Event::Started));
+        assert_eq!(session_ended, Ok(()), "a method still waits");
     }
 }

@@ -1,0 +1,41 @@
+@entered[284]: 255480692732
+@entered[282]: 255670651922
+@entered[281]: 255755774415
+@entered[283]: 255762178321
+@left[284]: 255480690409
+@left[282]: 255670645461
+@left[281]: 255755769207
+@left[283]: 255762173684
+@nr[284]: 426
+@nr[281]: 426
+@nr[283]: 426
+@nr[282]: 426
+@off[281]: 10696
+@off[284]: 17897
+@out_at[284]: 255554436338
+@out_at[282]: 255672520805
+@out_at[281]: 255759600064
+@out_at[283]: 255762191711
+@sys_n[server, 3]: 8
+@sys_n[server, 257]: 8
+@sys_n[server, 262]: 19
+@sys_n[server, 426]: 618
+@sys_n[server, 17]: 1024
+@sys_ns[server, 3]: 43645
+@sys_ns[server, 262]: 64025
+@sys_ns[server, 257]: 2500129
+@sys_ns[server, 17]: 119785657
+@sys_ns[server, 426]: 4967084341
+@sys_off_ns[server, 262]: 0
+@sys_off_ns[server, 3]: 0
+@sys_off_ns[server, 17]: 9294
+@sys_off_ns[server, 257]: 2143576
+@sys_off_ns[server, 426]: 4785016705
+@user_ns[server]: 17607399
+@wakeups[kworker/2:0, 2]: 1
+@wakeups[swapper/3, 3]: 1
+@wakeups[tokio-rt-worker, 2]: 3
+@wakeups[fio, 3]: 36
+@wakeups[fio, 2]: 139
+@wakeups[fio, 0]: 143
+@wakeups[fio, 1]: 296

@@ -3,6 +3,11 @@
 ## Unreleased
 
 Breaking changes:
+* `Filesystem::copy_file_range()` takes a `ReplyCopy` instead of a `ReplyWrite`, and answers with
+  `ReplyCopy::copied(u64)`. From Linux 6.18 a copy may be longer than 4 GiB, and a count cast
+  down for `ReplyWrite::written(u32)` wrapped around: an exactly 4 GiB copy reported 0 bytes,
+  which `cp` takes for the end of the file. Change `reply: ReplyWrite` to `reply: ReplyCopy` and
+  `reply.written(n)` to `reply.copied(n)`, with `n` the full count
 * The `experimental` feature is removed, and the async API is part of every build. Its module is
   renamed from `fuser::experimental` to `fuser::asynchronous`. Remove `"experimental"` from the
   features of a dependency on fuser
@@ -34,6 +39,18 @@ Breaking changes:
   `InvalidInput`, instead of by `Session::run`
 
 New features:
+* Add `Config::io_uring_zero_copy_adaptive` (off by default): on zero-copy queues, a
+  zero-copied READ or WRITE whose file io_uring would hand to a worker thread (buffered writes
+  on ext4 and tmpfs, reads on tmpfs, a buffered write to a file that has another
+  in flight) moves its pages through a per-entry pipe and `splice`, inline, instead. The bytes
+  moved are the same. The pipes take two file descriptors per ring entry (2 x possible CPUs x
+  queue depth), at most a quarter of the soft `RLIMIT_NOFILE`, spread over the rings and, within
+  a ring, round-robin over its queues, so that each queue gets some while a ring has at least as
+  many pipes as queues (up to 128 CPUs at the default soft limit of 1024)
+* `FUSE_COPY_FILE_RANGE_64` (FUSE 7.45, Linux 6.18) is served by `Filesystem::copy_file_range()`
+  and `AsyncFilesystem::copy_file_range()`, so a kernel that sends it can ask for more than 4 GiB
+  in one request and no longer gets `ENOSYS` first. On a 32-bit reply a count too large for it is
+  answered with `EIO` instead of being cut short
 * Over `/dev/fuse` on Linux, `ReplyData::read_from()` of two pages or more splices the file
   through a per-thread pipe to the device, as libfuse does, so the kernel copies the data once
   instead of `pread` and `writev` copying it twice. Without `CAP_SYS_RESOURCE` the pipe grows
@@ -171,7 +188,9 @@ New features:
   gives the pages of its payload buffers back to the system with `MADV_DONTNEED`, so that a
   server's memory falls back after a burst of large requests; the next request faults them in
   again. `None` keeps them. Rings whose buffers are registered with the kernel (registered
-  buffer pools, zero-copy queues) keep theirs. The examples take `--io-uring-idle-release-ms`
+  buffer pools, zero-copy queues) keep theirs. A busy ring decides from its counts whether it
+  may be idle, and checks its entries one by one only when an idle wait has run out. The
+  examples take `--io-uring-idle-release-ms`
 * Add `RequestContext::is_zero_copy()` to the async API, the counterpart of
   `ReplyData::is_zero_copy()`: true in `AsyncFilesystem::read` when the read is zero-copied, so
   that a filesystem that holds bytes in memory can answer with them where they are copied anyway
@@ -229,6 +248,9 @@ Bug fixes:
 * The `simple` example serves one request at a time with `--n-threads` above 1, as its async
   API mode does. Concurrent creates used to give files the same inode number, and could panic
   the server
+* A mount through fusermount receives the `/dev/fuse` descriptor close-on-exec on Linux, Android
+  and the BSDs. A process that another thread of the program started while fusermount ran used
+  to inherit the device, and kept the connection open
 
 ## 0.20.0 - 2026-12-13
 

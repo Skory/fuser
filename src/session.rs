@@ -738,6 +738,7 @@ impl<FS: Filesystem> Session<FS> {
                 nr_bufs: self.config.io_uring_bufpool_buffers.unwrap_or(depth),
                 register: self.config.io_uring_register_bufpool || register_bufpool_override(),
                 zero_copy: self.config.io_uring_zero_copy,
+                adaptive: self.config.io_uring_zero_copy_adaptive,
             }),
         )?;
         if let Some(after) = self.config.io_uring_idle_release {
@@ -2488,8 +2489,12 @@ mod test {
 
         use crate::RequestId;
 
-        /// How long interrupts are answered `EAGAIN` for
+        /// How long interrupts are answered `EAGAIN` for at least, so that they are passed on
+        /// again several times
         const RECORDING: Duration = Duration::from_millis(300);
+        /// How long they are at most, should the other request not be answered meanwhile, so
+        /// that the test fails rather than hangs
+        const GIVE_UP: Duration = Duration::from_secs(5);
 
         #[derive(Default)]
         struct Shared {
@@ -2497,6 +2502,9 @@ mod test {
             caller: AtomicU32,
             /// That request is held, and its session thread with it
             holding: AtomicBool,
+            /// Another request was answered, so that interrupts need no longer be answered
+            /// `EAGAIN`
+            other_answered: AtomicBool,
             interrupted: Mutex<bool>,
             wake: parking_lot::Condvar,
             /// When interrupt() was first called, and how often it has been
@@ -2536,7 +2544,9 @@ mod test {
             fn interrupt(&self, _req: &Request, _unique: RequestId) -> Result<(), Errno> {
                 self.0.calls.fetch_add(1, Ordering::SeqCst);
                 let first = *self.0.first.lock().get_or_insert_with(Instant::now);
-                if first.elapsed() < RECORDING {
+                let recorded =
+                    self.0.other_answered.load(Ordering::SeqCst) && first.elapsed() >= RECORDING;
+                if !recorded && first.elapsed() < GIVE_UP {
                     return Err(Errno::EAGAIN);
                 }
                 *self.0.interrupted.lock() = true;
@@ -2610,11 +2620,10 @@ mod test {
             "the interrupt reached the filesystem"
         );
 
-        // Another request, while the interrupt is answered EAGAIN
-        let asked = Instant::now();
+        // Another request, while the interrupt is answered EAGAIN, as it is until then
         let other = std::fs::metadata(&mountpoint);
-        let took = asked.elapsed();
-        let still_eagain = fs.first.lock().unwrap().elapsed() < RECORDING;
+        let taken_meanwhile = *fs.interrupted.lock();
+        fs.other_answered.store(true, Ordering::SeqCst);
 
         let result = caller.join().unwrap();
         let calls = fs.calls.load(Ordering::SeqCst);
@@ -2623,8 +2632,8 @@ mod test {
 
         assert_eq!(other.unwrap_err().raw_os_error(), Some(libc::EIO));
         assert!(
-            still_eagain && took < RECORDING / 2,
-            "another request took {took:?} while an interrupt was answered EAGAIN"
+            !taken_meanwhile,
+            "another request was answered only once the interrupt was no longer answered EAGAIN"
         );
         assert_eq!(
             result
@@ -3798,41 +3807,53 @@ mod test {
         ManuallyDrop::into_inner(tmp);
     }
 
-    /// Lazily detaches the mount at `mountpoint`: `umount2` as root, `fusermount -u -z` for the
-    /// `fusermount3` mount of a user who may not call `umount2`
-    pub(super) fn detach(mountpoint: &Path) {
-        let _ = nix::mount::umount2(mountpoint, nix::mount::MntFlags::MNT_DETACH);
-        for fusermount in ["fusermount3", "fusermount"] {
-            let _ = std::process::Command::new(fusermount)
-                .args(["-u", "-q", "-z", "--"])
-                .arg(mountpoint)
-                .status();
-        }
+    /// Whether nothing is mounted at `mountpoint` any longer: it had no mount, or its mount
+    /// is detached lazily, with `umount2` or, where that needs root, as it does for a mount
+    /// that `fusermount3` made, with `fusermount3 -u -z`. A mountinfo that cannot be read
+    /// counts as a mount still there
+    pub(super) fn detach(mountpoint: &Path) -> bool {
+        mounts_at(mountpoint).is_ok_and(|mounts| mounts.is_empty())
+            || nix::mount::umount2(mountpoint, nix::mount::MntFlags::MNT_DETACH).is_ok()
+            || ["fusermount3", "fusermount"].iter().any(|bin| {
+                std::process::Command::new(bin)
+                    .args(["-u", "-z"])
+                    .arg(mountpoint)
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .is_ok_and(|status| status.success())
+            })
     }
 
     /// The fusectl abort file for the FUSE mount at `mountpoint`: the connection
     /// directory is named after the mount's anonymous device number.
     pub(super) fn fusectl_abort_path(mountpoint: &Path) -> Option<std::path::PathBuf> {
-        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
-        let mut device = None;
-        for line in mountinfo.lines() {
-            let mut fields = line.split(' ');
-            let (Some(dev), Some(path)) = (fields.nth(2), fields.nth(1)) else {
-                continue;
-            };
-            // mountinfo octal-escapes special characters; the tempdir path has none.
-            // Later entries are mounted on top of earlier ones, so the last match wins
-            if Path::new(path) == mountpoint {
-                let (major, minor) = dev.split_once(':')?;
-                let (major, minor): (u64, u64) = (major.parse().ok()?, minor.parse().ok()?);
-                // fusectl names the directory with the raw kernel-internal
-                // device number, (major << 20) | minor: fuse_ctl_add_conn()
-                // prints fc->dev (= sb->s_dev) without re-encoding it
-                device = Some((major << 20) | minor);
-            }
-        }
-        let path = std::path::PathBuf::from(format!("/sys/fs/fuse/connections/{}/abort", device?));
+        // Later entries are mounted on top of earlier ones, so the last one is the live mount
+        let dev = mounts_at(mountpoint).ok()?.pop()?;
+        let (major, minor) = dev.split_once(':')?;
+        let (major, minor): (u64, u64) = (major.parse().ok()?, minor.parse().ok()?);
+        // fusectl names the directory with the raw kernel-internal device number,
+        // (major << 20) | minor: fuse_ctl_add_conn() prints fc->dev (= sb->s_dev) without
+        // re-encoding it
+        let device = (major << 20) | minor;
+        let path = std::path::PathBuf::from(format!("/sys/fs/fuse/connections/{device}/abort"));
         path.exists().then_some(path)
+    }
+
+    /// The devices (`major:minor`) of the mounts at `mountpoint` in this process's mountinfo,
+    /// in mount order
+    pub(super) fn mounts_at(mountpoint: &Path) -> io::Result<Vec<String>> {
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")?;
+        let mounts = mountinfo
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split(' ');
+                let dev = fields.nth(2)?;
+                let path = fields.nth(1)?;
+                // mountinfo octal-escapes special characters; the tempdir paths have none
+                (Path::new(path) == mountpoint).then(|| dev.to_string())
+            })
+            .collect();
+        Ok(mounts)
     }
 
     /// As in libfuse, `destroy` finishes before FUSE_DESTROY is answered, since the kernel
@@ -4624,16 +4645,38 @@ pub(crate) mod uring_test {
 
     impl Drop for Mounted {
         /// Only a failed test gets here with the directory still held: end the connection so
-        /// no client stays blocked in the mount, detach it and leave the directory behind
+        /// no client stays blocked in the mount, and detach it. The directory goes too, also
+        /// when it was unmounted already, as by the session dropped first; it stays only while
+        /// a mount may still be on it
         fn drop(&mut self) {
             if let Some(tmp) = self.tmp.take() {
                 if let Some(abort) = super::test::fusectl_abort_path(&self.mountpoint) {
                     let _ = std::fs::write(abort, b"1");
                 }
-                super::test::detach(&self.mountpoint);
-                std::mem::forget(tmp);
+                if !super::test::detach(&self.mountpoint) {
+                    std::mem::forget(tmp);
+                }
             }
         }
+    }
+
+    /// A failed test whose mount is gone already, as when its session was dropped first,
+    /// still removes its directory: a directory with no mount counts as detached
+    #[test]
+    fn a_mount_directory_that_is_unmounted_already_is_removed() {
+        let m = Mounted::new();
+        let mountpoint = m.mountpoint.clone();
+        assert_eq!(
+            super::test::mounts_at(&mountpoint).unwrap(),
+            Vec::<String>::new()
+        );
+        assert!(super::test::detach(&mountpoint), "nothing is mounted there");
+        drop(m);
+        assert!(
+            !mountpoint.exists(),
+            "{} was left behind",
+            mountpoint.display()
+        );
     }
 
     impl Mounted {
@@ -5430,7 +5473,8 @@ pub(crate) mod uring_test {
 
     /// With `Resume::RingThread`, a method whose request came over a ring goes on on that
     /// ring's thread once it has waited, here for a tokio timer that a runtime thread drives.
-    /// With `Resume::Runtime`, it goes on on a thread of the runtime
+    /// With `Resume::Runtime`, and with an adapter never given a `Resume`, it goes on on a
+    /// thread of the runtime
     #[cfg(feature = "tokio")]
     #[test]
     fn a_method_that_waits_goes_on_where_its_adapter_resumes_it() {
@@ -5457,9 +5501,13 @@ pub(crate) mod uring_test {
             }
         }
 
-        for resume in [Resume::RingThread, Resume::Runtime] {
+        for resume in [Some(Resume::RingThread), Some(Resume::Runtime), None] {
             let (went_on, thread) = mpsc::channel();
-            let fs = AsyncAdapter::new(Sleeper(went_on)).resume_on(resume);
+            let fs = AsyncAdapter::new(Sleeper(went_on));
+            let fs = match resume {
+                Some(resume) => fs.resume_on(resume),
+                None => fs,
+            };
             let se = unconnected_event_loop(fs);
             let handler = move |commit: RingCommit, request: SplitRequest<'_>| {
                 se.handle_fetch(commit, request);
@@ -5474,7 +5522,7 @@ pub(crate) mod uring_test {
                 "{resume:?}"
             );
             let on_ring = thread.recv().unwrap() == served.ring_thread();
-            assert_eq!(on_ring, resume == Resume::RingThread, "{resume:?}");
+            assert_eq!(on_ring, resume == Some(Resume::RingThread), "{resume:?}");
             served.finish();
         }
     }
@@ -7118,7 +7166,7 @@ pub(crate) mod uring_test {
         assert!(reader.join().unwrap().is_err(), "the aborted read fails");
         umount_and_join_within(bg, Duration::from_secs(5))
             .expect("session must end cleanly after the connection was aborted");
-        let _ = nix::mount::umount2(&m.mountpoint, nix::mount::MntFlags::MNT_DETACH);
+        super::test::detach(&m.mountpoint);
         m.finish();
     }
 
@@ -7165,6 +7213,8 @@ pub(crate) mod uring_test {
         close_peer: bool,
         config: Config,
     ) -> (io::Result<Session<RingFs>>, OwnedFd) {
+        use std::os::fd::AsRawFd;
+
         use zerocopy::IntoBytes;
 
         use crate::ll::fuse_abi::fuse_in_header;
@@ -7194,6 +7244,10 @@ pub(crate) mod uring_test {
         // Queued bytes stay readable after the writer closes; the daemon's write then fails
         nix::unistd::write(&kernel, &request).unwrap();
         let kernel = if close_peer {
+            // Shut down, not only closed: a child that another test forks meanwhile holds a
+            // copy of the descriptor until it execs, and would keep the socket writable
+            nix::sys::socket::shutdown(kernel.as_raw_fd(), nix::sys::socket::Shutdown::Both)
+                .unwrap();
             drop(kernel);
             // A stand-in for the closed end, so the caller's binding is the same either way
             OwnedFd::from(File::open("/dev/null").unwrap())
@@ -7276,6 +7330,16 @@ pub(crate) mod uring_test {
             io_uring_queue_depth: 1,
             ..ring_config()
         };
+        // The INIT reply is sent on this thread. Other threads may fail to send a reply too:
+        // the /dev/fuse session tests run alongside
+        let this_thread = thread::current().name().unwrap_or_default().to_string();
+        let broken_pipe = || {
+            logged_by(
+                &this_thread,
+                log::Level::Error,
+                "Failed to send FUSE reply: Broken pipe",
+            )
+        };
         let (session, _kernel) =
             from_fd_over_socketpair(InitFlags::FUSE_OVER_IO_URING, true, config);
         let err = session.err().expect("a ring session cannot go on");
@@ -7291,7 +7355,7 @@ pub(crate) mod uring_test {
         );
         assert!(logged(log::Level::Debug, "ring 0 registered").is_empty());
         assert!(logged(log::Level::Error, &format!("leaking {}", reserved_bytes(1))).is_empty());
-        assert!(logged(log::Level::Error, "Failed to send FUSE reply: Broken pipe").is_empty());
+        assert!(broken_pipe().is_empty());
 
         let (session, _kernel) =
             from_fd_over_socketpair(InitFlags::FUSE_OVER_IO_URING, true, Config::default());
@@ -7299,9 +7363,6 @@ pub(crate) mod uring_test {
             session.is_ok(),
             "a /dev/fuse session is failed by its event loop"
         );
-        assert_eq!(
-            logged(log::Level::Error, "Failed to send FUSE reply: Broken pipe").len(),
-            1
-        );
+        assert_eq!(broken_pipe().len(), 1);
     }
 }

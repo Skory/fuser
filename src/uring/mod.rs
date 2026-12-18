@@ -12,6 +12,7 @@
 
 pub(crate) mod fetch;
 pub(crate) mod mem;
+pub(crate) mod policy;
 pub(crate) mod ring;
 pub(crate) mod tasks;
 
@@ -188,6 +189,8 @@ pub(crate) struct Pools {
     pub(crate) register: bool,
     /// Ask for zero-copy queues.
     pub(crate) zero_copy: bool,
+    /// Route each zero-copied request's pages by `policy` (`Config::io_uring_zero_copy_adaptive`).
+    pub(crate) adaptive: bool,
 }
 
 impl Pools {
@@ -198,6 +201,7 @@ impl Pools {
             nr_bufs,
             register: false,
             zero_copy: false,
+            adaptive: false,
         }
     }
 }
@@ -259,6 +263,13 @@ impl RingSet {
                     err: io::Error::new(io::ErrorKind::OutOfMemory, why),
                 })?;
         }
+        // One policy for the session: a file's requests arrive on every CPU's queue
+        let policy = pools
+            .is_some_and(|p| p.zero_copy && p.adaptive)
+            .then(|| Arc::new(policy::Policy::default()));
+        if let Some(policy) = &policy {
+            policy.share_pipes(rings.len());
+        }
         // Ring 0 holds the most queues, so if its table fits, every ring's does
         let slots = largest.saturating_add(entries);
         if set.zero_copy && slots > IORING_MAX_REG_BUFFERS {
@@ -286,6 +297,9 @@ impl RingSet {
             })?;
             let ring = Ring::new(index, mounted, device.clone(), &qids, depth, buf)
                 .map_err(|err| NewError::after_registration(registered, None, err))?;
+            if let Some(policy) = &policy {
+                let _ = ring.policy_for_zero_copy.set(Arc::clone(policy));
+            }
             // One table per ring: the pools, then an empty slot per entry for zero-copy
             if register_bufs.is_some() || set.zero_copy {
                 match ring.register_buffer_table(&mut io, register_bufs, set.zero_copy) {
@@ -939,6 +953,51 @@ mod test {
             panic!("refused");
         };
         assert_eq!(errno, libc::ENOMEM);
+    }
+
+    /// A session's rings split its entry pipes evenly (`Policy::share_pipes`), whatever its
+    /// number of rings
+    #[test]
+    fn the_rings_of_a_set_share_the_entry_pipes() {
+        let _serial = crate::session::uring_test::serial();
+        if possible_cpus().unwrap() < 2 {
+            eprintln!("skipping: one possible CPU, one ring");
+            return;
+        }
+        let device = Arc::new(DevFuse::new(fs::File::open("/dev/zero").unwrap()));
+        let set = match RingSet::new(
+            device,
+            false,
+            2,
+            1,
+            8192,
+            Some(Pools {
+                zero_copy: true,
+                adaptive: true,
+                ..Pools::plain(1)
+            }),
+        ) {
+            Ok(set) => set,
+            Err(err) if err.to_string().starts_with("io_uring_setup failed") => {
+                eprintln!("skipping: {err}");
+                return;
+            }
+            Err(err) => panic!("RingSet::new: {err}"),
+        };
+        assert_eq!(set.rings.len(), 2);
+        let expected = policy::Policy::default();
+        expected.share_pipes(2);
+        for ring in &set.rings {
+            let policy = ring.policy_for_zero_copy.get().expect("an adaptive ring");
+            assert_eq!(policy.pipes_per_ring(), expected.pipes_per_ring());
+        }
+        let one = policy::Policy::default();
+        one.share_pipes(1);
+        assert_ne!(
+            one.pipes_per_ring(),
+            expected.pipes_per_ring(),
+            "the split shows"
+        );
     }
 
     /// A zero-copy table past io_uring's 16384 slots: the set runs plain pools, warned

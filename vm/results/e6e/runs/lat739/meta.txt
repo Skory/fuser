@@ -1,0 +1,11 @@
+run: e6c-739-ext4-warm
+date: 2026-12-18T01:12:57Z
+commit: 243852a4a80ab94923c345c9c0d692ce69500e2b (dirty)
+image: sha256:199ec9fd1f24c4c9d76ad726b70f5c28409c86de6ca9fa18b07c20b4fb20cb5c
+layers: sha256:f1e60ae1b5fc91a6c31da6aaa5adad755db540c102807e0df1b3fe942df5d41d
+kernel: v7.3.9 (2 debs pinned)
+host: Linux 7.0.0-1021-gcp, 48 CPUs, AMD EPYC 9B45
+cpuset: 8,32,20,44,4,28, guest: 4 vCPUs, 5G
+backing: ext4 on vm/out/bench-disk.img (virtio-blk, cache=none)
+guest command: env PROFILE_MODE=lat PROFILE_OUT=/var/out/profile-lat739 BENCH_DISK=/dev/vda BENCH_FS=ext4 /work/vm/guest/bench.sh --n-threads 4 --max-write 1048576 --reps 5 --suite plan --transports uring,uring-reg,libfuse-bufpool --backing-cache warm --workloads "read 1M direct x1,read 4k direct x1,read 1M buffered x1" --around /work/vm/guest/profile.sh
+exit: 0

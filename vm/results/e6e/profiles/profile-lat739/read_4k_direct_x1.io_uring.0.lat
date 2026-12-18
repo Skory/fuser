@@ -1,0 +1,28 @@
+Lost 232559 events
+@entered[271]: 58550740648
+@entered[273]: 58722185415
+@entered[272]: 58858946806
+@entered[270]: 58865351083
+@left[271]: 58550740156
+@left[273]: 58722182430
+@left[272]: 58858946306
+@left[270]: 58865342840
+@nr[270]: 426
+@nr[271]: 426
+@nr[273]: 426
+@nr[272]: 426
+@out_at[271]: 58550828870
+@out_at[273]: 58722581198
+@out_at[272]: 58859047658
+@out_at[270]: 58865356781
+@sys_n[server, 426]: 241582
+@sys_n[server, 17]: 241584
+@sys_ns[server, 17]: 322917816
+@sys_ns[server, 426]: 12011880604
+@sys_off_ns[server, 17]: 51557
+@sys_off_ns[server, 426]: 10928663316
+@user_ns[server]: 582415983
+@wakeups[fio, 3]: 8112
+@wakeups[fio, 2]: 73138
+@wakeups[fio, 0]: 75418
+@wakeups[fio, 1]: 84894

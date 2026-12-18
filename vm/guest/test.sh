@@ -3,8 +3,8 @@
 # `cargo test --features io-uring` and of the library with tokio too, `fuser-tests
 # linux-io-uring` and `simple`, spliced reads over /dev/fuse (splice_check.sh), the zero-copy
 # read checks (zc.sh, zc_read_edges.sh), the read_from_extents checks (extents.sh), abort and
-# teardown (teardown.sh), and pjdfstest over io_uring, all as root. Prints a PASS/FAIL line per
-# step and fails if any step did.
+# teardown (teardown.sh), copy_file_range(2) (copy_range.sh), and pjdfstest over io_uring, all
+# as root. Prints a PASS/FAIL line per step and fails if any step did.
 set -u
 target=/work/target/vm
 export FUSER_TESTS_IN_DOCKER=true FUSER_TESTS_PREBUILT=$target
@@ -68,6 +68,8 @@ step "read_from_extents (extents)" 120 /work/vm/guest/extents.sh
 if [ "$pools" = Bufpool ]; then
   step "abort and teardown (teardown.sh)" 1800 /work/vm/guest/teardown.sh
 fi
+# copy_file_range(2) of more than 4 GiB in one request, and the fallback without the method
+step "copy_file_range (simple, zc_passthrough)" 300 /work/vm/guest/copy_range.sh
 if [ "${PJDFS:-1}" != 0 ]; then
   step "pjdfstest over io_uring ($pools)" 2700 env PJDFS_MODE="$pools" /work/vm/guest/pjdfs.sh
   step "pjdfstest over io_uring (PerEntry)" 2700 env PJDFS_MODE=PerEntry \

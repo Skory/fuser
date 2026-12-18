@@ -22,6 +22,8 @@ use std::mem::ManuallyDrop;
 use std::num::NonZeroUsize;
 use std::os::fd::AsFd;
 use std::os::fd::AsRawFd;
+use std::os::fd::BorrowedFd;
+use std::os::fd::OwnedFd;
 use std::os::fd::RawFd;
 use std::ptr;
 use std::ptr::NonNull;
@@ -43,6 +45,7 @@ use io_uring::types;
 use log::debug;
 use log::error;
 use log::warn;
+use nix::fcntl::OFlag;
 use nix::sys::eventfd::EfdFlags;
 use nix::sys::eventfd::EventFd;
 use nix::sys::mman::MapFlags;
@@ -69,6 +72,10 @@ use crate::uring::mem::FLAGS_OFFSET;
 use crate::uring::mem::HEADER_SZ;
 use crate::uring::mem::PAYLOAD_SZ_OFFSET;
 use crate::uring::mem::RingMemory;
+use crate::uring::policy::Pending;
+use crate::uring::policy::Policy;
+use crate::uring::policy::ReadRoute;
+use crate::uring::policy::Route;
 use crate::uring::tasks;
 
 /// `user_data` of the eventfd poll. Entry `user_data` is `qid << 32 | idx`, so it never gets here.
@@ -155,6 +162,9 @@ pub(crate) fn ring_sizes(entries: usize) -> (u32, u32) {
 /// The io_uring instance, owned by the ring thread alone; nothing else may touch it.
 pub(crate) struct RingIo {
     io: IoUring<squeue::Entry128, cqueue::Entry>,
+    /// The batch `flush_pending` swaps with `Live::pending`, kept so that neither allocates
+    /// per request.
+    batch: Vec<u32>,
     #[cfg(test)]
     hooks: test::IoHooks,
 }
@@ -173,6 +183,7 @@ impl RingIo {
             .build(sq_entries)?;
         Ok(Self {
             io,
+            batch: Vec::new(),
             #[cfg(test)]
             hooks: test::IoHooks::default(),
         })
@@ -287,7 +298,7 @@ pub(crate) struct Ring {
     live: Mutex<Live>,
     /// Ids of the ring thread's tasks that were woken since it last polled them
     /// (`uring::tasks`). Pushed by any thread; taken by the ring thread at the top of a pass
-    woken: Mutex<Vec<u64>>,
+    woken: Mutex<Vec<tasks::TaskId>>,
     entries: Box<[RingEntry]>,
     /// Set by the ring thread before its first REGISTER.
     payloads: OnceLock<Payloads>,
@@ -301,6 +312,9 @@ pub(crate) struct Ring {
     idle_release: OnceLock<Duration>,
     /// Set by the ring thread before its first REGISTER when its queues are zero-copy.
     zero_copy: OnceLock<ZeroCopyRing>,
+    /// `Config::io_uring_zero_copy_adaptive`: the session's route policy, set by `RingSet::new`
+    /// before the ring thread sets up its queues, which then use it if they are zero-copy.
+    pub(crate) policy_for_zero_copy: OnceLock<Arc<Policy>>,
     /// Queues this ring serves; slots `[0, queues)` of its buffer table are the pools'.
     queues: usize,
     /// Dropped only when `live.in_kernel` is zero; otherwise leaked, see `Drop`.
@@ -320,6 +334,136 @@ struct ZeroCopyRing {
     /// A zero-copied write was copied through the bounce file to `Filesystem::write`; warned
     /// once.
     bounced_writes: AtomicBool,
+    /// `Config::io_uring_zero_copy_adaptive`: the route policy and a pipe per entry.
+    adaptive: Option<Adaptive>,
+}
+
+/// The pipe route of a zero-copy ring (`uring::policy`).
+#[derive(Debug)]
+struct Adaptive {
+    policy: Arc<Policy>,
+    /// Bytes each entry's pipe holds: the largest request (`largest_request`).
+    pipe_bytes: usize,
+    /// Entry `idx`'s pipe, made on its first use; `None` once making it failed, when the entry
+    /// keeps the direct route.
+    pipes: Box<[OnceLock<Option<EntryPipe>>]>,
+}
+
+/// The most bytes one request carries on a ring of `buf`-byte payloads: the kernel caps a
+/// request at `max_pages`, which it clamps to `fs.fuse.max_pages_limit` (256 pages by
+/// default), so with a 16 MiB `max_write` a request is still at most 1 MiB.
+fn largest_request(buf: usize) -> usize {
+    std::fs::read_to_string("/proc/sys/fs/fuse/max_pages_limit")
+        .ok()
+        .and_then(|limit| limit.trim().parse::<usize>().ok())
+        .and_then(|pages| pages.checked_mul(page_size::get()))
+        .map_or(buf, |limit| buf.min(limit))
+}
+
+/// A pipe that holds one request's bytes, `O_NONBLOCK` at both ends: it is only ever written
+/// with what it has room for and read when it holds data, so a would-block is a bug answered
+/// with `EIO`, never a wait.
+#[derive(Debug)]
+struct EntryPipe {
+    read: OwnedFd,
+    write: OwnedFd,
+    /// Bytes the pipe holds, as the kernel sized it.
+    capacity: usize,
+}
+
+impl EntryPipe {
+    /// A pipe for `bytes`, plus a page: a splice from a file at an unaligned offset spans one
+    /// more page than its length.
+    fn new(bytes: usize) -> io::Result<Self> {
+        let (read, write) = nix::unistd::pipe2(OFlag::O_CLOEXEC | OFlag::O_NONBLOCK)?;
+        let size = bytes
+            .checked_add(page_size::get())
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+        let capacity = nix::fcntl::fcntl(&read, nix::fcntl::FcntlArg::F_SETPIPE_SZ(size))?;
+        let capacity = usize::try_from(capacity).map_err(|_| io::Error::other("pipe size"))?;
+        Ok(Self {
+            read,
+            write,
+            capacity,
+        })
+    }
+
+    /// Whether a splice of `len` bytes of a file at `offset` fits: the pages it spans. A
+    /// request larger than the pipe (`fs.fuse.max_pages_limit` raised after the pipe was
+    /// sized, say) takes the direct route; a fill the pipe cut short would read as the end of
+    /// the file.
+    fn holds(&self, offset: u64, len: u32) -> bool {
+        let page = page_size::get();
+        let page64 = u64::try_from(page).expect("a page size fits in a u64");
+        let start = usize::try_from(offset % page64).expect("an offset in a page fits a usize");
+        usize::try_from(len)
+            .ok()
+            .and_then(|len| start.checked_add(len))
+            .is_some_and(|end| end.div_ceil(page) * page <= self.capacity)
+    }
+
+    /// Splices up to `len` bytes of `file` at `offset` into the empty pipe; fewer at its end,
+    /// and an error only when nothing moved.
+    fn fill_from(&self, file: BorrowedFd<'_>, offset: u64, len: u32) -> Result<u32, Errno> {
+        let mut at = i64::try_from(offset).map_err(|_| Errno::EINVAL)?;
+        let mut done = 0u32;
+        while done < len {
+            let n = nix::fcntl::splice(
+                file,
+                Some(&mut at),
+                &self.write,
+                None,
+                usize::try_from(len - done).unwrap_or(usize::MAX),
+                nix::fcntl::SpliceFFlags::SPLICE_F_NONBLOCK,
+            );
+            match n {
+                Ok(0) => break,
+                // A splice moves at most the `len - done` asked for, which fits a u32
+                Ok(n) => done += u32::try_from(n).unwrap_or(len - done),
+                Err(nix::errno::Errno::EINTR) => {}
+                Err(_) if done > 0 => break,
+                Err(err) => return Err(Errno::from(io::Error::from(err))),
+            }
+        }
+        Ok(done)
+    }
+
+    /// Splices the `len` bytes the pipe holds into `file` at `offset`. On an error the bytes
+    /// that reached the file are the error's count, and the pipe is drained.
+    fn drain_to(&self, file: BorrowedFd<'_>, offset: u64, len: u32) -> Result<(), (u32, Errno)> {
+        let mut at = i64::try_from(offset).map_err(|_| (0, Errno::EINVAL))?;
+        let mut done = 0u32;
+        while done < len {
+            match nix::fcntl::splice(
+                &self.read,
+                None,
+                file,
+                Some(&mut at),
+                usize::try_from(len - done).unwrap_or(usize::MAX),
+                nix::fcntl::SpliceFFlags::empty(),
+            ) {
+                Ok(0) => break,
+                Ok(n) => done += u32::try_from(n).unwrap_or(len - done),
+                Err(nix::errno::Errno::EINTR) => {}
+                Err(err) => {
+                    self.discard();
+                    return Err((done, Errno::from(io::Error::from(err))));
+                }
+            }
+        }
+        if done < len {
+            self.discard();
+            return Err((done, Errno::EIO));
+        }
+        Ok(())
+    }
+
+    /// Empties the pipe after an operation that left bytes in it.
+    fn discard(&self) {
+        let mut sink = [0u8; 4096];
+        while matches!(nix::unistd::read(&self.read, &mut sink), Ok(n) if n > 0) {}
+    }
 }
 
 /// A memfd of one payload-sized region per entry, mapped once. A zero-copied read answered
@@ -550,15 +694,58 @@ struct FixedOp {
 enum OpFile {
     /// The filesystem's file.
     File(Box<dyn AsFd + Send>),
+    /// The filesystem's file, read with `RWF_NOWAIT` (`policy::Policy::read_route`): a read
+    /// io_uring cannot do inline fails instead of going to a worker, and is moved another way.
+    TryInline(Box<dyn AsFd + Send>),
     /// The entry's region of the ring's bounce file.
     Bounce,
+    /// The entry's pipe, then spliced into this file: a zero-copied WRITE on the pipe route.
+    PipeTo(Box<dyn AsFd + Send>),
+    /// The entry's pipe, already holding the bytes: a zero-copied READ on the pipe route.
+    PipeFrom,
+}
+
+/// What a probe's result (`Ring::refused_inline`) leaves to do.
+enum Probed {
+    /// Not a probe, or one whose result is a plain read's: the caller handles it as such.
+    Plain,
+    /// The operation was changed (a plain read, or a read of the pipe): push it again.
+    Again,
+    /// Answer with this.
+    Reply(Result<u32, Errno>),
+}
+
+/// What a pipe-route write's splice into its file (`Ring::splice_out`) leaves to do.
+enum SplicedOut {
+    /// Not a pipe-route write, or every byte reached the file.
+    Done,
+    /// The file took none: the operation is now a fixed write to the file, to push again.
+    WriteDirect,
+    /// Answer with this: the bytes that reached the file, or the error when none did.
+    Reply(Result<u32, Errno>),
+}
+
+/// A file with what its write's route leaves to do when it is done (`policy::Pending`), done
+/// when the operation holding it is dropped.
+struct Tracked {
+    file: Box<dyn AsFd + Send>,
+    _pending: Pending,
+}
+
+impl AsFd for Tracked {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.file.as_fd()
+    }
 }
 
 impl fmt::Debug for OpFile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::File(file) => write!(f, "File({})", file.as_fd().as_raw_fd()),
+            Self::TryInline(file) => write!(f, "TryInline({})", file.as_fd().as_raw_fd()),
             Self::Bounce => f.write_str("Bounce"),
+            Self::PipeTo(file) => write!(f, "PipeTo({})", file.as_fd().as_raw_fd()),
+            Self::PipeFrom => f.write_str("PipeFrom"),
         }
     }
 }
@@ -747,6 +934,18 @@ impl fmt::Debug for RingCommit {
     }
 }
 
+/// Outcome of `Ring::flush_pending`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Flushed {
+    /// The ring still serves. `quiet`: userspace holds no entry, none is queued, and every
+    /// entry is counted in the kernel, which every `idle` ring is; the converse needs the
+    /// entries' own states, which `idle` checks before anything is released.
+    Serving { quiet: bool },
+    /// The ring is done: nothing is in the kernel and the connection ended, the session shut
+    /// down, or a fatal error left no request held.
+    Drained,
+}
+
 /// Outcome of `RingCommit::begin`.
 enum Begun {
     /// The entry is `Committing`; write the buffers and hand off.
@@ -921,12 +1120,26 @@ impl RingCommit {
             self.commit_errno(Errno::EINVAL);
             return Ok(());
         }
-        self.queue_write(
-            OpFile::File(file),
-            offset,
-            len,
-            Then::WriteOut(self.payload),
-        )
+        let file = match self.ring.policy() {
+            None => OpFile::File(file),
+            Some(policy) => {
+                let (route, pending) = policy.write_route(file.as_fd(), len);
+                let file: Box<dyn AsFd + Send> = match pending {
+                    Some(pending) => Box::new(Tracked {
+                        file,
+                        _pending: pending,
+                    }),
+                    None => file,
+                };
+                match route {
+                    Route::Pipe if self.ring.entry_pipe(self.entry()).is_some() => {
+                        OpFile::PipeTo(file)
+                    }
+                    _ => OpFile::File(file),
+                }
+            }
+        };
+        self.queue_write(file, offset, len, Then::WriteOut(self.payload))
     }
 
     /// Answers a zero-copied WRITE by copying its pages into the entry's bounce region with
@@ -1038,7 +1251,52 @@ impl RingCommit {
                 );
                 self.commit_errno(Errno::EIO);
             }
-            Begun::Direct => self.ring.hand_off_io(self.entry(), self.commit_id, op),
+            Begun::Direct => {
+                let mut op = op;
+                // The first extent takes the policy's route; any after it read direct
+                let policy = self.ring.policy();
+                if let Some(policy) = policy.filter(|_| matches!(op.file, OpFile::File(_))) {
+                    let OpFile::File(file) = std::mem::replace(&mut op.file, OpFile::PipeFrom)
+                    else {
+                        unreachable!("checked just above");
+                    };
+                    let pipe = || self.ring.entry_pipe(self.entry());
+                    match (policy.read_route(file.as_fd()), pipe()) {
+                        (ReadRoute::Probe, _) => op.file = OpFile::TryInline(file),
+                        (ReadRoute::Pipe, Some(pipe)) if pipe.holds(op.offset, op.len) => {
+                            match pipe.fill_from(file.as_fd(), op.offset, op.len) {
+                                Ok(0) => {
+                                    let header = success_header(self.commit_id, 0);
+                                    // SAFETY: `Committing`; an empty reply writes no payload.
+                                    unsafe { self.entry().write_header(header.as_bytes(), 0) };
+                                    self.ring.hand_off(self.entry(), self.commit_id);
+                                    return Ok(());
+                                }
+                                Ok(n) => {
+                                    // A short extent ends the read, as on the copied path
+                                    if n < op.len {
+                                        op.rest.clear();
+                                    }
+                                    op.len = n;
+                                }
+                                // Nothing moved: a file splice cannot read from (procfs,
+                                // say) is read direct, now and from now on, as a refused
+                                // write is written direct (`splice_out`)
+                                Err(errno) => {
+                                    debug!(
+                                        "io_uring: splicing a zero-copied read failed \
+                                         ({errno:?}); reading direct"
+                                    );
+                                    policy.read_verdict(file.as_fd(), ReadRoute::Direct);
+                                    op.file = OpFile::File(file);
+                                }
+                            }
+                        }
+                        _ => op.file = OpFile::File(file),
+                    }
+                }
+                self.ring.hand_off_io(self.entry(), self.commit_id, op)
+            }
         }
         Ok(())
     }
@@ -1559,6 +1817,7 @@ impl Ring {
             zero_copy_slots: AtomicBool::new(false),
             idle_release: OnceLock::new(),
             zero_copy: OnceLock::new(),
+            policy_for_zero_copy: OnceLock::new(),
             queues: qids.len(),
             mem: ManuallyDrop::new(mem),
             #[cfg(test)]
@@ -1627,6 +1886,61 @@ impl Ring {
     /// which `RingSet::new` checked.
     fn zero_copy_slot(&self, e: &RingEntry) -> u16 {
         (self.queues + e.idx as usize) as u16
+    }
+
+    /// The route policy, on an adaptive zero-copy ring.
+    fn policy(&self) -> Option<&Arc<Policy>> {
+        Some(&self.zero_copy.get()?.adaptive.as_ref()?.policy)
+    }
+
+    /// Entry `e`'s pipe on an adaptive zero-copy ring, made on first use; `None` when it
+    /// cannot be (the pipe size is refused without `CAP_SYS_RESOURCE`, say), logged once.
+    fn entry_pipe(&self, e: &RingEntry) -> Option<&EntryPipe> {
+        let adaptive = self.zero_copy.get()?.adaptive.as_ref()?;
+        let idx = usize::try_from(e.idx).ok()?;
+        adaptive
+            .pipes
+            .get(idx)?
+            .get_or_init(|| self.new_entry_pipe(&adaptive.policy, idx, adaptive.pipe_bytes))
+            .as_ref()
+    }
+
+    /// A pipe of `bytes` for an entry, `None` when it cannot be made or the session's pipes
+    /// would exceed the ring's share of descriptors (`Policy::pipes_per_ring`); the session's
+    /// first such entry is logged.
+    fn new_entry_pipe(&self, policy: &Policy, idx: usize, bytes: usize) -> Option<EntryPipe> {
+        let made = if self.pipe_rank(idx) < policy.pipes_per_ring() {
+            EntryPipe::new(bytes)
+        } else {
+            Err(io::Error::other(
+                "the ring's share of the entry pipes, a quarter of RLIMIT_NOFILE split evenly \
+                 over the rings, is used up",
+            ))
+        };
+        match made {
+            Ok(pipe) => Some(pipe),
+            Err(err) => {
+                if policy.first_without_pipe() {
+                    warn!(
+                        "io_uring: no pipe of {bytes} bytes for an entry of ring {} ({err}); \
+                         zero-copied requests of entries without one take the direct route \
+                         (logged once)",
+                        self.index
+                    );
+                }
+                None
+            }
+        }
+    }
+
+    /// Entry `idx`'s place in its ring's order for pipes: the first entry of every queue, then
+    /// the second of every queue, and so on. Entries are laid out queue by queue, so with too
+    /// few pipes for all a share taken in that order would leave the last queues, which serve
+    /// the highest CPUs, with none.
+    fn pipe_rank(&self, idx: usize) -> usize {
+        let queues = self.queues.max(1);
+        let depth = (self.entries.len() / queues).max(1);
+        (idx % depth) * queues + idx / depth
     }
 
     /// Slots of a zero-copy ring's buffer table: one per queue for its pool, registered or
@@ -1700,8 +2014,12 @@ impl Ring {
     /// The `READ_FIXED` or `WRITE_FIXED` of what is left of `op` on entry `e`'s slot. A kernel
     /// buffer's addresses are byte offsets into the registered pages (`io_import_kbuf`).
     fn op_sqe(&self, e: &RingEntry, op: &FixedOp) -> io::Result<squeue::Entry128> {
+        let pipe = || {
+            self.entry_pipe(e)
+                .ok_or_else(|| io::Error::other("a pipe route without the entry's pipe"))
+        };
         let fd: RawFd = match &op.file {
-            OpFile::File(file) => file.as_fd().as_raw_fd(),
+            OpFile::File(file) | OpFile::TryInline(file) => file.as_fd().as_raw_fd(),
             OpFile::Bounce => self
                 .zero_copy
                 .get()
@@ -1709,22 +2027,34 @@ impl Ring {
                 .bounce
                 .file
                 .as_raw_fd(),
+            OpFile::PipeTo(_) => pipe()?.write.as_raw_fd(),
+            OpFile::PipeFrom => pipe()?.read.as_raw_fd(),
         };
-        let offset = op
-            .offset
-            .checked_add(u64::from(op.done))
-            .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+        // A pipe has no offset; the file's is the splice's
+        let offset = match op.file {
+            OpFile::PipeTo(_) | OpFile::PipeFrom => 0,
+            _ => op
+                .offset
+                .checked_add(u64::from(op.done))
+                .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?,
+        };
         let addr = u64::from(op.moved());
         #[cfg(test)]
         let addr = addr + self.hooks.slot_base.load(Ordering::SeqCst);
         let (len, slot) = (op.len - op.done, self.zero_copy_slot(e));
+        let rw_flags = match op.file {
+            OpFile::TryInline(_) => libc::RWF_NOWAIT,
+            _ => 0,
+        };
         let sqe = if op.writes() {
             opcode::WriteFixed::new(types::Fd(fd), addr as *const u8, len, slot)
                 .offset(offset)
+                .rw_flags(rw_flags)
                 .build()
         } else {
             opcode::ReadFixed::new(types::Fd(fd), addr as *mut u8, len, slot)
                 .offset(offset)
+                .rw_flags(rw_flags)
                 .build()
         };
         Ok(sqe.user_data(user_data(e.qid, e.idx) | FIXED_OP).into())
@@ -2010,11 +2340,22 @@ impl Ring {
             check_setup(res, "ADD_BUFPOOL", e.qid)?;
         }
         if let Some(bounce) = bounce {
+            // Every entry's pipe now: one made on first use is an outlier in the crossover's
+            // first costs
+            let pipe_bytes = largest_request(self.mem.buf_size());
+            let adaptive = self.policy_for_zero_copy.get().map(|policy| Adaptive {
+                policy: Arc::clone(policy),
+                pipe_bytes,
+                pipes: (0..self.entries.len())
+                    .map(|idx| OnceLock::from(self.new_entry_pipe(policy, idx, pipe_bytes)))
+                    .collect(),
+            });
             self.zero_copy
                 .set(ZeroCopyRing {
                     bounce,
                     bounced: AtomicBool::new(false),
                     bounced_writes: AtomicBool::new(false),
+                    adaptive,
                 })
                 .map_err(|_| io::Error::other("io_uring: zero-copy set up twice"))?;
         }
@@ -2088,15 +2429,32 @@ impl Ring {
     /// Pushes the COMMIT_AND_FETCH of every `Pending` entry and the fixed read of every
     /// queued `Io` one, until none is left. `Err` only for a ring-level failure; a per-entry
     /// failure retires the entry, or answers its read, and continues.
-    fn flush_pending(&self, io: &mut RingIo) -> io::Result<()> {
+    ///
+    /// Under the lock that finds `pending` empty it also decides whether the ring is done (see
+    /// `serve`), so a pass of `serve` takes `live` once: `Drained` has set `live.exited`.
+    fn flush_pending(&self, io: &mut RingIo) -> io::Result<Flushed> {
         #[cfg(test)]
         self.hooks.inject(io)?;
+        let mut batch = std::mem::take(&mut io.batch);
         loop {
-            let pending = std::mem::take(&mut self.live.lock().pending);
-            if pending.is_empty() {
-                return Ok(());
+            {
+                let mut live = self.live.lock();
+                // The emptied batch goes back as `pending`, its capacity with it
+                std::mem::swap(&mut live.pending, &mut batch);
+                if batch.is_empty() {
+                    io.batch = batch;
+                    let drained = live.conn_dead
+                        || live.shutdown
+                        || (live.fatal.is_some() && live.outstanding == 0);
+                    if live.in_kernel == 0 && drained {
+                        live.exited = true;
+                        return Ok(Flushed::Drained);
+                    }
+                    let quiet = live.outstanding == 0 && live.in_kernel == self.entries.len();
+                    return Ok(Flushed::Serving { quiet });
+                }
             }
-            for idx in pending {
+            for idx in batch.drain(..) {
                 self.flush_one(io, idx)?;
             }
         }
@@ -2212,52 +2570,65 @@ impl Ring {
             };
             let commit_id = *commit_id;
             let reply = |outcome| OpStep::Reply { commit_id, outcome };
-            let step = match res {
-                n if n > 0 => {
-                    op.retries = 0;
-                    // The kernel never moves more than asked; a larger count is clamped
-                    op.done = op.done.saturating_add(n as u32).min(op.len);
-                    if op.done == op.len {
-                        finished = op.next_extent();
+            let spliced = match u32::try_from(res) {
+                Ok(n) if n > 0 => self.splice_out(e, op, n),
+                _ => SplicedOut::Done,
+            };
+            let probed = self.refused_inline(e, op, res);
+            let again = |op: &FixedOp| match self.op_sqe(e, op) {
+                Ok(sqe) => OpStep::Again(sqe),
+                Err(_) => reply(partial_or(op.done, Errno::EIO)),
+            };
+            let step = match (probed, spliced) {
+                (Probed::Again, _) | (_, SplicedOut::WriteDirect) => again(op),
+                (Probed::Reply(outcome), _) | (_, SplicedOut::Reply(outcome)) => reply(outcome),
+                (Probed::Plain, SplicedOut::Done) => match res {
+                    n if n > 0 => {
+                        op.retries = 0;
+                        // The kernel never moves more than asked; a larger count is clamped
+                        op.done = op.done.saturating_add(n.unsigned_abs()).min(op.len);
+                        if op.done == op.len {
+                            finished = op.next_extent();
+                        }
+                        if op.done < op.len {
+                            match self.op_sqe(e, op) {
+                                Ok(sqe) => OpStep::Again(sqe),
+                                Err(err) => {
+                                    error!(
+                                        "io_uring: zero-copy operation for unique {commit_id}: {err}"
+                                    );
+                                    reply(Ok(op.moved()))
+                                }
+                            }
+                        } else {
+                            reply(Ok(op.moved()))
+                        }
                     }
-                    if op.done < op.len {
+                    // The end of the file, or a write that made no progress; the extents after a
+                    // short one are not read, so the reply is the bytes before the gap
+                    0 => reply(Ok(op.moved())),
+                    r if (r == -libc::EAGAIN || r == -libc::EINTR) && op.retries < OP_RETRIES => {
+                        op.retries += 1;
                         match self.op_sqe(e, op) {
                             Ok(sqe) => OpStep::Again(sqe),
-                            Err(err) => {
-                                error!(
-                                    "io_uring: zero-copy operation for unique {commit_id}: {err}"
-                                );
-                                reply(Ok(op.moved()))
-                            }
+                            Err(_) => reply(partial_or(op.moved(), Errno::EIO)),
                         }
-                    } else {
-                        reply(Ok(op.moved()))
                     }
-                }
-                // The end of the file, or a write that made no progress; the extents after a
-                // short one are not read, so the reply is the bytes before the gap
-                0 => reply(Ok(op.moved())),
-                r if (r == -libc::EAGAIN || r == -libc::EINTR) && op.retries < OP_RETRIES => {
-                    op.retries += 1;
-                    match self.op_sqe(e, op) {
-                        Ok(sqe) => OpStep::Again(sqe),
-                        Err(_) => reply(partial_or(op.moved(), Errno::EIO)),
-                    }
-                }
-                r if r == -libc::EAGAIN || r == -libc::EINTR => {
-                    error!(
-                        "io_uring: zero-copy operation for unique {commit_id} made no progress in \
+                    r if r == -libc::EAGAIN || r == -libc::EINTR => {
+                        error!(
+                            "io_uring: zero-copy operation for unique {commit_id} made no progress in \
                          {OP_RETRIES} retries; replying with what moved"
-                    );
-                    reply(partial_or(op.moved(), Errno::EIO))
-                }
-                r => {
-                    let errno = Errno::from_i32(-r);
-                    debug!(
-                        "io_uring: zero-copy operation for unique {commit_id} failed: {errno:?}"
-                    );
-                    reply(partial_or(op.moved(), errno))
-                }
+                        );
+                        reply(partial_or(op.moved(), Errno::EIO))
+                    }
+                    r => {
+                        let errno = Errno::from_i32(-r);
+                        debug!(
+                            "io_uring: zero-copy operation for unique {commit_id} failed: {errno:?}"
+                        );
+                        reply(partial_or(op.moved(), errno))
+                    }
+                },
             };
             // A bounced WRITE is dispatched only with all of its bytes
             let step = match (step, &op.then) {
@@ -2309,6 +2680,94 @@ impl Ring {
         }
     }
 
+    /// The result of a `TryInline` read, a probe of how its descriptor reads: it becomes a
+    /// plain read, and the verdict is recorded (`Policy::read_verdict`). `EAGAIN` (pages not
+    /// cached) goes again as a plain read, which io_uring waits for without a worker where the
+    /// file can; `EOPNOTSUPP` (no nonblocking reads at all, as on tmpfs) splices the rest into
+    /// the entry's pipe, read from there, or without a pipe (or where the file cannot be
+    /// spliced) goes again plain.
+    fn refused_inline(&self, e: &RingEntry, op: &mut FixedOp, res: i32) -> Probed {
+        if !matches!(op.file, OpFile::TryInline(_)) {
+            return Probed::Plain;
+        }
+        let OpFile::TryInline(file) = std::mem::replace(&mut op.file, OpFile::PipeFrom) else {
+            return Probed::Plain;
+        };
+        let refused = res == -libc::EOPNOTSUPP;
+        if let Some(policy) = self.policy() {
+            let verdict = if refused {
+                ReadRoute::Pipe
+            } else {
+                ReadRoute::Direct
+            };
+            policy.read_verdict(file.as_fd(), verdict);
+        }
+        let at = op.offset + u64::from(op.done);
+        let want = op.len - op.done;
+        let pipe = refused
+            .then(|| self.entry_pipe(e))
+            .flatten()
+            .filter(|pipe| pipe.holds(at, want));
+        let Some(pipe) = pipe else {
+            op.file = OpFile::File(file);
+            return if res == -libc::EAGAIN || refused {
+                Probed::Again
+            } else {
+                Probed::Plain
+            };
+        };
+        match pipe.fill_from(file.as_fd(), at, want) {
+            Ok(0) => Probed::Reply(Ok(op.moved())),
+            Ok(n) => {
+                // The pipe holds the rest of the extent, up to where the file ends, and an
+                // extent that ends early ends the read
+                if n < want {
+                    op.rest.clear();
+                }
+                op.len = op.done + n;
+                Probed::Again
+            }
+            // Nothing moved: read direct instead, now and from now on, as `read_from` does
+            Err(errno) => {
+                debug!("io_uring: splicing a zero-copied read failed ({errno:?}); reading direct");
+                if let Some(policy) = self.policy() {
+                    policy.read_verdict(file.as_fd(), ReadRoute::Direct);
+                }
+                op.file = OpFile::File(file);
+                Probed::Again
+            }
+        }
+    }
+
+    /// On the pipe route of a WRITE, splices the `n` bytes its fixed write just put into the
+    /// entry's pipe on into the file, before they count as done; nothing for other operations.
+    /// Where the file took none of them (it cannot be spliced into, say) the pipe is emptied and
+    /// the operation becomes a fixed write of the same pages to the file.
+    fn splice_out(&self, e: &RingEntry, op: &mut FixedOp, n: u32) -> SplicedOut {
+        let OpFile::PipeTo(file) = &op.file else {
+            return SplicedOut::Done;
+        };
+        let n = n.min(op.len - op.done);
+        let Some(pipe) = self.entry_pipe(e) else {
+            return SplicedOut::Reply(partial_or(op.done, Errno::EIO));
+        };
+        let at = op.offset + u64::from(op.done);
+        match pipe.drain_to(file.as_fd(), at, n) {
+            Ok(()) => SplicedOut::Done,
+            Err((0, errno)) => {
+                debug!("io_uring: splicing a zero-copied write failed ({errno:?}); writing direct");
+                if let OpFile::PipeTo(file) = std::mem::replace(&mut op.file, OpFile::PipeFrom) {
+                    op.file = OpFile::File(file);
+                }
+                SplicedOut::WriteDirect
+            }
+            Err((moved, errno)) => {
+                op.done += moved;
+                SplicedOut::Reply(partial_or(op.done, errno))
+            }
+        }
+    }
+
     /// Writes the reply of entry `e`'s finished fixed operation and queues its commit; the
     /// operation's file is closed here. Only the ring thread writes an `Io` entry.
     fn answer_op(&self, e: &RingEntry, commit_id: u64, then: &Then, outcome: Result<u32, Errno>) {
@@ -2344,6 +2803,16 @@ impl Ring {
             self.live.lock().pending.push(e.idx);
             op
         };
+        // A pipe route that ended early may have left bytes in the pipe, which the entry's
+        // next request must not find
+        if let EntryState::Io { op: fixed, .. } = &op {
+            let whole = matches!(outcome, Ok(n) if n == fixed.len);
+            if !whole && matches!(fixed.file, OpFile::PipeTo(_) | OpFile::PipeFrom) {
+                if let Some(pipe) = self.entry_pipe(e) {
+                    pipe.discard();
+                }
+            }
+        }
         #[cfg(test)]
         self.hooks.queued(e);
         drop(op);
@@ -2493,7 +2962,7 @@ impl Ring {
     /// writes the eventfd: a later one finds the list as an earlier foreign wake left it, whose
     /// write is still to be drained, or as the ring thread filled it, which checks the list
     /// before it waits.
-    pub(super) fn wake_task(&self, id: u64) {
+    pub(super) fn wake_task(&self, id: tasks::TaskId) {
         let first = {
             let mut woken = self.woken.lock();
             woken.push(id);
@@ -2511,7 +2980,7 @@ impl Ring {
     }
 
     /// The ids queued by `wake_task` since the last call
-    pub(super) fn take_woken(&self) -> Vec<u64> {
+    pub(super) fn take_woken(&self) -> Vec<tasks::TaskId> {
         std::mem::take(&mut *self.woken.lock())
     }
 
@@ -2533,13 +3002,19 @@ impl Ring {
     /// Whether every entry waits in the kernel for a request: none is held by userspace, has
     /// a reply or a fixed operation queued, or is in a fixed operation.
     fn idle(&self) -> bool {
-        let live = self.live.lock();
-        live.outstanding == 0
-            && live.pending.is_empty()
-            && self
-                .entries
-                .iter()
-                .all(|e| matches!(*e.state.lock(), EntryState::InKernel { .. }))
+        {
+            let live = self.live.lock();
+            if live.outstanding != 0 || !live.pending.is_empty() {
+                return false;
+            }
+        }
+        // Each state is locked with `live` released, as the lock order wants: a late or
+        // duplicate commit holds an entry's state while it waits for `live`. Only the ring
+        // thread, which is here, moves an entry out of `InKernel`, so an entry found there
+        // stays there until this returns
+        self.entries
+            .iter()
+            .all(|e| matches!(*e.state.lock(), EntryState::InKernel { .. }))
     }
 
     /// Releases the payload buffers' pages after an idle wait of `serve` timed out, if the ring
@@ -2592,17 +3067,9 @@ impl Ring {
         let mut released = false;
         loop {
             tasks::run_woken(self);
-            self.flush_pending(io)?;
-            {
-                let mut live = self.live.lock();
-                let drained = live.conn_dead
-                    || live.shutdown
-                    || (live.fatal.is_some() && live.outstanding == 0);
-                if live.in_kernel == 0 && drained {
-                    live.exited = true;
-                    return Ok(());
-                }
-            }
+            let Flushed::Serving { quiet } = self.flush_pending(io)? else {
+                return Ok(());
+            };
             #[cfg(test)]
             self.hooks
                 .exit_checks
@@ -2611,8 +3078,7 @@ impl Ring {
             let woken = !self.woken.lock().is_empty();
             // Once the eventfd poll is dead foreign commits cannot wake this thread, so the
             // wait is bounded and flush_pending runs on every pass; the idle wait is then off
-            let idle_wait =
-                idle_release.filter(|_| !woken && !wake_dead && !released && self.idle());
+            let idle_wait = idle_release.filter(|_| !woken && !wake_dead && !released && quiet);
             let timeout = if wake_dead {
                 Some(Duration::from_millis(10))
             } else {
@@ -2923,7 +3389,7 @@ pub(crate) mod test {
     use crate::ll::fuse_abi::fuse_opcode;
     use crate::uring::fetch::test::fetch_header;
     use crate::uring::mem::test::UNMAP_CHECK;
-    use crate::uring::mem::test::is_mapped;
+    use crate::uring::mem::test::Watched;
 
     /// Test-only observation and fault injection on the io_uring.
     #[derive(Default)]
@@ -3297,12 +3763,14 @@ pub(crate) mod test {
     }
 
     /// Where the fixed operation queued on `commit`'s entry goes: `"File"` for the
-    /// filesystem's file, `"Bounce"` for the ring's bounce file
+    /// filesystem's file (on any adaptive route but a read already in the pipe), `"Bounce"`
+    /// for the ring's bounce file, `"Pipe"` for the entry's pipe
     pub(crate) fn queued_op_file(commit: &RingCommit) -> &'static str {
         match &*commit.entry().state.lock() {
             EntryState::Io { op, .. } => match op.file {
-                OpFile::File(_) => "File",
+                OpFile::File(_) | OpFile::TryInline(_) | OpFile::PipeTo(_) => "File",
                 OpFile::Bounce => "Bounce",
+                OpFile::PipeFrom => "Pipe",
             },
             _ => panic!("no fixed operation is queued"),
         }
@@ -3404,6 +3872,88 @@ pub(crate) mod test {
             let byte = unsafe { ring.mem.payload(1).as_ptr().read() };
             assert_eq!(byte == 0, released, "{case}: payload byte {byte:#x}");
         }
+    }
+
+    /// A commit that waits for `live` while holding an entry's state, as a late or duplicate
+    /// one does in `begin`, does not deadlock with the ring thread checking whether it is idle
+    #[test]
+    fn an_idle_check_takes_no_entry_lock_under_live() {
+        let ring = fake_ring(2, true);
+        for idx in 0..2 {
+            set_in_kernel(&ring, idx, 0);
+        }
+        let (held_tx, held) = mpsc::channel();
+        let committer = thread::spawn({
+            let ring = Arc::clone(&ring);
+            move || {
+                let _state = ring.entries[0].state.lock();
+                held_tx.send(()).unwrap();
+                // Long enough for the idle check to be waiting for this state
+                thread::sleep(Duration::from_millis(100));
+                let _live = ring.live.lock();
+            }
+        });
+        held.recv().unwrap();
+        let (idle_tx, idle) = mpsc::channel();
+        thread::spawn({
+            let ring = Arc::clone(&ring);
+            move || idle_tx.send(ring.idle()).unwrap()
+        });
+        assert_eq!(
+            idle.recv_timeout(Duration::from_secs(10)),
+            Ok(true),
+            "the idle check and a commit holding an entry's state deadlocked"
+        );
+        committer.join().unwrap();
+        for idx in 0..2 {
+            *ring.entries[idx].state.lock() = EntryState::Dead;
+        }
+        ring.live.lock().in_kernel = 0;
+    }
+
+    /// The counts can say idle while an entry is not waiting in the kernel: one in a fixed
+    /// operation is counted in `in_kernel`. A ring releases its payloads only when every
+    /// entry's own state says it waits there
+    #[test]
+    fn an_idle_ring_keeps_its_payloads_while_an_entry_is_in_a_fixed_operation() {
+        let Some(mut io) = try_ring_io(16, 32) else {
+            return;
+        };
+        io.enable().unwrap();
+        let ring = fake_ring(2, true);
+        ring.release_idle_after(Duration::from_millis(1));
+        set_in_kernel(&ring, 0, 0);
+        for idx in 0..2 {
+            // SAFETY: test-owned buffer of `buf_size` bytes, no command pending on it.
+            unsafe {
+                ring.mem
+                    .payload(idx)
+                    .as_ptr()
+                    .write_bytes(0xcd, ring.buf_size())
+            };
+        }
+        *ring.entries[1].state.lock() = EntryState::Io {
+            commit_id: 5,
+            op: FixedOp::new(OpFile::Bounce, 0, 4096, Then::ReadReply),
+            pushed: true,
+        };
+        ring.live.lock().in_kernel += 1;
+        {
+            let live = ring.live.lock();
+            assert!(live.outstanding == 0 && live.pending.is_empty());
+            assert_eq!(live.in_kernel, ring.entries.len(), "the counts say idle");
+        }
+        assert!(
+            !ring.release_if_idle(&mut io),
+            "released with an entry in a fixed operation"
+        );
+        // SAFETY: nothing else touches entry 1's buffer.
+        let byte = unsafe { ring.mem.payload(1).as_ptr().read() };
+        assert_eq!(byte, 0xcd);
+        for idx in 0..2 {
+            *ring.entries[idx].state.lock() = EntryState::Dead;
+        }
+        ring.live.lock().in_kernel = 0;
     }
 
     /// A ring with an entry held by userspace is not idle: it does not release its payloads,
@@ -3692,7 +4242,7 @@ pub(crate) mod test {
         let Some(ring) = big_ring(2, true) else {
             return;
         };
-        let base = ring.mem.header(0).as_ptr() as usize;
+        let mapping = Watched::new(&ring.mem);
         let started = start(&ring, io);
         started.registered();
         started
@@ -3715,9 +4265,9 @@ pub(crate) mod test {
             assert_eq!(state_name(e), "Dead");
         }
         assert!(ring.ring_thread.get().is_some());
-        assert!(is_mapped(base));
+        assert!(mapping.is_mapped());
         drop(ring);
-        assert!(!is_mapped(base));
+        assert!(!mapping.is_mapped());
     }
 
     #[test]
@@ -3727,7 +4277,7 @@ pub(crate) mod test {
         let Some(ring) = big_ring(2, true) else {
             return;
         };
-        let base = ring.mem.header(0).as_ptr() as usize;
+        let mapping = Watched::new(&ring.mem);
         let started = start(&ring, io);
         drop(started.go);
         started.thread.join().unwrap().unwrap();
@@ -3737,7 +4287,7 @@ pub(crate) mod test {
         );
         assert_eq!(ring.live.lock().in_kernel, 0);
         drop(ring);
-        assert!(!is_mapped(base));
+        assert!(!mapping.is_mapped());
     }
 
     #[test]
@@ -3749,7 +4299,7 @@ pub(crate) mod test {
         let Some(ring) = big_ring(2, true) else {
             return;
         };
-        let base = ring.mem.header(0).as_ptr() as usize;
+        let mapping = Watched::new(&ring.mem);
         io.hooks.fail_enable = Some(libc::EBADFD);
         let started = start(&ring, io);
         started.go.send(Setup::Use(Payloads::PerEntry)).unwrap();
@@ -3765,7 +4315,7 @@ pub(crate) mod test {
             assert_eq!(state_name(e), "Dead", "register_all never ran");
         }
         drop(ring);
-        assert!(!is_mapped(base));
+        assert!(!mapping.is_mapped());
     }
 
     /// The commands stay counted, so the mapping is leaked on purpose
@@ -3773,14 +4323,14 @@ pub(crate) mod test {
     fn dropped_from_fd_session_abandons_the_ring() {
         let Some(io) = try_ring_io(8, 16) else { return };
         let ring = fake_ring(2, false);
-        let base = ring.mem.header(0).as_ptr() as usize;
+        let mapping = Watched::new(&ring.mem);
         let started = start(&ring, io);
         started.registered();
         drop(started.handler_tx);
         started.thread.join().unwrap().unwrap();
         assert_eq!(ring.live.lock().in_kernel, 2);
         drop(ring);
-        assert!(is_mapped(base), "leaked on purpose");
+        assert!(mapping.is_mapped(), "leaked on purpose");
     }
 
     /// The commands stay counted, so the mapping is leaked on purpose
@@ -3788,7 +4338,7 @@ pub(crate) mod test {
     fn failed_start_abandons_a_registered_ring() {
         let Some(io) = try_ring_io(8, 16) else { return };
         let ring = fake_ring(2, true);
-        let base = ring.mem.header(0).as_ptr() as usize;
+        let mapping = Watched::new(&ring.mem);
         let started = start(&ring, io);
         started.registered();
         ring.abandon();
@@ -3797,7 +4347,7 @@ pub(crate) mod test {
         assert!(!ring.live.lock().exited, "serve never ran");
         assert_eq!(ring.live.lock().in_kernel, 2);
         drop(ring);
-        assert!(is_mapped(base), "leaked on purpose");
+        assert!(mapping.is_mapped(), "leaked on purpose");
     }
 
     /// A `Session::new` session dropped before `run` serves EIO until the connection ends
@@ -4271,6 +4821,54 @@ pub(crate) mod test {
         // A CQE for an entry that is not counted does not underflow the count
         ring.retire(&ring.entries[0], None);
         assert_eq!(ring.live.lock().in_kernel, 0);
+    }
+
+    /// Not a check but a measurement: nanoseconds per 4 KiB READ of the ring's own path, with
+    /// no kernel and no filesystem: `handle_fetch` (the header copy, the request's parse), a
+    /// `fill_stale` reply, and `flush_pending` of its commit, whose SQE is captured instead of
+    /// submitted. It is what fuser spends per request that libfuse may not.
+    ///
+    /// `cargo test --release --features io-uring --lib -- --ignored ring_path_cost --nocapture`
+    #[test]
+    #[ignore = "a measurement; run it with --ignored"]
+    fn ring_path_cost() {
+        let Some(mut io) = try_ring_io(64, 128) else {
+            return;
+        };
+        io.hooks.captured = Some(Vec::new());
+        let ring = fake_ring(1, true);
+        ring.ring_thread.set(thread::current().id()).ok();
+        let e = &ring.entries[0];
+        let read_in = abi::fuse_read_in {
+            fh: 1,
+            offset: 0,
+            size: 4096,
+            read_flags: 0,
+            lock_owner: 0,
+            flags: 0,
+            padding: 0,
+        };
+        let mut handler = |commit: RingCommit, request: SplitRequest<'_>| {
+            let request = request.parse().unwrap();
+            std::hint::black_box(request.operation().unwrap());
+            commit.fill_stale(4096, |buf| Ok(buf.len())).unwrap();
+        };
+        set_in_kernel(&ring, 0, 0);
+        let n = 200_000u64;
+        for round in 0..5 {
+            let start = Instant::now();
+            for i in 0..n {
+                let unique = round * n + i + 1;
+                fake_fetch(e, unique, fuse_opcode::FUSE_READ, read_in.as_bytes(), &[]);
+                ring.handle_fetch(e, &mut handler);
+                ring.flush_pending(&mut io).unwrap();
+                io.hooks.captured.as_mut().unwrap().clear();
+            }
+            let ns = start.elapsed().as_nanos() as f64 / n as f64;
+            eprintln!("ring path: {ns:.0} ns per 4 KiB READ (round {round})");
+        }
+        *e.state.lock() = EntryState::Dead;
+        ring.live.lock().in_kernel = 0;
     }
 
     /// The commit from inside the handler must not self-deadlock
@@ -5658,6 +6256,7 @@ pub(crate) mod test {
                 bounce,
                 bounced: AtomicBool::new(false),
                 bounced_writes: AtomicBool::new(false),
+                adaptive: None,
             })
             .unwrap();
         ring
@@ -6206,6 +6805,607 @@ pub(crate) mod test {
     /// in the pages and in the file, the reply is a `fuse_write_out` of the count in the
     /// fetch's buffer, an error after some bytes reports those bytes, and a bounce that does not
     /// move every byte is answered `EIO` instead of being dispatched
+    /// A zero-copy ring like `zero_copy_ring`'s whose zero-copied requests are routed
+    /// (`Config::io_uring_zero_copy_adaptive`).
+    fn adaptive_zero_copy_ring() -> Arc<Ring> {
+        adaptive_ring_with(Arc::new(Policy::default()))
+    }
+
+    /// As `adaptive_zero_copy_ring`, with `policy`, which other rings may share
+    fn adaptive_ring_with(policy: Arc<Policy>) -> Arc<Ring> {
+        adaptive_ring_of(policy, &[0], 2)
+    }
+
+    /// As `adaptive_ring_with`, of queues `qids` with `depth` entries each
+    fn adaptive_ring_of(policy: Arc<Policy>, qids: &[u16], depth: u32) -> Arc<Ring> {
+        let ring = Ring::new(7, true, not_fuse(), qids, depth, 8192).unwrap();
+        ring.fix_payloads(Payloads::Pool {
+            nr_bufs: 2,
+            registered: false,
+            zero_copy: true,
+        });
+        ring.ring_thread.set(thread::current().id()).ok();
+        let bounce = Bounce::new(ring.entries.len(), ring.buf_size()).unwrap();
+        let adaptive = Adaptive {
+            policy,
+            pipe_bytes: largest_request(ring.buf_size()),
+            pipes: (0..ring.entries.len()).map(|_| OnceLock::new()).collect(),
+        };
+        ring.zero_copy
+            .set(ZeroCopyRing {
+                bounce,
+                bounced: AtomicBool::new(false),
+                bounced_writes: AtomicBool::new(false),
+                adaptive: Some(adaptive),
+            })
+            .unwrap();
+        ring
+    }
+
+    /// The pipe route of a WRITE: each fixed write into the entry's pipe (done here by hand, as
+    /// the kernel would from the writer's pages) is spliced on into the file at the right
+    /// offset, the continuation picks up the pages where it left off, and the reply counts
+    /// every byte; a splice that fails replies with what reached the file and empties the pipe
+    #[test]
+    fn the_pipe_route_writes_the_same_bytes() {
+        let Some(mut io) = try_ring_io(64, 128) else {
+            return;
+        };
+        let ring = adaptive_zero_copy_ring();
+        let e = &ring.entries[1];
+        let pipe = ring.entry_pipe(e).expect("a pipe");
+        let reply_buf = PayloadBuf::new(e.own.ptr(), ring.buf_size());
+        let file = Arc::new(tempfile::tempfile().unwrap());
+        file.set_len(2000).unwrap();
+        let in_io = |commit_id: u64, file: Box<dyn AsFd + Send>, len: u32| {
+            std::mem::take(&mut *ring.hooks.op_sqes.lock());
+            std::mem::take(&mut ring.live.lock().pending);
+            ring.live.lock().in_kernel = 1;
+            *e.state.lock() = EntryState::Io {
+                commit_id,
+                op: FixedOp {
+                    file: OpFile::PipeTo(file),
+                    offset: 1000,
+                    len,
+                    done: 0,
+                    retries: 0,
+                    then: Then::WriteOut(reply_buf),
+                    at: 0,
+                    rest: VecDeque::new(),
+                },
+                pushed: true,
+            };
+        };
+        let reply = || {
+            let bytes = header_bytes(e);
+            let error = u32_at(&bytes, 4) as i32;
+            let count = u32_at(bytes_at(addr(reply_buf.ptr()), 4).as_slice(), 0);
+            (error, if error == 0 { count } else { 0 })
+        };
+        const WRITE_FIXED: u8 = 5;
+        let ud = user_data(e.qid, e.idx) | FIXED_OP;
+
+        in_io(95, Box::new(Arc::clone(&file)), 300);
+        nix::unistd::write(&pipe.write, &[b'a'; 100]).unwrap();
+        ring.op_done(&mut io, e, 100, &mut no_dispatch()).unwrap();
+        assert_eq!(state_name(e), "Io");
+        let (opcode, offset, page_offset, len, user, _) =
+            op_sqe_fields(ring.hooks.op_sqes.lock().last().expect("the rest"));
+        assert_eq!(
+            (opcode, offset, page_offset, len, user),
+            (WRITE_FIXED, 0, 100, 200, ud),
+            "the rest of the pages, into the pipe"
+        );
+        nix::unistd::write(&pipe.write, &[b'b'; 200]).unwrap();
+        ring.op_done(&mut io, e, 200, &mut no_dispatch()).unwrap();
+        assert_eq!(state_name(e), "Pending");
+        assert_eq!(reply(), (0, 300));
+        let mut written = vec![0; 302];
+        std::os::unix::fs::FileExt::read_exact_at(&*file, &mut written, 999).unwrap();
+        assert_eq!(written[0], 0);
+        assert_eq!(&written[1..101], [b'a'; 100]);
+        assert_eq!(&written[101..301], [b'b'; 200]);
+        assert_eq!(written[301], 0);
+
+        // A file the splice cannot write: the pipe is emptied and the same pages go to the file
+        // with a fixed write, whose result is the reply
+        let read_only = File::open(format!("/proc/self/fd/{}", file.as_raw_fd())).unwrap();
+        let read_only_fd = read_only.as_raw_fd();
+        in_io(96, Box::new(read_only), 300);
+        nix::unistd::write(&pipe.write, &[b'c'; 50]).unwrap();
+        ring.op_done(&mut io, e, 50, &mut no_dispatch()).unwrap();
+        let mut left = [0u8; 1];
+        assert_eq!(
+            nix::unistd::read(&pipe.read, &mut left),
+            Err(nix::errno::Errno::EAGAIN),
+            "the pipe was emptied"
+        );
+        let sqe = *ring.hooks.op_sqes.lock().last().expect("a direct write");
+        let (opcode, offset, page_offset, len, _, _) = op_sqe_fields(&sqe);
+        assert_eq!(
+            (opcode, offset, page_offset, len),
+            (WRITE_FIXED, 1000, 0, 300)
+        );
+        assert_eq!(
+            i32::from_ne_bytes(sqe[4..8].try_into().unwrap()),
+            read_only_fd
+        );
+        ring.op_done(&mut io, e, -libc::EBADF, &mut no_dispatch())
+            .unwrap();
+        assert_eq!(reply(), (-libc::EBADF, 0));
+        *e.state.lock() = EntryState::Dead;
+        ring.live.lock().in_kernel = 0;
+    }
+
+    /// A direct READ of an adaptive ring goes with `RWF_NOWAIT`. Refused with `EAGAIN` (pages
+    /// not cached) it goes again plain; with `EOPNOTSUPP` (no nonblocking reads) the rest of it
+    /// is spliced into the entry's pipe and read from there, and the descriptor's next reads
+    /// start there
+    #[test]
+    fn refused_inline_reads_go_another_way() {
+        let Some(mut io) = try_ring_io(64, 128) else {
+            return;
+        };
+        let ring = adaptive_zero_copy_ring();
+        let e = &ring.entries[0];
+        let mut file = tempfile::tempfile().unwrap();
+        let bytes: Vec<u8> = (0..5000u32).map(|i| (i % 253) as u8).collect();
+        std::io::Write::write_all(&mut file, &bytes).unwrap();
+        let file = Arc::new(file);
+        let in_io = || {
+            std::mem::take(&mut *ring.hooks.op_sqes.lock());
+            std::mem::take(&mut ring.live.lock().pending);
+            ring.live.lock().in_kernel = 1;
+            *e.state.lock() = EntryState::Io {
+                commit_id: 98,
+                op: FixedOp {
+                    file: OpFile::TryInline(Box::new(Arc::clone(&file))),
+                    offset: 1000,
+                    len: 3000,
+                    done: 0,
+                    retries: 0,
+                    then: Then::ReadReply,
+                    at: 0,
+                    rest: VecDeque::new(),
+                },
+                pushed: true,
+            };
+        };
+        let last = || *ring.hooks.op_sqes.lock().last().expect("pushed again");
+        const READ_FIXED: u8 = 4;
+        let rw_flags = |sqe: &[u8; 128]| u32_at(sqe, 28) as i32;
+
+        in_io();
+        let sqe = ring.op_sqe(
+            e,
+            match &*e.state.lock() {
+                EntryState::Io { op, .. } => op,
+                _ => unreachable!(),
+            },
+        );
+        assert_eq!(rw_flags(&sqe_bytes(sqe.unwrap())), libc::RWF_NOWAIT);
+        ring.op_done(&mut io, e, -libc::EAGAIN, &mut no_dispatch())
+            .unwrap();
+        let (opcode, offset, _, len, _, _) = op_sqe_fields(&last());
+        assert_eq!(
+            (opcode, offset, len),
+            (READ_FIXED, 1000, 3000),
+            "the same read"
+        );
+        assert_eq!(rw_flags(&last()), 0, "plain");
+
+        in_io();
+        ring.op_done(&mut io, e, -libc::EOPNOTSUPP, &mut no_dispatch())
+            .unwrap();
+        let (opcode, offset, page_offset, len, _, _) = op_sqe_fields(&last());
+        assert_eq!(
+            (opcode, offset, page_offset, len),
+            (READ_FIXED, 0, 0, 3000),
+            "from the pipe"
+        );
+        let pipe = ring.entry_pipe(e).unwrap();
+        let mut got = vec![0; 3000];
+        assert_eq!(nix::unistd::read(&pipe.read, &mut got), Ok(3000));
+        assert_eq!(got, bytes[1000..4000]);
+        let policy = ring.policy().unwrap();
+        policy.read_route(file.as_fd());
+        assert_eq!(
+            policy.read_route(file.as_fd()),
+            ReadRoute::Pipe,
+            "the descriptor's next reads"
+        );
+        *e.state.lock() = EntryState::Dead;
+        ring.live.lock().in_kernel = 0;
+    }
+
+    /// verify-e6d: a probe refused with EOPNOTSUPP on a file that cannot be spliced from
+    /// (procfs) must still be answered with the file's bytes, as the direct route would
+    #[test]
+    fn verify_unspliceable_refused_read_still_reads() {
+        let Some(mut io) = try_ring_io(64, 128) else {
+            return;
+        };
+        let ring = adaptive_zero_copy_ring();
+        let e = &ring.entries[0];
+        let file = File::open("/proc/self/status").unwrap();
+        std::mem::take(&mut *ring.hooks.op_sqes.lock());
+        std::mem::take(&mut ring.live.lock().pending);
+        ring.live.lock().in_kernel = 1;
+        *e.state.lock() = EntryState::Io {
+            commit_id: 99,
+            op: FixedOp {
+                file: OpFile::TryInline(Box::new(file)),
+                offset: 0,
+                len: 100,
+                done: 0,
+                retries: 0,
+                then: Then::ReadReply,
+                at: 0,
+                rest: VecDeque::new(),
+            },
+            pushed: true,
+        };
+        ring.op_done(&mut io, e, -libc::EOPNOTSUPP, &mut no_dispatch())
+            .unwrap();
+        let header = header_bytes(e);
+        assert_eq!(
+            u32_at(&header, 4) as i32,
+            0,
+            "an error reply instead of a read"
+        );
+        // Pushed again as a plain fixed read of the file, the descriptor's reads direct now
+        const READ_FIXED: u8 = 4;
+        let sqe = *ring.hooks.op_sqes.lock().last().expect("pushed again");
+        let (opcode, offset, _, len, _, _) = op_sqe_fields(&sqe);
+        assert_eq!((opcode, offset, len), (READ_FIXED, 0, 100), "a direct read");
+        assert_eq!(u32_at(&sqe, 28), 0, "without RWF_NOWAIT");
+        let fd = match &*e.state.lock() {
+            EntryState::Io { op, .. } => match &op.file {
+                OpFile::File(file) => file.as_fd().as_raw_fd(),
+                other => panic!("{other:?}"),
+            },
+            _ => panic!("not in Io"),
+        };
+        // SAFETY: the operation's file, open while the entry holds it.
+        let fd = unsafe { BorrowedFd::borrow_raw(fd) };
+        let policy = ring.policy().unwrap();
+        policy.read_route(fd);
+        assert_eq!(policy.read_route(fd), ReadRoute::Direct);
+        *e.state.lock() = EntryState::Dead;
+        ring.live.lock().in_kernel = 0;
+    }
+
+    /// A READ whose descriptor reads through the pipe, of a file splice refuses: read direct,
+    /// and from then on, instead of answered with the splice's error
+    #[test]
+    fn an_unspliceable_pipe_read_reads_direct() {
+        let ring = adaptive_zero_copy_ring();
+        let file = Arc::new(File::open("/proc/self/status").unwrap());
+        let policy = ring.policy().unwrap();
+        policy.read_route(file.as_fd());
+        policy.read_verdict(file.as_fd(), ReadRoute::Pipe);
+        assert_eq!(policy.read_route(file.as_fd()), ReadRoute::Pipe);
+        let commit = RingCommit {
+            zero_copy: Some(ZeroCopied::Read(ZeroCopyRead { len: 4096 })),
+            payload: PayloadBuf::NONE,
+            ..fake_dispatched(&ring, 0, 41)
+        };
+        commit
+            .read_from(vec![Extent::new(Arc::clone(&file), 0, 100)])
+            .unwrap();
+        assert_eq!(queued_op_file(&commit), "File", "the direct route");
+        assert_eq!(policy.read_route(file.as_fd()), ReadRoute::Direct);
+        *ring.entries[0].state.lock() = EntryState::Dead;
+        ring.live.lock().outstanding = 0;
+        ring.live.lock().in_kernel = 0;
+        std::mem::take(&mut ring.live.lock().pending);
+    }
+
+    /// The rings of a session share its entry pipes evenly: each ring's entries past its
+    /// share go without one, whichever ring makes its pipes first
+    #[test]
+    fn every_ring_gets_its_share_of_pipes() {
+        let policy = Arc::new(Policy::default());
+        let first = adaptive_ring_with(Arc::clone(&policy));
+        let second = adaptive_ring_with(Arc::clone(&policy));
+        assert_eq!(first.entries.len(), 2);
+        // Room for 2 pipes in all, over the two rings
+        policy.set_pipes_per_ring(1);
+        for ring in [&first, &second] {
+            let made: Vec<bool> = ring
+                .entries
+                .iter()
+                .map(|e| ring.entry_pipe(e).is_some())
+                .collect();
+            assert_eq!(made, [true, false]);
+        }
+    }
+
+    /// With pipes for fewer entries than a ring has, every queue gets some: the share goes to
+    /// the first entry of each queue, then the second, not to the first queues whole
+    #[test]
+    fn pipes_spread_over_every_queue() {
+        let policy = Arc::new(Policy::default());
+        let ring = adaptive_ring_of(Arc::clone(&policy), &[0, 1, 2], 2);
+        policy.set_pipes_per_ring(4);
+        let made: Vec<(u16, bool)> = ring
+            .entries
+            .iter()
+            .map(|e| (e.qid, ring.entry_pipe(e).is_some()))
+            .collect();
+        assert_eq!(
+            made,
+            [
+                (0, true),
+                (0, true),
+                (1, true),
+                (1, false),
+                (2, true),
+                (2, false)
+            ],
+            "one pipe per queue, then the rest from the first"
+        );
+    }
+
+    /// A refused probe of a read larger than the entry's pipe reads direct, whole, instead of
+    /// a fill the pipe cuts short
+    #[test]
+    fn a_refused_probe_larger_than_the_pipe_reads_direct() {
+        let Some(mut io) = try_ring_io(64, 128) else {
+            return;
+        };
+        let ring = adaptive_zero_copy_ring();
+        let e = &ring.entries[0];
+        let capacity = ring.entry_pipe(e).unwrap().capacity;
+        let len = u32::try_from(2 * capacity).unwrap();
+        let mut file = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut file, &vec![9u8; 2 * capacity + 100]).unwrap();
+        std::mem::take(&mut *ring.hooks.op_sqes.lock());
+        std::mem::take(&mut ring.live.lock().pending);
+        ring.live.lock().in_kernel = 1;
+        *e.state.lock() = EntryState::Io {
+            commit_id: 95,
+            op: FixedOp {
+                file: OpFile::TryInline(Box::new(file)),
+                offset: 0,
+                len,
+                done: 0,
+                retries: 0,
+                then: Then::ReadReply,
+                at: 0,
+                rest: VecDeque::new(),
+            },
+            pushed: true,
+        };
+        ring.op_done(&mut io, e, -libc::EOPNOTSUPP, &mut no_dispatch())
+            .unwrap();
+        const READ_FIXED: u8 = 4;
+        let sqe = *ring.hooks.op_sqes.lock().last().expect("pushed again");
+        let (opcode, offset, _, sqe_len, _, _) = op_sqe_fields(&sqe);
+        assert_eq!(
+            (opcode, offset, sqe_len),
+            (READ_FIXED, 0, len),
+            "the whole read"
+        );
+        assert!(matches!(
+            &*e.state.lock(),
+            EntryState::Io { op, .. } if matches!(op.file, OpFile::File(_)) && op.len == len
+        ));
+        let mut left = [0u8; 16];
+        let pipe = ring.entry_pipe(e).unwrap();
+        assert_eq!(
+            nix::unistd::read(&pipe.read, &mut left),
+            Err(nix::errno::Errno::EAGAIN),
+            "nothing went into the pipe"
+        );
+        *e.state.lock() = EntryState::Dead;
+        ring.live.lock().in_kernel = 0;
+    }
+
+    /// A pipe-route read larger than the entry's pipe reads direct, whole, instead of a
+    /// fill the pipe cuts short, which would read as the end of the file
+    #[test]
+    fn a_read_larger_than_the_pipe_reads_direct() {
+        let ring = adaptive_zero_copy_ring();
+        let capacity = ring.entry_pipe(&ring.entries[0]).unwrap().capacity;
+        let len = u32::try_from(2 * capacity).unwrap();
+        let mut file = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut file, &vec![3u8; 2 * capacity + 100]).unwrap();
+        let file = Arc::new(file);
+        let policy = ring.policy().unwrap();
+        policy.read_route(file.as_fd());
+        policy.read_verdict(file.as_fd(), ReadRoute::Pipe);
+        let commit = RingCommit {
+            zero_copy: Some(ZeroCopied::Read(ZeroCopyRead { len })),
+            payload: PayloadBuf::NONE,
+            ..fake_dispatched(&ring, 0, 42)
+        };
+        commit
+            .read_from(vec![Extent::new(Arc::clone(&file), 0, len)])
+            .unwrap();
+        assert_eq!(queued_op_file(&commit), "File", "the direct route");
+        match &*ring.entries[0].state.lock() {
+            EntryState::Io { op, .. } => assert_eq!(op.len, len, "the whole read"),
+            other => panic!("{other:?}"),
+        }
+        *ring.entries[0].state.lock() = EntryState::Dead;
+        ring.live.lock().outstanding = 0;
+        ring.live.lock().in_kernel = 0;
+        std::mem::take(&mut ring.live.lock().pending);
+    }
+
+    /// A reply after the ring stopped (an async method evicted at shutdown, abort or DESTROY,
+    /// answering from another thread) is dropped before the pipe route moves anything: the
+    /// entry's pipe stays empty and nothing is queued
+    #[test]
+    fn a_read_after_the_ring_exited_leaves_the_pipe_alone() {
+        let ring = adaptive_zero_copy_ring();
+        let mut file = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut file, &[5u8; 4096]).unwrap();
+        let file = Arc::new(file);
+        let policy = ring.policy().unwrap();
+        policy.read_route(file.as_fd());
+        policy.read_verdict(file.as_fd(), ReadRoute::Pipe);
+        let commit = RingCommit {
+            zero_copy: Some(ZeroCopied::Read(ZeroCopyRead { len: 4096 })),
+            payload: PayloadBuf::NONE,
+            ..fake_dispatched(&ring, 0, 43)
+        };
+        ring.live.lock().exited = true;
+        let other = thread::spawn(move || {
+            commit
+                .read_from(vec![Extent::new(Arc::clone(&file), 0, 4096)])
+                .unwrap();
+        });
+        other.join().unwrap();
+        assert_eq!(state_name(&ring.entries[0]), "Dead");
+        assert!(ring.live.lock().pending.is_empty(), "nothing queued");
+        let pipe = ring.entry_pipe(&ring.entries[0]).unwrap();
+        let mut left = [0u8; 16];
+        assert_eq!(
+            nix::unistd::read(&pipe.read, &mut left),
+            Err(nix::errno::Errno::EAGAIN),
+            "the pipe is empty"
+        );
+    }
+
+    /// A pipe-route read that ends early (an error, or the file ends) leaves its bytes in the
+    /// pipe; they are emptied before the entry's next request finds them
+    #[test]
+    fn an_early_end_empties_the_pipe() {
+        let Some(mut io) = try_ring_io(64, 128) else {
+            return;
+        };
+        let ring = adaptive_zero_copy_ring();
+        let e = &ring.entries[0];
+        let pipe = ring.entry_pipe(e).expect("a pipe");
+        let mut file = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut file, &[7u8; 3000]).unwrap();
+        for res in [-libc::EIO, 0] {
+            assert_eq!(pipe.fill_from(file.as_fd(), 0, 3000), Ok(3000));
+            std::mem::take(&mut ring.live.lock().pending);
+            ring.live.lock().in_kernel = 1;
+            *e.state.lock() = EntryState::Io {
+                commit_id: 96,
+                op: FixedOp {
+                    file: OpFile::PipeFrom,
+                    offset: 0,
+                    len: 3000,
+                    done: 0,
+                    retries: 0,
+                    then: Then::ReadReply,
+                    at: 0,
+                    rest: VecDeque::new(),
+                },
+                pushed: true,
+            };
+            ring.op_done(&mut io, e, res, &mut no_dispatch()).unwrap();
+            let mut left = [0u8; 16];
+            assert_eq!(
+                nix::unistd::read(&pipe.read, &mut left),
+                Err(nix::errno::Errno::EAGAIN),
+                "the pipe is empty after {res}"
+            );
+        }
+        *e.state.lock() = EntryState::Dead;
+        ring.live.lock().in_kernel = 0;
+    }
+
+    /// A fill that the pipe ends before `len` (it is full) is the bytes it took, not an error
+    #[test]
+    fn a_full_pipe_ends_a_fill_with_what_it_took() {
+        let pipe = EntryPipe::new(4096).unwrap();
+        let mut file = tempfile::tempfile().unwrap();
+        let bytes: Vec<u8> = (0..65536u32).map(|i| (i % 249) as u8).collect();
+        std::io::Write::write_all(&mut file, &bytes).unwrap();
+        let n = pipe.fill_from(file.as_fd(), 0, 65536).unwrap();
+        assert!(n > 0 && n < 65536, "{n}");
+        let n = usize::try_from(n).unwrap();
+        let mut got = vec![0; n];
+        assert_eq!(nix::unistd::read(&pipe.read, &mut got), Ok(n));
+        assert_eq!(got, bytes[..n]);
+    }
+
+    /// An entry pipe holds the largest request, not the whole payload buffer, when the
+    /// kernel caps requests below it
+    #[test]
+    fn entry_pipes_hold_the_largest_request() {
+        let limit = std::fs::read_to_string("/proc/sys/fs/fuse/max_pages_limit")
+            .ok()
+            .and_then(|l| l.trim().parse::<usize>().ok());
+        let page = page_size::get();
+        let big = 16 << 20;
+        match limit {
+            Some(pages) => assert_eq!(largest_request(big), big.min(pages * page)),
+            None => assert_eq!(largest_request(big), big),
+        }
+        assert_eq!(largest_request(8192), 8192);
+    }
+
+    /// The pipe route of a READ: the file is spliced into the entry's pipe, fewer bytes where
+    /// it ends, and the fixed reads from the pipe (done here by hand, as the kernel would into
+    /// the reader's pages) continue until all of it moved; the reply is that count
+    #[test]
+    fn the_pipe_route_reads_the_same_bytes() {
+        let Some(mut io) = try_ring_io(64, 128) else {
+            return;
+        };
+        let ring = adaptive_zero_copy_ring();
+        let e = &ring.entries[0];
+        let pipe = ring.entry_pipe(e).expect("a pipe");
+        let mut file = tempfile::tempfile().unwrap();
+        let bytes: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+        std::io::Write::write_all(&mut file, &bytes).unwrap();
+        assert_eq!(
+            pipe.fill_from(file.as_fd(), 4000, 4096),
+            Ok(1000),
+            "to the end"
+        );
+        let mut got = vec![0; 1000];
+        assert_eq!(nix::unistd::read(&pipe.read, &mut got), Ok(1000));
+        assert_eq!(got, bytes[4000..]);
+        assert_eq!(pipe.fill_from(file.as_fd(), 100, 3000), Ok(3000));
+
+        std::mem::take(&mut *ring.hooks.op_sqes.lock());
+        std::mem::take(&mut ring.live.lock().pending);
+        ring.live.lock().in_kernel = 1;
+        *e.state.lock() = EntryState::Io {
+            commit_id: 97,
+            op: FixedOp {
+                file: OpFile::PipeFrom,
+                offset: 100,
+                len: 3000,
+                done: 0,
+                retries: 0,
+                then: Then::ReadReply,
+                at: 0,
+                rest: VecDeque::new(),
+            },
+            pushed: true,
+        };
+        let mut part = vec![0; 1000];
+        assert_eq!(nix::unistd::read(&pipe.read, &mut part), Ok(1000));
+        ring.op_done(&mut io, e, 1000, &mut no_dispatch()).unwrap();
+        const READ_FIXED: u8 = 4;
+        let (opcode, offset, page_offset, len, _, _) =
+            op_sqe_fields(ring.hooks.op_sqes.lock().last().expect("the rest"));
+        assert_eq!(
+            (opcode, offset, page_offset, len),
+            (READ_FIXED, 0, 1000, 2000)
+        );
+        let mut rest = vec![0; 2000];
+        assert_eq!(nix::unistd::read(&pipe.read, &mut rest), Ok(2000));
+        assert_eq!([part, rest].concat(), bytes[100..3100]);
+        ring.op_done(&mut io, e, 2000, &mut no_dispatch()).unwrap();
+        let header = header_bytes(e);
+        assert_eq!(
+            (u32_at(&header, 4), u32_at(&header, PAYLOAD_SZ_OFFSET)),
+            (0, 3000)
+        );
+        *e.state.lock() = EntryState::Dead;
+        ring.live.lock().in_kernel = 0;
+    }
+
     #[test]
     fn fixed_write_results_drive_the_continuation() {
         let Some(mut io) = try_ring_io(64, 128) else {
@@ -6876,18 +8076,18 @@ pub(crate) mod test {
         let Some(ring) = big_ring(2, true) else {
             return;
         };
-        let base = ring.mem.header(0).as_ptr() as usize;
+        let mapping = Watched::new(&ring.mem);
         ring.live.lock().in_kernel = 1;
         drop(ring);
-        assert!(is_mapped(base), "leaked while pending");
+        assert!(mapping.is_mapped(), "leaked while pending");
 
         let Some(ring) = big_ring(2, true) else {
             return;
         };
-        let base = ring.mem.header(0).as_ptr() as usize;
-        assert!(is_mapped(base));
+        let mapping = Watched::new(&ring.mem);
+        assert!(mapping.is_mapped());
         drop(ring);
-        assert!(!is_mapped(base));
+        assert!(!mapping.is_mapped());
     }
 
     /// A reply answers its own fetch only: the same entry with the same unique. Another entry
@@ -7397,6 +8597,16 @@ pub(crate) mod test {
     struct TestTask {
         future: Pin<Box<dyn Future<Output = ()> + Send>>,
         evicted: Option<mpsc::Sender<Pin<Box<dyn Future<Output = ()> + Send>>>>,
+        /// Counts the task out once the ring lets go of it, whatever its future did
+        _dropped: Option<DropCount>,
+    }
+
+    struct DropCount(Arc<AtomicUsize>);
+
+    impl Drop for DropCount {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     impl Future for TestTask {
@@ -7474,11 +8684,12 @@ pub(crate) mod test {
     }
 
     /// Serves a fake ring whose handler runs the next of `methods` as a ring task for each
-    /// fetch, evicted to `evicted`
+    /// fetch, evicted to `evicted`, and counted in `dropped` once dropped
     fn task_ring(
         entries: u16,
         methods: Vec<Method>,
         evicted: Option<mpsc::Sender<Pin<Box<dyn Future<Output = ()> + Send>>>>,
+        dropped: Option<Arc<AtomicUsize>>,
     ) -> Option<ServedFetches> {
         let mut methods = methods.into_iter();
         let handler = move |commit: RingCommit, _: SplitRequest<'_>| {
@@ -7488,6 +8699,7 @@ pub(crate) mod test {
             let task = TestTask {
                 future: method(commit),
                 evicted: evicted.clone(),
+                _dropped: dropped.clone().map(DropCount),
             };
             assert!(
                 tasks::spawn(Box::pin(task)).is_ok(),
@@ -7551,7 +8763,7 @@ pub(crate) mod test {
                 reply_ok(&commit);
             })
         })];
-        let Some(served) = task_ring(1, methods, None) else {
+        let Some(served) = task_ring(1, methods, None, None) else {
             return;
         };
         served.fetch(0, 11, fuse_opcode::FUSE_GETATTR, &[0; 16]);
@@ -7589,7 +8801,7 @@ pub(crate) mod test {
                 reply_ok(&commit);
             })
         })];
-        let Some(served) = task_ring(1, methods, None) else {
+        let Some(served) = task_ring(1, methods, None, None) else {
             return;
         };
         served.fetch(0, 12, fuse_opcode::FUSE_GETATTR, &[0; 16]);
@@ -7629,7 +8841,7 @@ pub(crate) mod test {
                 move |_commit| Box::pin(wait)
             }),
         ];
-        let Some(served) = task_ring(3, methods, None) else {
+        let Some(served) = task_ring(3, methods, None, None) else {
             return;
         };
         for (idx, parked) in [&busy, &twice, &once].into_iter().enumerate() {
@@ -7668,7 +8880,7 @@ pub(crate) mod test {
         let wait = parked.wait();
         let methods: Vec<Method> = vec![Box::new(move |_commit| Box::pin(wait))];
         let (evicted, was_evicted) = mpsc::channel();
-        let Some(served) = task_ring(1, methods, Some(evicted)) else {
+        let Some(served) = task_ring(1, methods, Some(evicted), None) else {
             return;
         };
         served.fetch(0, 30, fuse_opcode::FUSE_GETATTR, &[0; 16]);
@@ -7681,38 +8893,96 @@ pub(crate) mod test {
         assert_eq!(task.as_mut().poll(&mut cx), Poll::Ready(()));
     }
 
-    /// A task that panics is dropped, and the ring thread goes on with the others
+    /// A task that panics is dropped, which drops what it holds, as its request's reply: the
+    /// ring keeps no task whose future panicked, and goes on with the others
     #[test]
     fn a_task_that_panics_is_dropped_and_its_ring_goes_on() {
-        struct Dropped(mpsc::Sender<()>);
-        impl Drop for Dropped {
-            fn drop(&mut self) {
-                let _ = self.0.send(());
-            }
-        }
-        let (dropped, was_dropped) = mpsc::channel();
+        let dropped = Arc::new(AtomicUsize::new(0));
         let parked = Parked::default();
         let wait = parked.wait();
         let methods: Vec<Method> = vec![
             Box::new(move |_commit| {
                 Box::pin(async move {
-                    let _dropped = Dropped(dropped);
                     wait.await;
                     panic!("a ring task panics");
                 })
             }),
             Box::new(|commit| Box::pin(async move { reply_ok(&commit) })),
         ];
-        let Some(served) = task_ring(2, methods, None) else {
+        let Some(served) = task_ring(2, methods, None, Some(Arc::clone(&dropped))) else {
             return;
         };
         served.fetch(0, 40, fuse_opcode::FUSE_GETATTR, &[0; 16]);
         parked.polled(1);
         parked.done.store(true, Ordering::SeqCst);
         parked.wake();
-        was_dropped.recv_timeout(Duration::from_secs(5)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while dropped.load(Ordering::SeqCst) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the task that panicked is still held"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
         served.fetch(1, 41, fuse_opcode::FUSE_GETATTR, &[0; 16]);
         assert_eq!(served.replied(Duration::from_secs(5)), Some((1, 0)));
         served.finish();
+    }
+
+    /// Wakes itself on every poll, and commits its reply when it is evicted
+    struct CommitsOnEvict(Option<RingCommit>);
+
+    impl Future for CommitsOnEvict {
+        type Output = ();
+
+        fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<()> {
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }
+
+    impl tasks::RingTask for CommitsOnEvict {
+        fn evict(self: Pin<Box<Self>>) {
+            let commit = Pin::into_inner(self).0.take().unwrap();
+            reply_ok(&commit);
+        }
+    }
+
+    /// A ring that fails has exited by the time it hands its tasks on: a reply that a task
+    /// commits as it is evicted is dropped, and is not queued for a ring thread that is gone
+    #[test]
+    fn a_ring_that_fails_has_exited_before_it_evicts_its_tasks() {
+        let Some(mut probe) = try_ring_io(8, 16) else {
+            return;
+        };
+        probe.enable().unwrap();
+        if !nop_results_supported(&mut probe) {
+            return;
+        }
+        let Some(mut io) = try_ring_io(16, 32) else {
+            return;
+        };
+        // The first submit that does not wait fails: the one after a pass that left the task
+        // woken, as it wakes itself
+        io.hooks.fail_submit = Some(libc::EIO);
+        let handler = |commit: RingCommit, _: SplitRequest<'_>| {
+            commit.reply_created();
+            let task = CommitsOnEvict(Some(commit));
+            assert!(tasks::spawn(Box::pin(task)).is_ok());
+        };
+        let ring = fake_ring(1, true);
+        let served = ServedFetches(Served::start_with(io, ring, true, Box::new(handler)));
+        served.fetch(0, 50, fuse_opcode::FUSE_GETATTR, &[0; 16]);
+        let Served { ring, thread, .. } = served.0;
+        let (outcome, _io) = thread.join().unwrap();
+        assert_eq!(errno_of(&outcome.unwrap_err()), Some(libc::EIO));
+        let live = ring.live.lock();
+        assert!(live.exited);
+        assert!(
+            live.pending.is_empty(),
+            "the evicted task's reply was queued"
+        );
+        drop(live);
+        assert_eq!(state_name(&ring.entries[0]), "Dead");
     }
 }

@@ -284,10 +284,10 @@ fn pool_offset(
 /// Whether the kernel's request for `opcode` has out-arguments, as `fs/fuse` builds them in
 /// Linux 7.3: the opcodes whose replies carry more than a `fuse_out_header`.
 ///
-/// An opcode fuser does not know (`FUSE_COPY_FILE_RANGE_64` in 7.3) is treated as having
-/// none: the request then gets no buffer, and its `ENOSYS` reply needs none. A reply payload
-/// for it would be refused rather than written to buffer 0, which another entry of the queue
-/// may hold.
+/// An opcode fuser does not know (`FUSE_SETUPMAPPING` and `FUSE_REMOVEMAPPING` in 7.3) is
+/// treated as having none: the request then gets no buffer, and its `ENOSYS` reply needs none.
+/// A reply payload for it would be refused rather than written to buffer 0, which another
+/// entry of the queue may hold.
 fn has_out_args(opcode: u32) -> bool {
     fuse_opcode::try_from(opcode).is_ok_and(opcode_has_out_args)
 }
@@ -297,11 +297,35 @@ fn has_out_args(opcode: u32) -> bool {
 fn opcode_has_out_args(opcode: fuse_opcode) -> bool {
     use fuse_opcode::*;
     match opcode {
-        FUSE_LOOKUP | FUSE_GETATTR | FUSE_SETATTR | FUSE_READLINK | FUSE_SYMLINK | FUSE_MKNOD
-        | FUSE_MKDIR | FUSE_LINK | FUSE_OPEN | FUSE_READ | FUSE_WRITE | FUSE_STATFS
-        | FUSE_GETXATTR | FUSE_LISTXATTR | FUSE_INIT | FUSE_OPENDIR | FUSE_READDIR | FUSE_GETLK
-        | FUSE_CREATE | FUSE_BMAP | FUSE_IOCTL | FUSE_POLL | FUSE_READDIRPLUS | FUSE_LSEEK
-        | FUSE_COPY_FILE_RANGE | FUSE_TMPFILE | FUSE_STATX | CUSE_INIT => true,
+        FUSE_LOOKUP
+        | FUSE_GETATTR
+        | FUSE_SETATTR
+        | FUSE_READLINK
+        | FUSE_SYMLINK
+        | FUSE_MKNOD
+        | FUSE_MKDIR
+        | FUSE_LINK
+        | FUSE_OPEN
+        | FUSE_READ
+        | FUSE_WRITE
+        | FUSE_STATFS
+        | FUSE_GETXATTR
+        | FUSE_LISTXATTR
+        | FUSE_INIT
+        | FUSE_OPENDIR
+        | FUSE_READDIR
+        | FUSE_GETLK
+        | FUSE_CREATE
+        | FUSE_BMAP
+        | FUSE_IOCTL
+        | FUSE_POLL
+        | FUSE_READDIRPLUS
+        | FUSE_LSEEK
+        | FUSE_COPY_FILE_RANGE
+        | FUSE_COPY_FILE_RANGE_64
+        | FUSE_TMPFILE
+        | FUSE_STATX
+        | CUSE_INIT => true,
         FUSE_FORGET | FUSE_UNLINK | FUSE_RMDIR | FUSE_RENAME | FUSE_RELEASE | FUSE_FSYNC
         | FUSE_SETXATTR | FUSE_REMOVEXATTR | FUSE_FLUSH | FUSE_RELEASEDIR | FUSE_FSYNCDIR
         | FUSE_SETLK | FUSE_SETLKW | FUSE_ACCESS | FUSE_INTERRUPT | FUSE_DESTROY
@@ -462,6 +486,7 @@ pub(crate) mod test {
             FUSE_READDIRPLUS,
             FUSE_LSEEK,
             FUSE_COPY_FILE_RANGE,
+            FUSE_COPY_FILE_RANGE_64,
             FUSE_TMPFILE,
             FUSE_STATX,
             CUSE_INIT,
@@ -505,9 +530,8 @@ pub(crate) mod test {
         assert_eq!(known.len(), with_len + without_len);
         // Every opcode of the 7.3 `enum fuse_opcode` is known to fuser, or is one of those it
         // answers `ENOSYS` without a buffer: SETUPMAPPING and REMOVEMAPPING, which only
-        // virtiofs sends, and COPY_FILE_RANGE_64, which the kernel tries before
-        // COPY_FILE_RANGE on every connection until it is answered `ENOSYS`
-        let unknown = [48, 49, 53];
+        // virtiofs sends
+        let unknown = [48, 49];
         let kernel: Vec<u32> = (1..=53)
             .filter(|op| ![7, 19].contains(op))
             .chain([4096])
@@ -521,7 +545,7 @@ pub(crate) mod test {
             );
         }
         assert!(known.iter().all(|op| kernel.contains(op)), "{known:?}");
-        for op in unknown.into_iter().chain([0, 4097, u32::MAX]) {
+        for op in unknown.into_iter().chain([0, 54, 4097, u32::MAX]) {
             assert!(!has_out_args(op), "{op}");
         }
     }

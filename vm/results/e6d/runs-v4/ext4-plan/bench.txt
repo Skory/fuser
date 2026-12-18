@@ -1,0 +1,25 @@
+
+workload (rate)                                 io_uring                 io_uring zc        io_uring zc adaptive    io_uring zc adaptive (B)
+write 1M direct x4              16269 (14128-17602) MB/s    11070 (10846-11799) MB/s     10957 (9942-11930) MB/s     10035 (9673-11070) MB/s
+median (min-max) of 5 runs
+
+workload (server CPU)                           io_uring                 io_uring zc        io_uring zc adaptive    io_uring zc adaptive (B)
+write 1M direct x4             0.220 (0.200-0.240) s/GiB   0.310 (0.300-0.350) s/GiB   0.340 (0.300-0.390) s/GiB   0.350 (0.340-0.390) s/GiB
+median (min-max) of 5 runs
+
+workload (server RSS after)                     io_uring                 io_uring zc        io_uring zc adaptive    io_uring zc adaptive (B)
+write 1M direct x4                     7.7 (5.7-8.7) MiB           1.7 (1.7-1.7) MiB           2.2 (2.2-2.3) MiB           2.2 (2.2-2.3) MiB
+median (min-max) of 5 runs
+
+workload (server anon RSS after)                    io_uring                 io_uring zc        io_uring zc adaptive    io_uring zc adaptive (B)
+write 1M direct x4                     6.6 (4.6-7.6) MiB           0.6 (0.6-0.6) MiB           0.6 (0.6-0.6) MiB           0.6 (0.6-0.6) MiB
+median (min-max) of 5 runs
+
+load per repetition, mean (max) over its runs: guest busy % and steal % of all vCPUs during each run, guest load1 at each run's start; host busy % of all CPUs and 'other', host busy minus this VM's container
+ rep   seconds      guest busy     guest steal   guest load1    host load1       host busy      host other
+   1         4     19.9 (21.6)       0.0 (0.0)     0.4 (0.4)   23.6 (24.0)     25.6 (26.1)     22.6 (23.0)
+   2         3     17.8 (19.9)       0.1 (0.3)     0.5 (0.5)   23.1 (23.1)     26.9 (27.2)     23.9 (24.2)
+   3         4     17.0 (18.3)       0.0 (0.0)     0.5 (0.5)   22.5 (22.5)     22.9 (24.3)     19.9 (21.3)
+   4         3     17.9 (22.3)       0.0 (0.0)     0.6 (0.6)   21.8 (22.5)     22.8 (22.9)     19.8 (20.0)
+   5         3     18.6 (20.1)       0.1 (0.3)     0.6 (0.6)   21.4 (21.6)     25.6 (28.0)     22.5 (24.8)
+

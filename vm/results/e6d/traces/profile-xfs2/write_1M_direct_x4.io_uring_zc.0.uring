@@ -1,0 +1,129 @@
+
+@latency_sum_us[5]: 211887
+@latency_sum_us[46]: 735138
+@latency_us[5]:
+[32, 64)              25 |@                                                   |
+[64, 128)             98 |@@@@@@@                                             |
+[128, 256)           686 |@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@|
+[256, 512)           204 |@@@@@@@@@@@@@@@                                     |
+[512, 1K)              9 |                                                    |
+[1K, 2K)               2 |                                                    |
+
+@latency_us[46]:
+[2, 4)                 4 |                                                    |
+[4, 8)                 9 |                                                    |
+[8, 16)                7 |                                                    |
+[16, 32)             399 |@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@        |
+[32, 64)             469 |@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@|
+[64, 128)             69 |@@@@@@@                                             |
+[128, 256)            65 |@@@@@@@                                             |
+[256, 512)            17 |@                                                   |
+[512, 1K)             11 |@                                                   |
+[1K, 2K)               5 |                                                    |
+[2K, 4K)               3 |                                                    |
+[4K, 8K)               1 |                                                    |
+[8K, 16K)              1 |                                                    |
+[16K, 32K)             1 |                                                    |
+[32K, 64K)             0 |                                                    |
+[64K, 128K)            2 |                                                    |
+[128K, 256K)           0 |                                                    |
+[256K, 512K)           1 |                                                    |
+
+
+
+
+@punted[5]: 992
+@submitted[5]: 1024
+@submitted[46]: 1072
+@worker_wait_us[
+        perf_trace_sched_switch+21
+        __schedule+1091
+        preempt_schedule+75
+        preempt_schedule_thunk+22
+        down_write+100
+        xfs_ilock+196
+        xfs_file_buffered_write+303
+        xfs_file_write_iter+349
+        io_write+304
+        io_write_fixed+38
+        __io_issue_sqe+65
+        io_issue_sqe+52
+]: 15
+@worker_wait_us[
+        perf_trace_sched_switch+21
+        __schedule+1091
+        preempt_schedule_irq+55
+        raw_irqentry_exit_cond_resched+47
+        irqentry_exit+298
+        sysvec_apic_timer_interrupt+84
+        asm_sysvec_apic_timer_interrupt+27
+        memcpy_orig+33
+        iomap_write_iter+384
+        iomap_file_buffered_write+166
+        xfs_file_buffered_write+137
+        xfs_file_write_iter+349
+]: 41
+@worker_wait_us[
+        perf_trace_sched_switch+21
+        __schedule+1091
+        preempt_schedule+75
+        preempt_schedule_thunk+22
+        _raw_spin_unlock+45
+        io_wq_dec_running+249
+        io_wq_worker_sleeping+56
+        schedule+160
+        schedule_preempt_disabled+22
+        rwsem_down_write_slowpath+691
+        down_write+93
+        xfs_ilock+196
+]: 42
+@worker_wait_us[
+        perf_trace_sched_switch+21
+        __schedule+1091
+        preempt_schedule_irq+55
+        raw_irqentry_exit_cond_resched+47
+        irqentry_exit+298
+        sysvec_apic_timer_interrupt+84
+        asm_sysvec_apic_timer_interrupt+27
+        memcpy_orig+44
+        iomap_write_iter+384
+        iomap_file_buffered_write+166
+        xfs_file_buffered_write+137
+        xfs_file_write_iter+349
+]: 58
+@worker_wait_us[
+        perf_trace_sched_switch+21
+        __schedule+1091
+        preempt_schedule_irq+55
+        raw_irqentry_exit_cond_resched+47
+        irqentry_exit+298
+        sysvec_apic_timer_interrupt+84
+        asm_sysvec_apic_timer_interrupt+27
+        timer_init_key+5
+        io_wq_worker+591
+        ret_from_fork+407
+        ret_from_fork_asm+26
+]: 107
+@worker_wait_us[
+        perf_trace_sched_switch+21
+        __schedule+1091
+        schedule+40
+        schedule_preempt_disabled+22
+        rwsem_down_write_slowpath+691
+        down_write+93
+        xfs_ilock+196
+        xfs_file_buffered_write+303
+        xfs_file_write_iter+349
+        io_write+304
+        io_write_fixed+38
+        __io_issue_sqe+65
+]: 6437
+@worker_wait_us[
+        perf_trace_sched_switch+21
+        __schedule+1091
+        schedule+40
+        schedule_timeout+136
+        io_wq_worker+591
+        ret_from_fork+407
+        ret_from_fork_asm+26
+]: 122510

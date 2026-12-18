@@ -1,0 +1,25 @@
+
+workload (rate)                                 io_uring                 io_uring zc        io_uring zc adaptive
+read 1M direct x1                  6066 (5867-6587) MB/s    11671 (10130-11930) MB/s    11185 (10527-11546) MB/s
+median (min-max) of 5 runs
+
+workload (server CPU)                           io_uring                 io_uring zc        io_uring zc adaptive
+read 1M direct x1              0.140 (0.130-0.160) s/GiB   0.070 (0.060-0.090) s/GiB   0.070 (0.060-0.090) s/GiB
+median (min-max) of 5 runs
+
+workload (server RSS after)                     io_uring                 io_uring zc        io_uring zc adaptive
+read 1M direct x1                      5.0 (4.1-5.0) MiB           2.0 (2.0-2.0) MiB           2.4 (2.4-2.5) MiB
+median (min-max) of 5 runs
+
+workload (server anon RSS after)                    io_uring                 io_uring zc        io_uring zc adaptive
+read 1M direct x1                      3.6 (2.6-3.6) MiB           0.6 (0.6-0.6) MiB           0.6 (0.6-0.6) MiB
+median (min-max) of 5 runs
+
+load per repetition, mean (max) over its runs: guest busy % and steal % of all vCPUs during each run, guest load1 at each run's start; host busy % of all CPUs and 'other', host busy minus this VM's container
+ rep   seconds      guest busy     guest steal   guest load1    host load1       host busy      host other
+   1         2     10.2 (10.2)       0.0 (0.0)     0.8 (0.8)     3.5 (3.6)       2.4 (3.5)       0.8 (1.1)
+   2         3     11.4 (11.8)       0.0 (0.0)     0.7 (0.7)     3.4 (3.4)       2.9 (3.5)       0.8 (1.1)
+   3         3      9.7 (10.1)       0.0 (0.0)     0.7 (0.7)     3.4 (3.4)       2.7 (3.1)       0.7 (0.9)
+   4         2      9.8 (10.8)       0.0 (0.0)     0.7 (0.7)     3.2 (3.2)       3.8 (4.8)       1.6 (2.3)
+   5         3      9.7 (10.3)       0.1 (0.3)     0.7 (0.7)     3.4 (3.8)     19.5 (20.7)     17.5 (18.3)
+
