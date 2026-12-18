@@ -2460,12 +2460,15 @@ impl Ring {
     fn release_if_idle(&self, io: &mut RingIo) -> bool {
         // With DEFER_TASKRUN the kernel copies a request into a buffer only inside this
         // thread's io_uring_enter, and posts its CQE there: an empty CQ now means no buffer
-        // holds an unread request until the next enter, and `idle` that userspace holds none
-        if !(io.io.completion().is_empty() && self.idle()) {
+        // holds an unread request until the next enter, and `idle` that userspace holds none.
+        // `idle` counts an entry whose COMMIT was pushed as in the kernel, but an enter can
+        // submit only part of the SQ (a request it cannot allocate) and return at once: an
+        // SQE still in the SQ is a reply in its buffer that the kernel has yet to read
+        if !(io.io.completion().is_empty() && io.io.submission().is_empty() && self.idle()) {
             return false;
         }
-        // SAFETY: as above, nothing reads or writes a payload buffer until this returns; the
-        // pools are not registered (`idle_release` is unset for this ring otherwise)
+        // SAFETY: as above, nothing reads or writes a payload buffer until this returns, and
+        // none holds a reply still to be sent (the SQ is empty); the pools are not registered (`idle_release` is unset for this ring otherwise)
         if let Err(err) = unsafe { self.mem.release_payloads() } {
             warn!("io_uring: ring {} madvise failed: {err}", self.index);
         }
@@ -3230,8 +3233,6 @@ pub(crate) mod test {
         unsafe { e.header.0.cast().read() }
     }
 
-    /// A `Nop` whose CQE carries `res` (`IORING_NOP_INJECT_RESULT`, Linux 6.10+): `nop_flags`
-    /// at byte 28, the result in `len` at byte 24. Older kernels ignore both fields
     /// A ring whose every entry waits in the kernel releases its payload buffers' pages once
     /// it waited `release_idle_after` with no CQE, and keeps them when the option is unset or
     /// the buffers are registered. Connection-ended CQEs on both entries, 600 ms on, end the
@@ -3289,6 +3290,74 @@ pub(crate) mod test {
         }
     }
 
+    /// A ring with an entry held by userspace is not idle: it does not release its payloads,
+    /// and the held entry's bytes stay
+    #[test]
+    fn an_idle_ring_keeps_its_payloads_while_an_entry_is_out() {
+        let Some(mut io) = try_ring_io(16, 32) else {
+            return;
+        };
+        io.enable().unwrap();
+        let ring = fake_ring(2, true);
+        ring.release_idle_after(Duration::from_millis(1));
+        set_in_kernel(&ring, 0, 0);
+        for idx in 0..2 {
+            // SAFETY: test-owned buffer of `buf_size` bytes, no command pending on it.
+            unsafe {
+                ring.mem
+                    .payload(idx)
+                    .as_ptr()
+                    .write_bytes(0xcd, ring.buf_size())
+            };
+        }
+        let _held = fake_dispatched(&ring, 1, 5);
+        assert!(
+            !ring.release_if_idle(&mut io),
+            "released with an entry Dispatched"
+        );
+        // SAFETY: nothing else touches entry 1's buffer.
+        let byte = unsafe { ring.mem.payload(1).as_ptr().read() };
+        assert_eq!(byte, 0xcd);
+    }
+
+    /// A commit pushed but not yet submitted (its entry already counts as in the kernel) names
+    /// a reply in its payload buffer that the kernel has yet to read. `io_uring_enter` returns
+    /// a short count at once, with an empty CQ, when it cannot allocate a request: a ring
+    /// with SQEs still in its SQ does not release its payloads
+    #[test]
+    fn an_idle_ring_keeps_its_payloads_while_sqes_wait_to_be_submitted() {
+        let Some(mut io) = try_ring_io(16, 32) else {
+            return;
+        };
+        io.enable().unwrap();
+        let ring = fake_ring(2, true);
+        ring.release_idle_after(Duration::from_millis(1));
+        for idx in 0..2 {
+            set_in_kernel(&ring, idx, 0);
+            // SAFETY: test-owned buffer of `buf_size` bytes, no command pending on it.
+            unsafe {
+                ring.mem
+                    .payload(idx)
+                    .as_ptr()
+                    .write_bytes(0xcd, ring.buf_size())
+            };
+        }
+        // Stands for entry 1's COMMIT_AND_FETCH, pushed by flush_one and not yet submitted
+        let nop: squeue::Entry128 = opcode::Nop::new().build().user_data(user_data(1, 1)).into();
+        // SAFETY: a Nop names no buffers.
+        unsafe { io.io.submission().push(&nop) }.unwrap();
+        assert!(io.io.completion().is_empty());
+        let released = ring.release_if_idle(&mut io);
+        // SAFETY: nothing else touches entry 1's buffer.
+        let byte = unsafe { ring.mem.payload(1).as_ptr().read() };
+        assert!(
+            !released && byte == 0xcd,
+            "released {released} with an unsubmitted SQE; reply byte now {byte:#x}"
+        );
+    }
+
+    /// A `Nop` whose CQE carries `res` (`IORING_NOP_INJECT_RESULT`, Linux 6.10+): `nop_flags`
+    /// at byte 28, the result in `len` at byte 24. Older kernels ignore both fields
     fn nop_with_result(user_data: u64, res: i32) -> squeue::Entry128 {
         let nop: squeue::Entry128 = opcode::Nop::new().build().user_data(user_data).into();
         let mut raw = sqe_bytes(nop);
