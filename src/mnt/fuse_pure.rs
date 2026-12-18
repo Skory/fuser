@@ -181,28 +181,6 @@ pub(crate) fn detect_fusermount_bin() -> io::Result<String> {
     ))
 }
 
-/// How the device's descriptor is received: close-on-exec from the start where the platform
-/// can, so that a process that another thread forks and execs meanwhile does not keep the
-/// device open. Elsewhere it is marked once fusermount is done
-#[cfg(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "freebsd",
-    target_os = "dragonfly",
-    target_os = "netbsd",
-    target_os = "openbsd"
-))]
-const RECEIVE_FLAGS: MsgFlags = MsgFlags::MSG_CMSG_CLOEXEC;
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "freebsd",
-    target_os = "dragonfly",
-    target_os = "netbsd",
-    target_os = "openbsd"
-)))]
-const RECEIVE_FLAGS: MsgFlags = MsgFlags::empty();
-
 fn receive_fusermount_message(socket: &UnixStream) -> Result<DevFuse, Error> {
     let mut io_vec_buf = [0u8];
     let mut iov = [IoSliceMut::new(&mut io_vec_buf)];
@@ -215,7 +193,9 @@ fn receive_fusermount_message(socket: &UnixStream) -> Result<DevFuse, Error> {
             socket.as_raw_fd(),
             &mut iov,
             Some(&mut cmsg_buffer),
-            RECEIVE_FLAGS,
+            // Close-on-exec from the start, so that a process that another thread forks and
+            // execs meanwhile does not keep the device open
+            MsgFlags::MSG_CMSG_CLOEXEC,
         ) {
             Ok(msg) => break msg,
             Err(nix::errno::Errno::EINTR) => continue,
@@ -359,9 +339,6 @@ fn fuse_mount_fusermount(
             }
         }
     }
-
-    // Where `recvmsg` could not mark it already. TODO: do not ignore error.
-    let _ = fcntl(&file, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC));
 
     Ok((file, receive_socket))
 }
@@ -549,7 +526,6 @@ mod test {
 
     /// The device is close-on-exec as soon as it is received, before fusermount is waited
     /// for: a process that another thread execs meanwhile does not inherit it
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn the_received_fd_is_close_on_exec() {
         let (sender, receiver) = UnixStream::pair().unwrap();
