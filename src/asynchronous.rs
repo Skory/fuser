@@ -128,6 +128,7 @@ use crate::TimeOrNow;
 use crate::Whence;
 use crate::WriteFlags;
 use crate::XattrFlags;
+use crate::ZeroCopyWrite;
 use crate::channel::ChannelSender;
 use crate::ll::ResponseData;
 use crate::ll::reply;
@@ -571,7 +572,19 @@ impl OpenResponse {
 
 /// Response from [`AsyncFilesystem::read`]
 pub struct ReadResponse {
-    data: Box<dyn AsRef<[u8]> + Send>,
+    source: ReadSource,
+}
+
+/// Where the bytes of a [`ReadResponse`] are
+enum ReadSource {
+    /// In memory
+    Bytes(Box<dyn AsRef<[u8]> + Send>),
+    /// `len` bytes of `file` from `offset`, which the reply reads
+    File {
+        file: Box<dyn AsFd + Send>,
+        offset: u64,
+        len: u32,
+    },
 }
 
 impl ReadResponse {
@@ -586,21 +599,66 @@ impl ReadResponse {
     /// from the start of `data`.
     pub fn new(data: impl AsRef<[u8]> + Send + 'static) -> Self {
         Self {
-            data: Box::new(data),
+            source: ReadSource::Bytes(Box::new(data)),
         }
     }
 
-    fn data(&self) -> &[u8] {
-        // Of what is in the box, not of the box
-        (*self.data).as_ref()
+    /// The bytes are up to `len` of `file` from `offset`, fewer only where the file ends;
+    /// the read fails with the error of a read of `file` that returned nothing. They are
+    /// read when the kernel is answered, as [`ReplyData::read_from`] reads them, and never
+    /// pass through the filesystem's memory.
+    ///
+    /// On a zero-copied read ([`Config::io_uring_zero_copy`](crate::Config), a file opened
+    /// with `FOPEN_IO_URING_ZERO_COPY`) the session's ring reads `file` straight into the
+    /// reader's pages, and answers once that read is done. Elsewhere `file` is read with
+    /// `pread(2)` into the reply, on the thread that answers, so the bytes are the same on
+    /// every transport. Answering with [`new`](Self::new) on a zero-copied read copies the
+    /// bytes through a bounce file instead, which is slower than a read that is not
+    /// zero-copied.
+    ///
+    /// `file` is kept open until the bytes are read, which is why it is taken by value: an
+    /// `Arc<File>` or an `OwnedFd` will do. `len` may be more than the read asked for, such
+    /// as the length of the file, and is cut to the read's size. An `offset + len` beyond
+    /// `i64::MAX` is answered `EINVAL`.
+    pub fn from_file(file: impl AsFd + Send + 'static, offset: u64, len: u32) -> Self {
+        Self {
+            source: ReadSource::File {
+                file: Box::new(file),
+                offset,
+                len,
+            },
+        }
+    }
+
+    /// Answers a read of `size` bytes with this response
+    fn reply(self, reply: ReplyData, size: u32) {
+        match self.source {
+            ReadSource::Bytes(data) => {
+                // Of what is in the box, not of the box
+                let data = (*data).as_ref();
+                // The kernel refuses a reply that holds more than it asked for
+                reply.data(&data[..data.len().min(size as usize)]);
+            }
+            ReadSource::File { file, offset, len } => {
+                reply.read_from(file, offset, len.min(size));
+            }
+        }
     }
 }
 
 impl fmt::Debug for ReadResponse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ReadResponse")
-            .field("len", &self.data().len())
-            .finish()
+        match &self.source {
+            ReadSource::Bytes(data) => f
+                .debug_struct("ReadResponse")
+                .field("len", &(**data).as_ref().len())
+                .finish(),
+            ReadSource::File { offset, len, .. } => f
+                .debug_struct("ReadResponse")
+                .field("offset", offset)
+                .field("len", len)
+                .finish_non_exhaustive(),
+        }
     }
 }
 
@@ -642,6 +700,100 @@ impl fmt::Debug for WriteData {
         f.debug_struct("WriteData")
             .field("len", &self.len())
             .finish()
+    }
+}
+
+/// The data of a zero-copied write, as [`AsyncFilesystem::write_zero_copy`] is given it: the
+/// writer's pages, which the kernel put in the session's io_uring.
+///
+/// The bytes cannot be read here, only moved. [`write_to`](Self::write_to) has the ring write
+/// them to a file with no copy in userspace, and [`copy_to_write`](Self::copy_to_write) copies
+/// them into memory for [`AsyncFilesystem::write`]. Either one makes the response that
+/// `write_zero_copy` returns, and the kernel is answered with how many bytes were written
+/// once they have been. Dropping the data, as returning an error does, answers the write
+/// without writing it.
+#[must_use = "a zero-copied write's data is written only by write_to or copy_to_write"]
+pub struct ZeroCopyWriteData {
+    data: ZeroCopyWrite,
+}
+
+impl ZeroCopyWriteData {
+    /// Bytes to write.
+    pub fn len(&self) -> u32 {
+        self.data.len()
+    }
+
+    /// Whether there are no bytes to write.
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
+    /// The response that writes the bytes to `file` at `offset`, as
+    /// [`ZeroCopyWrite::write_to`] does: the ring writes them with
+    /// `IORING_OP_WRITE_FIXED`, and the kernel is answered with the count once it has,
+    /// fewer if the file stopped taking them, or with the error of a write that moved
+    /// nothing. `file` is kept open until then, so pass an `Arc<File>` or an `OwnedFd`. An
+    /// `offset + len` beyond `i64::MAX` is answered `EINVAL`.
+    pub fn write_to(self, file: impl AsFd + Send + 'static, offset: u64) -> ZeroCopyWriteResponse {
+        ZeroCopyWriteResponse(ZeroCopyWritten::To {
+            data: self.data,
+            file: Box::new(file),
+            offset,
+        })
+    }
+
+    /// The response that copies the bytes into memory and has [`AsyncFilesystem::write`]
+    /// write them, as if the write had not been zero-copied. It copies once more than a
+    /// write that is not zero-copied, so it is slower than not asking for zero-copied
+    /// writes. It is what the default [`AsyncFilesystem::write_zero_copy`] responds.
+    pub fn copy_to_write(self) -> ZeroCopyWriteResponse {
+        ZeroCopyWriteResponse(ZeroCopyWritten::Copied(self.data))
+    }
+}
+
+impl fmt::Debug for ZeroCopyWriteData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ZeroCopyWriteData")
+            .field("len", &self.len())
+            .finish()
+    }
+}
+
+/// Response from [`AsyncFilesystem::write_zero_copy`], made by
+/// [`ZeroCopyWriteData::write_to`] or [`ZeroCopyWriteData::copy_to_write`].
+#[derive(Debug)]
+pub struct ZeroCopyWriteResponse(ZeroCopyWritten);
+
+/// What a [`ZeroCopyWriteResponse`] does with the data
+enum ZeroCopyWritten {
+    To {
+        data: ZeroCopyWrite,
+        file: Box<dyn AsFd + Send>,
+        offset: u64,
+    },
+    Copied(ZeroCopyWrite),
+}
+
+impl fmt::Debug for ZeroCopyWritten {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::To { data, offset, .. } => f
+                .debug_struct("To")
+                .field("len", &data.len())
+                .field("offset", offset)
+                .finish_non_exhaustive(),
+            Self::Copied(data) => f.debug_tuple("Copied").field(&data.len()).finish(),
+        }
+    }
+}
+
+impl ZeroCopyWriteResponse {
+    /// Answers the write that `reply` is for with this response
+    fn reply(self, reply: ReplyWrite) {
+        match self.0 {
+            ZeroCopyWritten::To { data, file, offset } => data.write_to(file, offset, reply),
+            ZeroCopyWritten::Copied(data) => data.copy_to_write(reply),
+        }
     }
 }
 
@@ -1588,11 +1740,7 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
         self.spawn(async move {
             let read = inner.read(&context, ino, fh, offset, size, flags, lock_owner);
             match request.run(read).await {
-                Ok(response) => {
-                    // The kernel refuses a reply that holds more than it asked for
-                    let data = response.data();
-                    reply.data(&data[..data.len().min(size as usize)]);
-                }
+                Ok(response) => response.reply(reply, size),
                 Err(e) => reply.error(e),
             }
         });
@@ -1627,6 +1775,44 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
             );
             match request.run(write).await {
                 Ok(written) => reply.written(written),
+                Err(e) => reply.error(e),
+            }
+        });
+    }
+
+    fn zero_copy_writes(&self) -> bool {
+        self.inner.zero_copy_writes()
+    }
+
+    fn write_zero_copy(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
+        data: ZeroCopyWrite,
+        write_flags: WriteFlags,
+        flags: OpenFlags,
+        lock_owner: Option<LockOwner>,
+        reply: ReplyWrite,
+    ) {
+        let (context, request) = self.interruptible(req);
+        let data = ZeroCopyWriteData { data };
+        let inner = self.inner.clone();
+        self.spawn(async move {
+            let write = inner.write_zero_copy(
+                &context,
+                ino,
+                fh,
+                offset,
+                data,
+                write_flags,
+                flags,
+                lock_owner,
+            );
+            // `run` gives up the request first: `copy_to_write` passes it on to `write` again
+            match request.run(write).await {
+                Ok(response) => response.reply(reply),
                 Err(e) => reply.error(e),
             }
         });
@@ -2593,7 +2779,9 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
 
     /// Read `size` bytes at `offset` of an open file. [`Filesystem::read`] says what a
     /// shorter read means. The response takes the bytes from wherever the filesystem has
-    /// them: see [`ReadResponse::new`].
+    /// them: from memory, see [`ReadResponse::new`], or from a file, see
+    /// [`ReadResponse::from_file`], which the session's io_uring reads straight into the
+    /// reader's pages when the read is zero-copied.
     ///
     /// A response may hold more than `size` bytes. Only the first `size` of them are sent
     /// to the kernel, which refuses a longer reply.
@@ -2649,6 +2837,42 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
             );
             Err(Errno::ENOSYS)
         }
+    }
+
+    /// Whether files open for writing keep `FOPEN_IO_URING_ZERO_COPY`, so that their writes
+    /// arrive zero-copied at [`write_zero_copy`](Self::write_zero_copy).
+    /// [`Filesystem::zero_copy_writes`] says when that pays, and what returning false costs
+    /// the reads of files open for writing.
+    ///
+    /// Return true only with a `write_zero_copy` that answers with
+    /// [`ZeroCopyWriteData::write_to`]. The default is false.
+    fn zero_copy_writes(&self) -> bool {
+        false
+    }
+
+    /// Write data that the kernel handed over zero-copied, as [`Filesystem::write_zero_copy`]
+    /// describes: `data` cannot be read, and the response says where it goes. The other
+    /// arguments are those of [`write`](Self::write).
+    ///
+    /// Respond with [`ZeroCopyWriteData::write_to`] to have the session's ring write the
+    /// bytes to a file with no copy in userspace: the kernel is answered with the count once
+    /// the bytes are written. Only files opened while
+    /// [`zero_copy_writes`](Self::zero_copy_writes) is true get zero-copied writes.
+    ///
+    /// The default responds with [`ZeroCopyWriteData::copy_to_write`], which copies the bytes
+    /// into memory and calls [`write`](Self::write) with them.
+    fn write_zero_copy(
+        &self,
+        _context: &RequestContext,
+        _ino: INodeNo,
+        _file_handle: FileHandle,
+        _offset: u64,
+        data: ZeroCopyWriteData,
+        _write_flags: WriteFlags,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
+    ) -> impl Future<Output = Result<ZeroCopyWriteResponse>> + Send {
+        async move { Ok(data.copy_to_write()) }
     }
 
     /// Flush an open file, which the kernel asks for at each `close(2)` of a descriptor of
@@ -5543,6 +5767,73 @@ mod tests {
         // Less is left of the file than was asked for
         assert_eq!(read(11, 4096), (0, b"a file".to_vec()));
         assert_eq!(read(11, 0), (0, vec![]));
+    }
+
+    /// Its `read` answers from `CONTENT` in a file, offering more than was asked for
+    struct FromFile(Arc<File>);
+
+    impl AsyncFilesystem for FromFile {
+        async fn read(
+            &self,
+            _: &RequestContext,
+            _: INodeNo,
+            _: FileHandle,
+            offset: u64,
+            size: u32,
+            _: OpenFlags,
+            _: Option<LockOwner>,
+        ) -> Result<ReadResponse> {
+            Ok(ReadResponse::from_file(
+                Arc::clone(&self.0),
+                offset,
+                size.saturating_add(100),
+            ))
+        }
+    }
+
+    /// Over `/dev/fuse` a read answered from a file gets the file's bytes from the offset,
+    /// no more than were asked for, and `EINVAL` for a range no file can have
+    #[test]
+    fn a_read_from_a_file_is_answered_with_its_bytes() {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(CONTENT).unwrap();
+        let (se, mut kernel) = event_loop(FromFile(Arc::new(file)));
+        let mut read = |offset, size| {
+            // fuse_read_in is a handle, an offset, a size and flags, then a lock owner and
+            // more flags
+            let read_in = [0, offset, pair(size, 0), 0, 0];
+            dispatch(&se, raw_request(fuse_opcode::FUSE_READ, 2, &read_in));
+            reply(&mut kernel)
+        };
+
+        assert_eq!(read(11, 4), (0, b"a fi".to_vec()));
+        assert_eq!(read(0, 4096), (0, CONTENT.to_vec()));
+        assert_eq!(read(11, 0), (0, vec![]));
+        assert_eq!(read(4096, 10), (0, vec![]));
+        assert_eq!(read(i64::MAX as u64, 10), (libc::EINVAL, vec![]));
+    }
+
+    /// A read of two pages or more answered from a file, which `ReplyData::read_from` splices
+    /// over `/dev/fuse`, gets the same bytes: whole, from an unaligned offset, and cut short
+    /// at the end of the file
+    #[test]
+    fn a_large_read_from_a_file_is_answered_with_its_bytes() {
+        let content: Vec<u8> = (0..3 * 4096 + 5).map(|i: u32| (i % 251) as u8).collect();
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&content).unwrap();
+        let (se, mut kernel) = event_loop(FromFile(Arc::new(file)));
+        let mut read = |offset: u64, size| {
+            let read_in = [0, offset, pair(size, 0), 0, 0];
+            dispatch(&se, raw_request(fuse_opcode::FUSE_READ, 2, &read_in));
+            reply(&mut kernel)
+        };
+
+        assert_eq!(read(0, 3 * 4096), (0, content[..3 * 4096].to_vec()));
+        assert_eq!(
+            read(1, 2 * 4096 + 3),
+            (0, content[1..2 * 4096 + 4].to_vec())
+        );
+        assert_eq!(read(4097, 3 * 4096), (0, content[4097..].to_vec()));
     }
 
     /// A write, a flush and the two kinds of fsync reach their methods with what the kernel

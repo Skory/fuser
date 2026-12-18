@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::io;
 use std::io::ErrorKind;
+use std::time::Duration;
 
 use crate::SessionACL;
 
@@ -150,6 +151,13 @@ pub struct Config {
     ///
     /// [`Session::io_uring_mode`]: crate::Session::io_uring_mode
     pub io_uring_zero_copy: bool,
+    /// How long a ring waits with nothing to do before it gives its payload buffers' pages
+    /// back to the kernel (`MADV_DONTNEED`), so that an idle server does not keep the memory
+    /// of its last burst: up to queues x buffers x `max_write` bytes. The next requests fault
+    /// the pages in again, one minor fault per page they fill. Default 10 s; `None` keeps the
+    /// pages. Registered pools (`io_uring_register_bufpool`) and zero-copy queues are never
+    /// released, since their pages are pinned for the kernel.
+    pub io_uring_idle_release: Option<Duration>,
 }
 
 /// How a session exchanges requests with the kernel, from [`Session::io_uring_mode`].
@@ -185,6 +193,7 @@ impl Default for Config {
             io_uring_bufpool_buffers: None,
             io_uring_register_bufpool: false,
             io_uring_zero_copy: false,
+            io_uring_idle_release: Some(Duration::from_secs(10)),
         }
     }
 }

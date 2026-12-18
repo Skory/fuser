@@ -100,6 +100,10 @@ required-features = ["io-uring"]
 name = "extents"
 
 [[example]]
+name = "async_zc_passthrough"
+required-features = ["io-uring"]
+
+[[example]]
 name = "passthrough_fork"
 
 [package.metadata.docs.rs]
