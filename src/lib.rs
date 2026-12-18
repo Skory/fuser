@@ -1573,7 +1573,16 @@ pub trait Filesystem: Send + Sync + 'static {
         reply.error(Errno::ENOSYS);
     }
 
-    /// Copy the specified range from the source inode to the destination inode
+    /// Copy `len` bytes from one open file to another, for `copy_file_range(2)`.
+    ///
+    /// Reply with [`ReplyWrite::copied`], the number of bytes copied, which may be fewer than
+    /// `len`: the caller then asks again for the rest. A kernel with FUSE 7.45 or later may
+    /// ask for more than 4 GiB, and its reply holds the count in 64 bits. An older kernel's
+    /// reply holds 32 bits, and fuser cuts its `len` down to the most that fits. Report a
+    /// count of more than `u32::MAX` with `copied`, never cast down for [`ReplyWrite::written`].
+    ///
+    /// Answering `ENOSYS`, which is the default, is permanent: the kernel stops asking and
+    /// copies by reading from one file and writing to the other.
     fn copy_file_range(
         &self,
         _req: &Request,

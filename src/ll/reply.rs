@@ -173,6 +173,21 @@ impl ResponseStruct<abi::fuse_write_out> {
     }
 }
 
+impl ResponseStruct<abi::fuse_copy_file_range_out> {
+    pub(crate) fn new_copy(bytes_copied: u64) -> Self {
+        ResponseStruct(abi::fuse_copy_file_range_out { bytes_copied })
+    }
+}
+
+/// The reply struct a count of bytes written or copied goes back in
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteCount {
+    /// `fuse_write_out`, for `FUSE_WRITE` and `FUSE_COPY_FILE_RANGE`
+    U32,
+    /// `fuse_copy_file_range_out`, for `FUSE_COPY_FILE_RANGE_64`
+    U64,
+}
+
 impl ResponseStruct<abi::fuse_statfs_out> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_statfs(
@@ -814,6 +829,20 @@ mod test {
             0x00, 0x00, 0x22, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         ];
         let r = ResponseStruct::new_write(0x1122);
+        assert_eq!(
+            r.with_iovec(RequestId(0xdeadbeef), ioslice_to_vec),
+            expected
+        );
+    }
+
+    #[test]
+    fn reply_copy() {
+        // The count is 64 bits, as `struct fuse_copy_file_range_out` holds it
+        let expected = vec![
+            0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
+            0x00, 0x00, 0x44, 0x33, 0x22, 0x11, 0x05, 0x00, 0x00, 0x00,
+        ];
+        let r = ResponseStruct::new_copy(0x5_1122_3344);
         assert_eq!(
             r.with_iovec(RequestId(0xdeadbeef), ioslice_to_vec),
             expected

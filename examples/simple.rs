@@ -2693,7 +2693,7 @@ impl SimpleFS {
         dest_fh: FileHandle,
         dest_offset: u64,
         size: u64,
-    ) -> Result<u32, Errno> {
+    ) -> Result<u64, Errno> {
         debug!(
             "copy_file_range() called with src=({src_fh}, {src_inode}, {src_offset}) dest=({dest_fh}, {dest_inode}, {dest_offset}) size={size}"
         );
@@ -2707,59 +2707,35 @@ impl SimpleFS {
         // enforced: `generic_copy_file_checks` rejects an immutable destination each time
         self.get_inode(dest_inode)?.check_writable()?;
 
-        let src_path = self.content_path(src_inode);
-        match File::open(src_path) {
-            Ok(file) => {
-                let file_size = file.metadata().unwrap().len();
-                // Could underflow if file length is less than local_start
-                let read_size = min(size, file_size.saturating_sub(src_offset));
-
-                let mut data = vec![0; read_size as usize];
-                if let Err(error) = file.read_exact_at(&mut data, src_offset) {
-                    return Err(error.into());
-                }
-                // Copying reads the source, and Linux moves its atime accordingly
-                if let Ok(mut src_attrs) = self.get_inode(src_inode) {
-                    self.touch_atime(&mut src_attrs);
-                }
-
-                let dest_path = self.content_path(dest_inode);
-                match OpenOptions::new().write(true).open(dest_path) {
-                    Ok(mut file) => {
-                        if let Err(error) = file
-                            .seek(SeekFrom::Start(dest_offset))
-                            .and_then(|_| file.write_all(&data))
-                        {
-                            return Err(error.into());
-                        }
-
-                        let mut attrs = self.get_inode(dest_inode).unwrap();
-                        let now = time_now();
-                        attrs.last_metadata_changed = now;
-                        attrs.last_modified = now;
-                        let Ok(dest_offset_usize): Result<usize, _> = dest_offset.try_into() else {
-                            return Err(Errno::EFBIG);
-                        };
-                        let Some(end_offset) = data.len().checked_add(dest_offset_usize) else {
-                            return Err(Errno::EFBIG);
-                        };
-                        if end_offset > attrs.size as usize {
-                            attrs.size = end_offset as u64;
-                        }
-                        if self.killpriv_negotiated {
-                            clear_privileges_unprompted(&mut attrs, caller);
-                        }
-                        if let Err(error) = self.try_write_inode(&attrs) {
-                            return Err(error.into());
-                        }
-
-                        Ok(data.len() as u32)
-                    }
-                    _ => Err(Errno::EBADF),
-                }
-            }
-            _ => Err(Errno::ENOENT),
+        let Ok(mut src) = File::open(self.content_path(src_inode)) else {
+            return Err(Errno::ENOENT);
+        };
+        let Ok(mut dest) = OpenOptions::new()
+            .write(true)
+            .open(self.content_path(dest_inode))
+        else {
+            return Err(Errno::EBADF);
+        };
+        // Streamed, as a copy may be longer than memory. On Linux, std copies between the
+        // backing files with copy_file_range(2)
+        src.seek(SeekFrom::Start(src_offset))?;
+        dest.seek(SeekFrom::Start(dest_offset))?;
+        let copied = io::copy(&mut (&src).take(size), &mut dest)?;
+        // Copying reads the source, and Linux moves its atime accordingly
+        if let Ok(mut src_attrs) = self.get_inode(src_inode) {
+            self.touch_atime(&mut src_attrs);
         }
+
+        let mut attrs = self.get_inode(dest_inode)?;
+        let now = time_now();
+        attrs.last_metadata_changed = now;
+        attrs.last_modified = now;
+        attrs.size = attrs.size.max(dest_offset + copied);
+        if self.killpriv_negotiated {
+            clear_privileges_unprompted(&mut attrs, caller);
+        }
+        self.try_write_inode(&attrs)?;
+        Ok(copied)
     }
 }
 
@@ -2834,6 +2810,14 @@ fn reply_data(reply: ReplyData, result: Result<Vec<u8>, Errno>) {
 fn reply_written(reply: ReplyWrite, result: Result<u32, Errno>) {
     match result {
         Ok(written) => reply.written(written),
+        Err(error) => reply.error(error),
+    }
+}
+
+/// Replies to a `copy_file_range()` with the count, which may be more than 32 bits hold
+fn reply_copied(reply: ReplyWrite, result: Result<u64, Errno>) {
+    match result {
+        Ok(copied) => reply.copied(copied),
         Err(error) => reply.error(error),
     }
 }
@@ -3232,7 +3216,7 @@ impl Filesystem for SyncSimpleFS {
         _flags: fuser::CopyFileRangeFlags,
         reply: ReplyWrite,
     ) {
-        reply_written(
+        reply_copied(
             reply,
             self.0.copy_file_range(
                 &req.into(),
@@ -3763,7 +3747,6 @@ mod async_api {
                 offset_out,
                 len,
             )
-            .map(u64::from)
         }
 
         #[cfg(target_os = "linux")]

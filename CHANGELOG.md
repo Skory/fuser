@@ -34,6 +34,12 @@ Breaking changes:
   `InvalidInput`, instead of by `Session::run`
 
 New features:
+* `FUSE_COPY_FILE_RANGE_64` (FUSE 7.45) is served by `Filesystem::copy_file_range()` and
+  `AsyncFilesystem::copy_file_range()`, so a kernel that sends it can ask for more than 4 GiB in
+  one request and no longer gets `ENOSYS` first. `ReplyWrite::copied()` answers with a 64-bit
+  count; a filesystem whose `copy_file_range()` casts its count down for `ReplyWrite::written()`
+  switches to it, as `len` may now exceed `u32::MAX`. On a 32-bit reply a count too large for it
+  is answered with `EIO` instead of being cut short
 * Over `/dev/fuse` on Linux, `ReplyData::read_from()` of two pages or more splices the file
   through a per-thread pipe to the device, as libfuse does, so the kernel copies the data once
   instead of `pread` and `writev` copying it twice. Without `CAP_SYS_RESOURCE` the pipe grows
