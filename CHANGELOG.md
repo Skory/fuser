@@ -189,13 +189,24 @@ New features:
   thread, a method that blocks there until another request on the same thread is answered
   deadlocks, and `tokio::task::id()` panics there (the request is answered `EIO`) while
   `try_id()` returns `None`
+* With the `tokio` feature, `AsyncAdapter::resume_on(Resume::RingThread)` keeps a method that
+  waits on the io_uring ring thread that read its request: the ring thread polls it again when
+  it is woken, in the runtime's context, instead of handing it to a runtime thread whose reply
+  then wakes the ring. A method woken at once answers as fast as a sync one (13.8 times as
+  fast as with `Resume::Runtime` for 128 KiB reads on a nested-KVM host), and one that waits
+  for `spawn_blocking` is 1.14-1.42 times as fast. A method that waits for a task of the
+  runtime gains nothing. The whole method then runs on the ring thread, so long work after an
+  `.await` holds up that ring's other requests, and the method is never in a runtime task.
+  The default stays `Resume::Runtime`
 * The `zc_passthrough` and `async_zc_passthrough` examples take `--direct-io`, which answers
   `O_DIRECT` opens with `FOPEN_DIRECT_IO | FOPEN_PARALLEL_DIRECT_WRITES`. Without it the kernel
   sends one `O_DIRECT` write to a file at a time, so several writers of one file run no faster
   than one
-* `async_zc_passthrough` takes `--yield-once`, which makes reads and writes wait once before they
-  answer, as a filesystem whose data arrives later does, and `--runtime-workers N`, which runs it
-  on a runtime of the program's own through `AsyncAdapter::with_runtime`
+* `async_zc_passthrough` takes `--wait`, which makes reads and writes wait before they answer, as
+  a filesystem whose data arrives later does: for a wake that comes at once (`yield`), a tokio
+  timer of `--wait-us` (`sleep`), a job on tokio's blocking pool (`blocking`) or an answer from a
+  task of the runtime (`task`). It also takes `--runtime-workers N`, which runs it on a runtime of
+  the program's own through `AsyncAdapter::with_runtime`
 
 Bug fixes:
 * Export the argument type of `Filesystem::batch_forget()`, so that it can be implemented outside

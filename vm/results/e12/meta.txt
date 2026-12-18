@@ -1,0 +1,5 @@
+commit: 5b0a8f5 (E12), baseline async_zc_passthrough-e11 = d4e7397 + 0b9db05's bench diff, -e10 = d843002
+image: fuser-uring-vm-e12, kernel v7.3.9 guest, 4 vCPUs, 5 GiB, CPUSET 8-15 of beast (48 CPUs, GCP, nested KVM)
+host: 7.0.0-1021-gcp; run 2026-12-18 08:14-09:29 UTC, peak load1 53, host other-CPU median 0%, p90 18%
+disk: vm/out/e12-disk.img (3 GiB sparse, virtio-blk cache=none), ext4, 1 GiB file, warm
+order: one guest ran smoke (1 rep), main (7 reps), recheck (7 reps), vm/guest/test.sh (vm/out/e12-all.sh)
