@@ -12,7 +12,7 @@ async fn write_lines<'a>(
     path: impl AsRef<Path>,
     lines: impl Iterator<Item = &'a str>,
 ) -> anyhow::Result<()> {
-    let content: String = lines.map(|line| format!("{line}\n")).collect();
+    let content: String = lines.flat_map(|line| [line, "\n"]).collect();
     let path = path.as_ref();
     fs::write(path, content)
         .await

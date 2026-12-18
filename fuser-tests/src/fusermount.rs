@@ -3,7 +3,8 @@ use std::fmt;
 /// Override path to `fusermount` for running tests.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Fusermount {
-    Fusermount,
+    /// libfuse 2's `fusermount`.
+    Fusermount2,
     Fusermount3,
     /// `/bin/false`.
     False,
@@ -14,7 +15,7 @@ impl Fusermount {
 
     pub(crate) fn as_path(&self) -> &'static str {
         match self {
-            Fusermount::Fusermount => "fusermount",
+            Fusermount::Fusermount2 => "fusermount",
             Fusermount::Fusermount3 => "fusermount3",
             Fusermount::False => "/bin/false",
         }

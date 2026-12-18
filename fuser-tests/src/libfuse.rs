@@ -20,7 +20,7 @@ impl Libfuse {
 
     pub(crate) fn fusermount(&self) -> Fusermount {
         match self {
-            Libfuse::Libfuse2 => Fusermount::Fusermount,
+            Libfuse::Libfuse2 => Fusermount::Fusermount2,
             Libfuse::Libfuse3 => Fusermount::Fusermount3,
         }
     }
