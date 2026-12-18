@@ -1053,7 +1053,7 @@ load per repetition, mean (max) over its runs: guest busy % and steal % of all v
    4       222     30.5 (99.4)      0.4 (26.4)     2.8 (4.0)     3.0 (3.7)     15.9 (98.5)      5.1 (87.6)
    5       224     30.6 (99.8)       0.0 (0.6)     3.0 (5.0)     2.5 (3.4)     14.1 (39.7)      3.7 (15.1)
 
-/home/skory/work/fuser-uring/fuser-e6/vm/host-load.sh: line 44: BEGIN {
+<checkout>/vm/host-load.sh: line 44: BEGIN {
     if (dt <= 0 || dms <= 0) exit
     b = 100 * db / dt; c = 100 * du / (dms * 1000 * n); o = b - c; if (o < 0) o = 0
     printf "%d\t%s\t%.1f\t%.1f\n", ms, l, b, o

@@ -1,0 +1,39 @@
+@entered[280]: 95925781856
+@entered[278]: 95926192581
+@entered[281]: 95926275846
+@entered[279]: 95926372271
+@left[280]: 95925778020
+@left[278]: 95925986863
+@left[281]: 95926271049
+@left[279]: 95926370439
+@nr[278]: 0
+@nr[281]: 0
+@nr[280]: 0
+@nr[279]: 0
+@out_at[280]: 95925787364
+@out_at[278]: 95926200413
+@out_at[281]: 95926284680
+@out_at[279]: 95926378170
+@sys_n[server, 72]: 4
+@sys_n[server, 20]: 15
+@sys_n[server, 1]: 1024
+@sys_n[server, 0]: 1035
+@sys_n[server, 275]: 2048
+@sys_ns[server, 72]: 54572
+@sys_ns[server, 20]: 765540
+@sys_ns[server, 1]: 2579458
+@sys_ns[server, 275]: 147771300
+@sys_ns[server, 0]: 2881285802
+@sys_off_ns[server, 275]: 0
+@sys_off_ns[server, 72]: 0
+@sys_off_ns[server, 20]: 0
+@sys_off_ns[server, 1]: 0
+@sys_off_ns[server, 0]: 2857063077
+@user_ns[server]: 15615793
+@wakeups[fio, 2]: 1
+@wakeups[fio, 0]: 2
+@wakeups[fio, 1]: 3
+@wakeups[swapper/3, 3]: 14
+@wakeups[swapper/2, 2]: 66
+@wakeups[swapper/0, 0]: 456
+@wakeups[swapper/1, 1]: 491

@@ -31,11 +31,13 @@ while [ -r "$cg" ]; do
   pbusy=$busy ptotal=$total pusage=$usage pms=$ms
   sleep 1
   sample 2>/dev/null || break
+  # The cgroup can go away between the loop's test and the sample
+  [ -n "$usage" ] || break
   read -r load1 _ < /proc/loadavg
   awk -v ms="$ms" -v l="$load1" -v db=$((busy - pbusy)) -v dt=$((total - ptotal)) \
       -v du=$((usage - pusage)) -v dms=$((ms - pms)) -v n="$ncpu" 'BEGIN {
     if (dt <= 0 || dms <= 0) exit
     b = 100 * db / dt; c = 100 * du / (dms * 1000 * n); o = b - c; if (o < 0) o = 0
     printf "%d\t%s\t%.1f\t%.1f\n", ms, l, b, o
-  }' >> "$out"
+  }' >> "$out" 2>/dev/null || break
 done

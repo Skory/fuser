@@ -1,0 +1,33 @@
+
+workload (rate)                                /dev/fuse           libfuse /dev/fuse               /dev/fuse (B)
+read 128k direct x1                   797 (605-869) MB/s          671 (597-785) MB/s          712 (654-816) MB/s
+read 1M direct x1                  3121 (2228-4689) MB/s       3186 (2658-3603) MB/s       2061 (1811-2581) MB/s
+read 1M direct x4               14913 (12937-19523) MB/s    12783 (10846-13766) MB/s     13094 (9337-18199) MB/s
+median (min-max) of 5 runs
+
+workload (server CPU)                          /dev/fuse           libfuse /dev/fuse               /dev/fuse (B)
+read 128k direct x1            0.720 (0.660-0.820) s/GiB   1.010 (0.840-1.130) s/GiB   0.730 (0.670-0.830) s/GiB
+read 1M direct x1              0.220 (0.140-0.260) s/GiB   0.200 (0.200-0.250) s/GiB   0.330 (0.280-0.380) s/GiB
+read 1M direct x4              0.150 (0.130-0.190) s/GiB   0.180 (0.170-0.200) s/GiB   0.220 (0.180-0.250) s/GiB
+median (min-max) of 5 runs
+
+workload (server RSS after)                    /dev/fuse           libfuse /dev/fuse               /dev/fuse (B)
+read 128k direct x1                    2.5 (2.5-2.5) MiB           1.0 (1.0-1.0) MiB           6.3 (2.8-6.3) MiB
+read 1M direct x1                      2.5 (2.5-2.5) MiB           1.0 (1.0-1.0) MiB           6.3 (6.3-6.3) MiB
+read 1M direct x4                      2.5 (2.5-2.5) MiB           1.0 (1.0-1.0) MiB           6.3 (6.3-6.3) MiB
+median (min-max) of 5 runs
+
+workload (server anon RSS after)                   /dev/fuse           libfuse /dev/fuse               /dev/fuse (B)
+read 128k direct x1                    0.9 (0.9-0.9) MiB           0.4 (0.4-0.4) MiB           4.9 (1.4-4.9) MiB
+read 1M direct x1                      0.9 (0.9-0.9) MiB           0.4 (0.4-0.4) MiB           4.9 (4.9-4.9) MiB
+read 1M direct x4                      0.9 (0.9-0.9) MiB           0.4 (0.4-0.4) MiB           4.9 (4.9-4.9) MiB
+median (min-max) of 5 runs
+
+load per repetition, mean (max) over its runs: guest busy % and steal % of all vCPUs during each run, guest load1 at each run's start; host busy % of all CPUs and 'other', host busy minus this VM's container
+ rep   seconds      guest busy     guest steal   guest load1    host load1       host busy      host other
+   1        16     15.1 (21.3)       0.6 (2.4)     0.4 (0.4)     8.2 (8.2)     11.3 (12.7)       8.2 (8.4)
+   2        15     15.2 (19.5)       1.2 (3.3)     0.5 (0.6)     8.0 (8.2)     11.2 (12.3)       8.2 (8.4)
+   3        13     15.1 (18.8)       0.9 (3.5)     0.7 (0.8)     7.9 (8.0)     11.7 (14.8)       8.3 (8.8)
+   4        14     14.8 (23.5)       0.2 (0.5)     0.8 (1.0)     7.9 (7.9)     11.5 (14.7)      8.3 (11.7)
+   5        15     14.6 (21.6)       0.4 (0.9)     1.1 (1.1)     7.8 (7.9)     13.3 (20.9)     10.1 (18.3)
+

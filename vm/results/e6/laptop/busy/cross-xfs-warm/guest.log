@@ -1,0 +1,295 @@
+kernel=7.3.9-070309-generic cpus=4 possible=0-3
+enable_uring=Y io_uring_disabled=0
+uid=0 memlock=8192 mem=5028508 kB
+disk O_DIRECT 1M sequential read x1: 1115 MB/s
+disk O_DIRECT 1M sequential read x4: 10068 MB/s
+backing: xfs on /dev/vda (3072 MiB, scheduler [none] mq-deadline ), /dev/vda /tmp/bench-disk xfs rw,relatime,inode64,logbufs=8,logbsize=32k,noquota 0 0
+guest clock minus last host sample: -52 ms (sampled at 1 Hz)
+note: unpinned; on multi-socket hosts the scheduler spreads client and filesystem over the nodes, which makes the numbers noisy and can reverse the ordering. Pin both, e.g. --client-cpus 8-15 --server-cpus 16-31 on one node
+mounting io_uring
+Waiting for mount...
+Running: mount
+Running: mount
+mounting io_uring zc
+Waiting for mount...
+Running: mount
+Running: mount
+rep 1/5 read 4k direct x1            io_uring                 743 MB/s
+rep 1/5 read 4k direct x1            io_uring zc              755 MB/s
+rep 1/5 read 8k direct x1            io_uring zc             1552 MB/s
+rep 1/5 read 8k direct x1            io_uring                1453 MB/s
+rep 1/5 read 16k direct x1           io_uring                2294 MB/s
+rep 1/5 read 16k direct x1           io_uring zc             2468 MB/s
+rep 1/5 read 32k direct x1           io_uring zc             4162 MB/s
+rep 1/5 read 32k direct x1           io_uring                3665 MB/s
+rep 1/5 read 64k direct x1           io_uring                5089 MB/s
+rep 1/5 read 64k direct x1           io_uring zc             6753 MB/s
+rep 1/5 read 128k direct x1          io_uring zc             9177 MB/s
+rep 1/5 read 128k direct x1          io_uring                5999 MB/s
+rep 1/5 read 256k direct x1          io_uring                6391 MB/s
+rep 1/5 read 256k direct x1          io_uring zc            10425 MB/s
+rep 1/5 read 512k direct x1          io_uring zc            10957 MB/s
+rep 1/5 read 512k direct x1          io_uring                5999 MB/s
+rep 1/5 read 1M direct x1            io_uring                5804 MB/s
+rep 1/5 read 1M direct x1            io_uring zc            10226 MB/s
+rep 1/5 write 4k direct x1           io_uring zc              654 MB/s
+rep 1/5 write 4k direct x1           io_uring                 732 MB/s
+rep 1/5 write 8k direct x1           io_uring                1271 MB/s
+rep 1/5 write 8k direct x1           io_uring zc             1237 MB/s
+rep 1/5 write 16k direct x1          io_uring zc             2139 MB/s
+rep 1/5 write 16k direct x1          io_uring                2182 MB/s
+rep 1/5 write 32k direct x1          io_uring                3409 MB/s
+rep 1/5 write 32k direct x1          io_uring zc             3324 MB/s
+rep 1/5 write 64k direct x1          io_uring zc             4550 MB/s
+rep 1/5 write 64k direct x1          io_uring                3876 MB/s
+rep 1/5 write 128k direct x1         io_uring                5162 MB/s
+rep 1/5 write 128k direct x1         io_uring zc             5651 MB/s
+rep 1/5 write 256k direct x1         io_uring zc             6243 MB/s
+rep 1/5 write 256k direct x1         io_uring                4278 MB/s
+rep 1/5 write 512k direct x1         io_uring                3274 MB/s
+rep 1/5 write 512k direct x1         io_uring zc             5263 MB/s
+rep 1/5 write 1M direct x1           io_uring zc             5563 MB/s
+rep 1/5 write 1M direct x1           io_uring                4668 MB/s
+rep 2/5 read 4k direct x1            io_uring zc              206 MB/s
+rep 2/5 read 4k direct x1            io_uring                 249 MB/s
+rep 2/5 read 8k direct x1            io_uring                 490 MB/s
+rep 2/5 read 8k direct x1            io_uring zc              493 MB/s
+rep 2/5 read 16k direct x1           io_uring zc              785 MB/s
+rep 2/5 read 16k direct x1           io_uring                 751 MB/s
+rep 2/5 read 32k direct x1           io_uring                1123 MB/s
+rep 2/5 read 32k direct x1           io_uring zc             1400 MB/s
+rep 2/5 read 64k direct x1           io_uring zc             2135 MB/s
+rep 2/5 read 64k direct x1           io_uring                1607 MB/s
+rep 2/5 read 128k direct x1          io_uring                2491 MB/s
+rep 2/5 read 128k direct x1          io_uring zc             3042 MB/s
+rep 2/5 read 256k direct x1          io_uring zc             4608 MB/s
+rep 2/5 read 256k direct x1          io_uring                2544 MB/s
+rep 2/5 read 512k direct x1          io_uring                2910 MB/s
+rep 2/5 read 512k direct x1          io_uring zc             7615 MB/s
+rep 2/5 read 1M direct x1            io_uring zc             8197 MB/s
+rep 2/5 read 1M direct x1            io_uring                3876 MB/s
+rep 2/5 write 4k direct x1           io_uring                 516 MB/s
+rep 2/5 write 4k direct x1           io_uring zc              413 MB/s
+rep 2/5 write 8k direct x1           io_uring zc              533 MB/s
+rep 2/5 write 8k direct x1           io_uring                 521 MB/s
+rep 2/5 write 16k direct x1          io_uring                1042 MB/s
+rep 2/5 write 16k direct x1          io_uring zc              722 MB/s
+rep 2/5 write 32k direct x1          io_uring zc              916 MB/s
+rep 2/5 write 32k direct x1          io_uring                1208 MB/s
+rep 2/5 write 64k direct x1          io_uring                1959 MB/s
+rep 2/5 write 64k direct x1          io_uring zc             2350 MB/s
+rep 2/5 write 128k direct x1         io_uring zc             2934 MB/s
+rep 2/5 write 128k direct x1         io_uring                2365 MB/s
+rep 2/5 write 256k direct x1         io_uring                2376 MB/s
+rep 2/5 write 256k direct x1         io_uring zc             2678 MB/s
+rep 2/5 write 512k direct x1         io_uring zc             3103 MB/s
+rep 2/5 write 512k direct x1         io_uring                2606 MB/s
+rep 2/5 write 1M direct x1           io_uring                4330 MB/s
+rep 2/5 write 1M direct x1           io_uring zc             5681 MB/s
+rep 3/5 read 4k direct x1            io_uring                 386 MB/s
+rep 3/5 read 4k direct x1            io_uring zc              236 MB/s
+rep 3/5 read 8k direct x1            io_uring zc              590 MB/s
+rep 3/5 read 8k direct x1            io_uring                 438 MB/s
+rep 3/5 read 16k direct x1           io_uring                 904 MB/s
+rep 3/5 read 16k direct x1           io_uring zc             1093 MB/s
+rep 3/5 read 32k direct x1           io_uring zc             1473 MB/s
+rep 3/5 read 32k direct x1           io_uring                1250 MB/s
+rep 3/5 read 64k direct x1           io_uring                1598 MB/s
+rep 3/5 read 64k direct x1           io_uring zc             2270 MB/s
+rep 3/5 read 128k direct x1          io_uring zc             2732 MB/s
+rep 3/5 read 128k direct x1          io_uring                2187 MB/s
+rep 3/5 read 256k direct x1          io_uring                1985 MB/s
+rep 3/5 read 256k direct x1          io_uring zc             4347 MB/s
+rep 3/5 read 512k direct x1          io_uring zc             4628 MB/s
+rep 3/5 read 512k direct x1          io_uring                2606 MB/s
+rep 3/5 read 1M direct x1            io_uring                2370 MB/s
+rep 3/5 read 1M direct x1            io_uring zc             4925 MB/s
+rep 3/5 write 4k direct x1           io_uring zc              196 MB/s
+rep 3/5 write 4k direct x1           io_uring                 236 MB/s
+rep 3/5 write 8k direct x1           io_uring                 403 MB/s
+rep 3/5 write 8k direct x1           io_uring zc              228 MB/s
+rep 3/5 write 16k direct x1          io_uring zc              496 MB/s
+rep 3/5 write 16k direct x1          io_uring                 612 MB/s
+rep 3/5 write 32k direct x1          io_uring                1851 MB/s
+rep 3/5 write 32k direct x1          io_uring zc             2600 MB/s
+rep 3/5 write 64k direct x1          io_uring zc             3808 MB/s
+rep 3/5 write 64k direct x1          io_uring                2886 MB/s
+rep 3/5 write 128k direct x1         io_uring                2457 MB/s
+rep 3/5 write 128k direct x1         io_uring zc             2538 MB/s
+rep 3/5 write 256k direct x1         io_uring zc             2746 MB/s
+rep 3/5 write 256k direct x1         io_uring                2684 MB/s
+rep 3/5 write 512k direct x1         io_uring                3715 MB/s
+rep 3/5 write 512k direct x1         io_uring zc             4365 MB/s
+rep 3/5 write 1M direct x1           io_uring zc             3149 MB/s
+rep 3/5 write 1M direct x1           io_uring                2632 MB/s
+rep 4/5 read 4k direct x1            io_uring zc              268 MB/s
+rep 4/5 read 4k direct x1            io_uring                 335 MB/s
+rep 4/5 read 8k direct x1            io_uring                1002 MB/s
+rep 4/5 read 8k direct x1            io_uring zc              967 MB/s
+rep 4/5 read 16k direct x1           io_uring zc             1238 MB/s
+rep 4/5 read 16k direct x1           io_uring                1075 MB/s
+rep 4/5 read 32k direct x1           io_uring                1667 MB/s
+rep 4/5 read 32k direct x1           io_uring zc             2246 MB/s
+rep 4/5 read 64k direct x1           io_uring zc             4437 MB/s
+rep 4/5 read 64k direct x1           io_uring                3464 MB/s
+rep 4/5 read 128k direct x1          io_uring                2999 MB/s
+rep 4/5 read 128k direct x1          io_uring zc             3186 MB/s
+rep 4/5 read 256k direct x1          io_uring zc             3677 MB/s
+rep 4/5 read 256k direct x1          io_uring                2678 MB/s
+rep 4/5 read 512k direct x1          io_uring                1851 MB/s
+rep 4/5 read 512k direct x1          io_uring zc             5017 MB/s
+rep 4/5 read 1M direct x1            io_uring zc             3420 MB/s
+rep 4/5 read 1M direct x1            io_uring                1790 MB/s
+rep 4/5 write 4k direct x1           io_uring                 407 MB/s
+rep 4/5 write 4k direct x1           io_uring zc              356 MB/s
+rep 4/5 write 8k direct x1           io_uring zc              680 MB/s
+rep 4/5 write 8k direct x1           io_uring                 872 MB/s
+rep 4/5 write 16k direct x1          io_uring                1309 MB/s
+rep 4/5 write 16k direct x1          io_uring zc             1375 MB/s
+rep 4/5 write 32k direct x1          io_uring zc             2544 MB/s
+rep 4/5 write 32k direct x1          io_uring                2275 MB/s
+rep 4/5 write 64k direct x1          io_uring                3520 MB/s
+rep 4/5 write 64k direct x1          io_uring zc             3992 MB/s
+rep 4/5 write 128k direct x1         io_uring zc             5563 MB/s
+rep 4/5 write 128k direct x1         io_uring                4668 MB/s
+rep 4/5 write 256k direct x1         io_uring                4948 MB/s
+rep 4/5 write 256k direct x1         io_uring zc             4067 MB/s
+rep 4/5 write 512k direct x1         io_uring zc             3977 MB/s
+rep 4/5 write 512k direct x1         io_uring                3186 MB/s
+rep 4/5 write 1M direct x1           io_uring                3025 MB/s
+rep 4/5 write 1M direct x1           io_uring zc             5396 MB/s
+rep 5/5 read 4k direct x1            io_uring                 506 MB/s
+rep 5/5 read 4k direct x1            io_uring zc              405 MB/s
+rep 5/5 read 8k direct x1            io_uring zc              667 MB/s
+rep 5/5 read 8k direct x1            io_uring                 450 MB/s
+rep 5/5 read 16k direct x1           io_uring                 719 MB/s
+rep 5/5 read 16k direct x1           io_uring zc              756 MB/s
+rep 5/5 read 32k direct x1           io_uring zc             1707 MB/s
+rep 5/5 read 32k direct x1           io_uring                1097 MB/s
+rep 5/5 read 64k direct x1           io_uring                1981 MB/s
+rep 5/5 read 64k direct x1           io_uring zc             2275 MB/s
+rep 5/5 read 128k direct x1          io_uring zc             4793 MB/s
+rep 5/5 read 128k direct x1          io_uring                2386 MB/s
+rep 5/5 read 256k direct x1          io_uring                2767 MB/s
+rep 5/5 read 256k direct x1          io_uring zc             4881 MB/s
+rep 5/5 read 512k direct x1          io_uring zc             5423 MB/s
+rep 5/5 read 512k direct x1          io_uring                3158 MB/s
+rep 5/5 read 1M direct x1            io_uring                2863 MB/s
+rep 5/5 read 1M direct x1            io_uring zc             7354 MB/s
+rep 5/5 write 4k direct x1           io_uring zc              442 MB/s
+rep 5/5 write 4k direct x1           io_uring                 586 MB/s
+rep 5/5 write 8k direct x1           io_uring                1136 MB/s
+rep 5/5 write 8k direct x1           io_uring zc             1147 MB/s
+rep 5/5 write 16k direct x1          io_uring zc             2057 MB/s
+rep 5/5 write 16k direct x1          io_uring                2156 MB/s
+rep 5/5 write 32k direct x1          io_uring                3453 MB/s
+rep 5/5 write 32k direct x1          io_uring zc             3591 MB/s
+rep 5/5 write 64k direct x1          io_uring zc             5065 MB/s
+rep 5/5 write 64k direct x1          io_uring                4815 MB/s
+rep 5/5 write 128k direct x1         io_uring                6243 MB/s
+rep 5/5 write 128k direct x1         io_uring zc             6508 MB/s
+rep 5/5 write 256k direct x1         io_uring zc             7725 MB/s
+rep 5/5 write 256k direct x1         io_uring                6547 MB/s
+rep 5/5 write 512k direct x1         io_uring                6391 MB/s
+rep 5/5 write 512k direct x1         io_uring zc             7354 MB/s
+rep 5/5 write 1M direct x1           io_uring zc             7304 MB/s
+rep 5/5 write 1M direct x1           io_uring                5999 MB/s
+Running: mount
+Running: umount /tmp/.tmpfYClmP
+Running: mount
+Running: mount
+Running: umount /tmp/.tmpgA6DnT
+Running: mount
+
+workload (rate)                                 io_uring                 io_uring zc
+read 4k direct x1                     386 (249-743) MB/s          268 (206-755) MB/s
+read 8k direct x1                    490 (438-1453) MB/s         667 (493-1552) MB/s
+read 16k direct x1                   904 (719-2294) MB/s        1093 (756-2468) MB/s
+read 32k direct x1                 1250 (1097-3665) MB/s       1707 (1400-4162) MB/s
+read 64k direct x1                 1981 (1598-5089) MB/s       2275 (2135-6753) MB/s
+read 128k direct x1                2491 (2187-5999) MB/s       3186 (2732-9177) MB/s
+read 256k direct x1                2678 (1985-6391) MB/s      4608 (3677-10425) MB/s
+read 512k direct x1                2910 (1851-5999) MB/s      5423 (4628-10957) MB/s
+read 1M direct x1                  2863 (1790-5804) MB/s      7354 (3420-10226) MB/s
+write 4k direct x1                    516 (236-732) MB/s          413 (196-654) MB/s
+write 8k direct x1                   872 (403-1271) MB/s         680 (228-1237) MB/s
+write 16k direct x1                 1309 (612-2182) MB/s        1375 (496-2139) MB/s
+write 32k direct x1                2275 (1208-3453) MB/s        2600 (916-3591) MB/s
+write 64k direct x1                3520 (1959-4815) MB/s       3992 (2350-5065) MB/s
+write 128k direct x1               4668 (2365-6243) MB/s       5563 (2538-6508) MB/s
+write 256k direct x1               4278 (2376-6547) MB/s       4067 (2678-7725) MB/s
+write 512k direct x1               3274 (2606-6391) MB/s       4365 (3103-7354) MB/s
+write 1M direct x1                 4330 (2632-5999) MB/s       5563 (3149-7304) MB/s
+median (min-max) of 5 runs
+
+workload (server CPU)                           io_uring                 io_uring zc
+read 4k direct x1              1.580 (0.830-2.410) s/GiB   2.320 (0.840-3.000) s/GiB
+read 8k direct x1              1.270 (0.450-1.400) s/GiB   0.950 (0.430-1.290) s/GiB
+read 16k direct x1             0.750 (0.310-0.910) s/GiB   0.600 (0.260-0.840) s/GiB
+read 32k direct x1             0.570 (0.200-0.640) s/GiB   0.400 (0.170-0.460) s/GiB
+read 64k direct x1             0.400 (0.160-0.490) s/GiB   0.300 (0.120-0.320) s/GiB
+read 128k direct x1            0.340 (0.150-0.390) s/GiB   0.220 (0.080-0.260) s/GiB
+read 256k direct x1            0.330 (0.140-0.430) s/GiB   0.160 (0.080-0.200) s/GiB
+read 512k direct x1            0.300 (0.160-0.490) s/GiB   0.150 (0.080-0.170) s/GiB
+read 1M direct x1              0.340 (0.170-0.520) s/GiB   0.110 (0.080-0.240) s/GiB
+write 4k direct x1             1.240 (0.890-2.650) s/GiB   1.560 (1.020-3.270) s/GiB
+write 8k direct x1             0.740 (0.540-1.650) s/GiB   0.980 (0.550-3.200) s/GiB
+write 16k direct x1            0.530 (0.330-1.100) s/GiB   0.500 (0.340-1.320) s/GiB
+write 32k direct x1            0.330 (0.230-0.600) s/GiB   0.280 (0.210-0.740) s/GiB
+write 64k direct x1            0.230 (0.170-0.390) s/GiB   0.190 (0.150-0.300) s/GiB
+write 128k direct x1           0.190 (0.130-0.360) s/GiB   0.140 (0.130-0.280) s/GiB
+write 256k direct x1           0.200 (0.140-0.350) s/GiB   0.190 (0.110-0.280) s/GiB
+write 512k direct x1           0.260 (0.140-0.340) s/GiB   0.170 (0.110-0.250) s/GiB
+write 1M direct x1             0.200 (0.150-0.340) s/GiB   0.140 (0.110-0.240) s/GiB
+median (min-max) of 5 runs
+
+workload (server RSS after)                     io_uring                 io_uring zc
+read 4k direct x1                      5.4 (1.9-5.9) MiB           2.3 (2.3-2.3) MiB
+read 8k direct x1                      5.4 (1.9-5.9) MiB           2.3 (2.3-2.3) MiB
+read 16k direct x1                     5.4 (1.9-5.9) MiB           2.3 (2.3-2.3) MiB
+read 32k direct x1                     5.4 (2.0-5.9) MiB           2.3 (2.3-2.3) MiB
+read 64k direct x1                     5.4 (2.0-5.9) MiB           2.3 (2.3-2.3) MiB
+read 128k direct x1                    5.4 (2.2-5.9) MiB           2.3 (2.3-2.3) MiB
+read 256k direct x1                    5.4 (2.4-5.9) MiB           2.3 (2.3-2.3) MiB
+read 512k direct x1                    5.4 (3.0-5.9) MiB           2.3 (2.3-2.3) MiB
+read 1M direct x1                      5.9 (3.5-5.9) MiB           2.3 (2.3-2.3) MiB
+write 4k direct x1                     5.9 (3.6-5.9) MiB           2.3 (2.3-2.3) MiB
+write 8k direct x1                     5.9 (3.6-5.9) MiB           2.3 (2.3-2.3) MiB
+write 16k direct x1                    5.9 (3.6-5.9) MiB           2.3 (2.3-2.3) MiB
+write 32k direct x1                    5.9 (3.6-5.9) MiB           2.3 (2.3-2.3) MiB
+write 64k direct x1                    5.9 (3.6-5.9) MiB           2.3 (2.3-2.3) MiB
+write 128k direct x1                   5.9 (3.6-5.9) MiB           2.3 (2.3-2.3) MiB
+write 256k direct x1                   5.9 (3.6-5.9) MiB           2.3 (2.3-2.3) MiB
+write 512k direct x1                   5.9 (3.6-5.9) MiB           2.3 (2.3-2.3) MiB
+write 1M direct x1                     5.9 (3.6-5.9) MiB           2.3 (2.3-2.3) MiB
+median (min-max) of 5 runs
+
+workload (server anon RSS after)                    io_uring                 io_uring zc
+read 4k direct x1                      4.0 (0.6-4.5) MiB           0.6 (0.5-0.6) MiB
+read 8k direct x1                      4.0 (0.6-4.5) MiB           0.6 (0.5-0.6) MiB
+read 16k direct x1                     4.0 (0.6-4.5) MiB           0.6 (0.5-0.6) MiB
+read 32k direct x1                     4.0 (0.6-4.5) MiB           0.6 (0.5-0.6) MiB
+read 64k direct x1                     4.0 (0.7-4.5) MiB           0.6 (0.5-0.6) MiB
+read 128k direct x1                    4.0 (0.9-4.5) MiB           0.6 (0.5-0.6) MiB
+read 256k direct x1                    4.0 (1.0-4.5) MiB           0.6 (0.5-0.6) MiB
+read 512k direct x1                    4.0 (1.7-4.5) MiB           0.6 (0.6-0.6) MiB
+read 1M direct x1                      4.5 (2.2-4.5) MiB           0.6 (0.6-0.6) MiB
+write 4k direct x1                     4.5 (2.2-4.5) MiB           0.6 (0.6-0.6) MiB
+write 8k direct x1                     4.5 (2.2-4.5) MiB           0.6 (0.6-0.6) MiB
+write 16k direct x1                    4.5 (2.2-4.5) MiB           0.6 (0.6-0.6) MiB
+write 32k direct x1                    4.5 (2.2-4.5) MiB           0.6 (0.6-0.6) MiB
+write 64k direct x1                    4.5 (2.2-4.5) MiB           0.6 (0.6-0.6) MiB
+write 128k direct x1                   4.5 (2.2-4.5) MiB           0.6 (0.6-0.6) MiB
+write 256k direct x1                   4.5 (2.2-4.5) MiB           0.6 (0.6-0.6) MiB
+write 512k direct x1                   4.5 (2.2-4.5) MiB           0.6 (0.6-0.6) MiB
+write 1M direct x1                     4.5 (2.2-4.5) MiB           0.6 (0.6-0.6) MiB
+median (min-max) of 5 runs
+
+load per repetition, mean (max) over its runs: guest busy % and steal % of all vCPUs during each run, guest load1 at each run's start; host busy % of all CPUs and 'other', host busy minus this VM's container
+ rep   seconds      guest busy     guest steal   guest load1    host load1       host busy      host other
+   1        30     14.7 (21.0)       0.0 (0.7)     0.9 (0.9)   12.7 (16.3)      9.1 (20.1)      3.8 (13.6)
+   2        56     17.3 (22.0)       0.2 (2.3)     1.3 (1.4)    9.3 (10.5)     43.3 (60.1)     36.7 (53.9)
+   3        64     17.6 (23.0)       0.4 (6.2)     1.4 (1.6)    8.8 (10.0)     45.7 (79.1)     39.1 (72.7)
+   4        45     17.1 (22.9)       0.1 (0.3)     1.3 (1.5)     8.1 (9.4)     29.0 (65.7)     22.8 (58.9)
+   5        42     15.7 (22.9)       0.0 (0.3)     1.4 (1.4)     5.7 (6.5)     21.6 (49.6)     15.7 (42.1)
+

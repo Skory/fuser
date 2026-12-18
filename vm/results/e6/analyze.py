@@ -66,10 +66,10 @@ def paired(d, workload, num, den, table="rate"):
         return None
     if table in ("cpu", "cpulive"):
         wins = sum(a[i] < b[i] for i in reps)
-        disjoint = max(a.values()) < min(b.values())
     else:
         wins = sum(a[i] > b[i] for i in reps)
-        disjoint = min(a.values()) > max(b.values()) or max(a.values()) < min(b.values())
+    # Either way round: a disjoint loss is as clear as a disjoint win
+    disjoint = min(a.values()) > max(b.values()) or max(a.values()) < min(b.values())
     return statistics.median(ratios), wins, len(reps), disjoint
 
 

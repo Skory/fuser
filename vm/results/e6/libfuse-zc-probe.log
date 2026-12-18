@@ -1,29 +1,7 @@
-cat: /tmp/mnt/f: Operation not supported
-FUSE library version: 3.18.0-rc0
-dev unique: 2, opcode: INIT (26), nodeid: 0, insize: 104, pid: 0
-INIT: 7.46
-flags=0x73fffffb
-max_readahead=0x00020000
-   INIT: 7.46
-   flags=0x4040f429
-   max_readahead=0x00020000
-   max_write=0x00400000
-   max_background=0
-   congestion_threshold=0
-   time_gran=1
-   max_stack_depth=1
-   unique: 2, success, outsize: 80
-starting io-uring q-depth=8
-cqe unique: 4, opcode: GETATTR (3), nodeid: 1, insize: 0, pid: 230
-    unique: 4, result=104
-cqe unique: 6, opcode: LOOKUP (1), nodeid: 1, insize: 2, pid: 230
-WARNING: Mountpoints in the source directory tree will be hidden.
-    unique: 6, result=0
-cqe unique: 8, opcode: STATFS (17), nodeid: 1, insize: 0, pid: 231
-    unique: 8, result=80
-Received invalid commit_id=0
-Received invalid commit_id=0
-Received invalid commit_id=0
-fuse: fuse_remove_signal_handlers: unknown session
-Got signal: 6
-Received invalid commit_id=0
+registered buffers: 0
+ok: small buffered read
+ok: 64M buffered read
+ok: 64M O_DIRECT read
+ok: 16M O_DIRECT write
+server alive before unmount: yes
+server exit status: 0

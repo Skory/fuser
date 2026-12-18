@@ -1,0 +1,2 @@
+disk O_DIRECT 1M sequential read x1: 935 MB/s
+disk O_DIRECT 1M sequential read x4: 1585 MB/s

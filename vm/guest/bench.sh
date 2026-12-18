@@ -44,6 +44,17 @@ if [ -n "${BENCH_DISK:-}" ]; then
 fi
 mkdir -p "$backing"
 dd if=/dev/urandom of="$backing/data" bs=1M count=1024 status=none conv=fsync
+# The disk's own O_DIRECT sequential read rate on the written file, the ceiling a cold
+# O_DIRECT row (P9) can reach: fio as the rows run it, 1 and 4 jobs, 5 s each
+if [ -n "${BENCH_DISK:-}" ]; then
+  for jobs in 1 4; do
+    fio --name=disk --filename="$backing/data" --readonly --rw=read --bs=1M --direct=1 \
+      --ioengine=sync --numjobs=$jobs --size=$((1024 / jobs))M \
+      --offset_increment=$((1024 / jobs))M --time_based --runtime=5 --thread \
+      --group_reporting --output-format=terse --terse-version=3 |
+      awk -F';' -v j=$jobs '$1 == 3 { printf "disk O_DIRECT 1M sequential read x%d: %.0f MB/s\n", j, $7 * 1.024 / 1000 }'
+  done | tee /var/out/disk-rate.txt
+fi
 # The host samples land in /var/out/host-load.tsv; their clock should match the guest's
 sleep 2
 if [ -s /var/out/host-load.tsv ]; then
