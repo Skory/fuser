@@ -363,6 +363,8 @@ fn largest_request(buf: usize) -> usize {
 struct EntryPipe {
     read: OwnedFd,
     write: OwnedFd,
+    /// Bytes the pipe holds, as the kernel sized it.
+    capacity: usize,
 }
 
 impl EntryPipe {
@@ -374,8 +376,29 @@ impl EntryPipe {
             .checked_add(page_size::get())
             .and_then(|n| i32::try_from(n).ok())
             .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-        nix::fcntl::fcntl(&read, nix::fcntl::FcntlArg::F_SETPIPE_SZ(size))?;
-        Ok(Self { read, write })
+        let capacity = nix::fcntl::fcntl(&read, nix::fcntl::FcntlArg::F_SETPIPE_SZ(size))?;
+        let capacity = usize::try_from(capacity).map_err(|_| io::Error::other("pipe size"))?;
+        Ok(Self {
+            read,
+            write,
+            capacity,
+        })
+    }
+
+    /// Whether a splice of `len` bytes of a file at `offset` fits: the pages it spans. A
+    /// request larger than the pipe (`fs.fuse.max_pages_limit` raised after the pipe was
+    /// sized, say) takes the direct route; a fill the pipe cut short would read as the end of
+    /// the file.
+    fn holds(&self, offset: u64, len: u32) -> bool {
+        let page = page_size::get();
+        let start = u64::try_from(page)
+            .ok()
+            .and_then(|page| usize::try_from(offset % page).ok())
+            .unwrap_or(0);
+        usize::try_from(len)
+            .ok()
+            .and_then(|len| start.checked_add(len))
+            .is_some_and(|end| end.div_ceil(page) * page <= self.capacity)
     }
 
     /// Splices up to `len` bytes of `file` at `offset` into the empty pipe; fewer at its end,
@@ -1226,7 +1249,7 @@ impl RingCommit {
                     let pipe = || self.ring.entry_pipe(self.entry());
                     match (policy.read_route(file.as_fd()), pipe()) {
                         (ReadRoute::Probe, _) => op.file = OpFile::TryInline(file),
-                        (ReadRoute::Pipe, Some(pipe)) => {
+                        (ReadRoute::Pipe, Some(pipe)) if pipe.holds(op.offset, op.len) => {
                             match pipe.fill_from(file.as_fd(), op.offset, op.len) {
                                 Ok(0) => {
                                     let header = success_header(self.commit_id, 0);
@@ -1860,22 +1883,24 @@ impl Ring {
     /// cannot be (the pipe size is refused without `CAP_SYS_RESOURCE`, say), logged once.
     fn entry_pipe(&self, e: &RingEntry) -> Option<&EntryPipe> {
         let adaptive = self.zero_copy.get()?.adaptive.as_ref()?;
+        let idx = usize::try_from(e.idx).ok()?;
         adaptive
             .pipes
-            .get(usize::try_from(e.idx).ok()?)?
-            .get_or_init(|| self.new_entry_pipe(&adaptive.policy, adaptive.pipe_bytes))
+            .get(idx)?
+            .get_or_init(|| self.new_entry_pipe(&adaptive.policy, idx, adaptive.pipe_bytes))
             .as_ref()
     }
 
     /// A pipe of `bytes` for an entry, `None` when it cannot be made or the session's pipes
-    /// would take more than their share of descriptors (`Policy::take_pipe`); the session's
+    /// would exceed the ring's share of descriptors (`Policy::pipes_per_ring`); the session's
     /// first such entry is logged.
-    fn new_entry_pipe(&self, policy: &Policy, bytes: usize) -> Option<EntryPipe> {
-        let made = if policy.take_pipe() {
-            EntryPipe::new(bytes).inspect_err(|_| policy.return_pipe())
+    fn new_entry_pipe(&self, policy: &Policy, idx: usize, bytes: usize) -> Option<EntryPipe> {
+        let made = if idx < policy.pipes_per_ring() {
+            EntryPipe::new(bytes)
         } else {
             Err(io::Error::other(
-                "the entry pipes would take more than a quarter of RLIMIT_NOFILE",
+                "the ring's share of the entry pipes, a quarter of RLIMIT_NOFILE split evenly \
+                 over the rings, is used up",
             ))
         };
         match made {
@@ -2298,7 +2323,7 @@ impl Ring {
                 policy: Arc::clone(policy),
                 pipe_bytes,
                 pipes: (0..self.entries.len())
-                    .map(|_| OnceLock::from(self.new_entry_pipe(policy, pipe_bytes)))
+                    .map(|idx| OnceLock::from(self.new_entry_pipe(policy, idx, pipe_bytes)))
                     .collect(),
             });
             self.zero_copy
@@ -2636,7 +2661,12 @@ impl Ring {
             };
             policy.read_verdict(file.as_fd(), verdict);
         }
-        let pipe = refused.then(|| self.entry_pipe(e)).flatten();
+        let at = op.offset + u64::from(op.done);
+        let want = op.len - op.done;
+        let pipe = refused
+            .then(|| self.entry_pipe(e))
+            .flatten()
+            .filter(|pipe| pipe.holds(at, want));
         let Some(pipe) = pipe else {
             op.file = OpFile::File(file);
             return if res == -libc::EAGAIN || refused {
@@ -2645,8 +2675,6 @@ impl Ring {
                 Probed::Plain
             };
         };
-        let at = op.offset + u64::from(op.done);
-        let want = op.len - op.done;
         match pipe.fill_from(file.as_fd(), at, want) {
             Ok(0) => Probed::Reply(Ok(op.moved())),
             Ok(n) => {
@@ -6612,6 +6640,11 @@ pub(crate) mod test {
     /// A zero-copy ring like `zero_copy_ring`'s whose zero-copied requests are routed
     /// (`Config::io_uring_zero_copy_adaptive`).
     fn adaptive_zero_copy_ring() -> Arc<Ring> {
+        adaptive_ring_with(Arc::new(Policy::default()))
+    }
+
+    /// As `adaptive_zero_copy_ring`, with `policy`, which other rings may share
+    fn adaptive_ring_with(policy: Arc<Policy>) -> Arc<Ring> {
         let ring = Ring::new(7, true, not_fuse(), &[0], 2, 8192).unwrap();
         ring.fix_payloads(Payloads::Pool {
             nr_bufs: 2,
@@ -6621,7 +6654,7 @@ pub(crate) mod test {
         ring.ring_thread.set(thread::current().id()).ok();
         let bounce = Bounce::new(ring.entries.len(), ring.buf_size()).unwrap();
         let adaptive = Adaptive {
-            policy: Arc::new(Policy::default()),
+            policy,
             pipe_bytes: largest_request(ring.buf_size()),
             pipes: (0..ring.entries.len()).map(|_| OnceLock::new()).collect(),
         };
@@ -6893,6 +6926,93 @@ pub(crate) mod test {
         ring.live.lock().outstanding = 0;
         ring.live.lock().in_kernel = 0;
         std::mem::take(&mut ring.live.lock().pending);
+    }
+
+    /// The rings of a session share its entry pipes evenly: each ring's entries past its
+    /// share go without one, whichever ring makes its pipes first
+    #[test]
+    fn every_ring_gets_its_share_of_pipes() {
+        let policy = Arc::new(Policy::default());
+        let first = adaptive_ring_with(Arc::clone(&policy));
+        let second = adaptive_ring_with(Arc::clone(&policy));
+        assert_eq!(first.entries.len(), 2);
+        // Room for 2 pipes in all, over the two rings
+        policy.set_pipes_per_ring(1);
+        for ring in [&first, &second] {
+            let made: Vec<bool> = ring
+                .entries
+                .iter()
+                .map(|e| ring.entry_pipe(e).is_some())
+                .collect();
+            assert_eq!(made, [true, false]);
+        }
+    }
+
+    /// A pipe-route read larger than the entry's pipe reads direct, whole, instead of a
+    /// fill the pipe cuts short, which would read as the end of the file
+    #[test]
+    fn a_read_larger_than_the_pipe_reads_direct() {
+        let ring = adaptive_zero_copy_ring();
+        let capacity = ring.entry_pipe(&ring.entries[0]).unwrap().capacity;
+        let len = u32::try_from(2 * capacity).unwrap();
+        let mut file = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut file, &vec![3u8; 2 * capacity + 100]).unwrap();
+        let file = Arc::new(file);
+        let policy = ring.policy().unwrap();
+        policy.read_route(file.as_fd());
+        policy.read_verdict(file.as_fd(), ReadRoute::Pipe);
+        let commit = RingCommit {
+            zero_copy: Some(ZeroCopied::Read(ZeroCopyRead { len })),
+            payload: PayloadBuf::NONE,
+            ..fake_dispatched(&ring, 0, 42)
+        };
+        commit
+            .read_from(vec![Extent::new(Arc::clone(&file), 0, len)])
+            .unwrap();
+        assert_eq!(queued_op_file(&commit), "File", "the direct route");
+        match &*ring.entries[0].state.lock() {
+            EntryState::Io { op, .. } => assert_eq!(op.len, len, "the whole read"),
+            other => panic!("{other:?}"),
+        }
+        *ring.entries[0].state.lock() = EntryState::Dead;
+        ring.live.lock().outstanding = 0;
+        ring.live.lock().in_kernel = 0;
+        std::mem::take(&mut ring.live.lock().pending);
+    }
+
+    /// A reply after the ring stopped (an async method evicted at shutdown, abort or DESTROY,
+    /// answering from another thread) is dropped before the pipe route moves anything: the
+    /// entry's pipe stays empty and nothing is queued
+    #[test]
+    fn a_read_after_the_ring_exited_leaves_the_pipe_alone() {
+        let ring = adaptive_zero_copy_ring();
+        let mut file = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut file, &[5u8; 4096]).unwrap();
+        let file = Arc::new(file);
+        let policy = ring.policy().unwrap();
+        policy.read_route(file.as_fd());
+        policy.read_verdict(file.as_fd(), ReadRoute::Pipe);
+        let commit = RingCommit {
+            zero_copy: Some(ZeroCopied::Read(ZeroCopyRead { len: 4096 })),
+            payload: PayloadBuf::NONE,
+            ..fake_dispatched(&ring, 0, 43)
+        };
+        ring.live.lock().exited = true;
+        let other = thread::spawn(move || {
+            commit
+                .read_from(vec![Extent::new(Arc::clone(&file), 0, 4096)])
+                .unwrap();
+        });
+        other.join().unwrap();
+        assert_eq!(state_name(&ring.entries[0]), "Dead");
+        assert!(ring.live.lock().pending.is_empty(), "nothing queued");
+        let pipe = ring.entry_pipe(&ring.entries[0]).unwrap();
+        let mut left = [0u8; 16];
+        assert_eq!(
+            nix::unistd::read(&pipe.read, &mut left),
+            Err(nix::errno::Errno::EAGAIN),
+            "the pipe is empty"
+        );
     }
 
     /// A pipe-route read that ends early (an error, or the file ends) leaves its bytes in the

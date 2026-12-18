@@ -70,12 +70,16 @@ Every entry's pipe is made at setup, sized for the largest request plus a page: 
 `fs.fuse.max_pages_limit` pages (1 MiB by default) where that is less. Past `pipe-max-size`
 that needs `CAP_SYS_RESOURCE`, which zero-copy's `CAP_SYS_ADMIN` usually comes with. The pipes
 take two descriptors per entry, `2 x possible CPUs x depth` (64 at 4 CPUs and depth 8, 2048 at
-128 CPUs), capped at a quarter of the soft `RLIMIT_NOFILE`. An entry without one keeps the
-direct route, and the session logs the first. A splice the file refuses falls back to the
+128 CPUs), capped at a quarter of the soft `RLIMIT_NOFILE` and split evenly over the rings, so
+a ring set up last gets as many as the first. An entry without one keeps the direct route, and
+the session logs the first; so does a read larger than its entry's pipe, which a fill cut short
+by the pipe would otherwise answer as the end of the file. A splice the file refuses falls back to the
 direct route: the write's, and the read's, whose descriptor then reads direct.
 
-The filesystem probe reads one byte with `RWF_NOWAIT`. A write-only descriptor is probed
-through a read-only reopen (`/proc/self/fd`). Where even that is refused the filesystem stays
+The filesystem probe reads one byte with `RWF_NOWAIT`; on ext4 the type alone decides, without
+a read. A write-only descriptor is probed through a read-only reopen (`/proc/self/fd`), made
+`O_NONBLOCK` so that a lease on the file fails it at once instead of stalling the ring's thread
+for `lease-break-time`. Where even that is refused the filesystem stays
 unknown and uncached, and its writes are taken to punt (the pipe below 256 KiB), the cheaper
 mistake.
 

@@ -108,8 +108,8 @@ pub(crate) struct Policy {
     read_verdicts: Box<[AtomicU8]>,
     /// Reads per descriptor, wrapping, for `REPROBE`.
     read_counts: Box<[AtomicU8]>,
-    /// Descriptors the rings' entry pipes may still take (`take_pipe`).
-    pipe_fds: AtomicUsize,
+    /// Entry pipes each ring may make (`share_pipes`).
+    pipes_per_ring: AtomicUsize,
     /// An entry went without a pipe, which is logged once per session.
     pipeless: AtomicBool,
 }
@@ -142,9 +142,10 @@ impl Verdict {
 }
 
 /// The share of the soft `RLIMIT_NOFILE` the entry pipes of a session may take, two
-/// descriptors each: one entry per possible CPU and queue slot (`2 x CPUs x depth`
-/// descriptors, 2048 at 128 CPUs and depth 8) would otherwise exhaust the default soft
-/// limit of 1024 and leave the filesystem none for its own files.
+/// descriptors each, split evenly over its rings (`Policy::share_pipes`): one entry per
+/// possible CPU and queue slot (`2 x CPUs x depth` descriptors, 2048 at 128 CPUs and depth 8)
+/// would otherwise exhaust the default soft limit of 1024 and leave the filesystem none for
+/// its own files.
 const PIPE_FDS_SHARE: usize = 4;
 
 /// Descriptors the read hints cover; reads of higher ones always try direct first.
@@ -159,7 +160,7 @@ impl Default for Policy {
             writes: Mutex::default(),
             read_verdicts: (0..HINTED_FDS).map(|_| AtomicU8::new(0)).collect(),
             read_counts: (0..HINTED_FDS).map(|_| AtomicU8::new(0)).collect(),
-            pipe_fds: AtomicUsize::new(pipe_fd_budget()),
+            pipes_per_ring: AtomicUsize::new(pipe_share(pipe_fd_budget(), 1)),
             pipeless: AtomicBool::new(false),
         }
     }
@@ -366,25 +367,32 @@ impl Policy {
 }
 
 impl Policy {
-    /// Takes the two descriptors of an entry pipe from the session's share
-    /// (`PIPE_FDS_SHARE`); `false` once it is used up, when the entry goes without one.
-    pub(crate) fn take_pipe(&self) -> bool {
-        self.pipe_fds
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-                left.checked_sub(2)
-            })
-            .is_ok()
+    /// Splits the session's entry pipes (`PIPE_FDS_SHARE` of the descriptors) evenly over
+    /// its `rings`, so that a ring set up late gets as many as one set up first.
+    pub(crate) fn share_pipes(&self, rings: usize) {
+        self.pipes_per_ring
+            .store(pipe_share(pipe_fd_budget(), rings), Ordering::Relaxed);
     }
 
-    /// Gives back what `take_pipe` took, for a pipe that could not be made.
-    pub(crate) fn return_pipe(&self) {
-        self.pipe_fds.fetch_add(2, Ordering::Relaxed);
+    #[cfg(test)]
+    pub(crate) fn set_pipes_per_ring(&self, pipes: usize) {
+        self.pipes_per_ring.store(pipes, Ordering::Relaxed);
+    }
+
+    /// Entry pipes each ring may make: its entries from this index on go without one.
+    pub(crate) fn pipes_per_ring(&self) -> usize {
+        self.pipes_per_ring.load(Ordering::Relaxed)
     }
 
     /// Whether this is the session's first entry without a pipe, the one to log.
     pub(crate) fn first_without_pipe(&self) -> bool {
         !self.pipeless.swap(true, Ordering::Relaxed)
     }
+}
+
+/// Pipes per ring for `rings` rings sharing `fds` descriptors, two per pipe.
+fn pipe_share(fds: usize, rings: usize) -> usize {
+    fds / 2 / rings.max(1)
 }
 
 /// `PIPE_FDS_SHARE` of the soft `RLIMIT_NOFILE`; no limit if it is unknown or infinite.
@@ -456,19 +464,19 @@ fn write_route_for(buffered_writes_inline: bool, contended: bool, len: u32) -> R
 fn probe(file: BorrowedFd<'_>) -> Option<Fs> {
     let ext4 = nix::sys::statfs::fstatfs(file)
         .is_ok_and(|fs| fs.filesystem_type() == nix::sys::statfs::EXT4_SUPER_MAGIC);
+    // Its type decides, whatever a read would say
+    if ext4 {
+        return Some(Fs {
+            buffered_writes_inline: false,
+        });
+    }
     let reads_inline = match reads_without_blocking(file) {
         Err(nix::errno::Errno::EBADF) => reads_without_blocking(reopen_for_reading(file)?.as_fd()),
         other => other,
     };
-    match reads_inline {
-        Ok(reads_inline) => Some(Fs {
-            buffered_writes_inline: reads_inline && !ext4,
-        }),
-        Err(_) if ext4 => Some(Fs {
-            buffered_writes_inline: false,
-        }),
-        Err(_) => None,
-    }
+    reads_inline.ok().map(|reads_inline| Fs {
+        buffered_writes_inline: reads_inline,
+    })
 }
 
 /// Whether io_uring can read `file` inline: a one-byte `RWF_NOWAIT` read refused with
@@ -492,12 +500,15 @@ fn reads_without_blocking(file: BorrowedFd<'_>) -> Result<bool, nix::errno::Errn
     }
 }
 
-/// The file `file` is open on, opened again read-only, if its permissions allow.
+/// The file `file` is open on, opened again read-only, if its permissions allow. Without
+/// blocking: an open that would break a lease fails with `EWOULDBLOCK` instead of waiting
+/// for the lease holder (`lease-break-time`, 45 s by default) on the ring's thread.
 fn reopen_for_reading(file: BorrowedFd<'_>) -> Option<std::os::fd::OwnedFd> {
+    use nix::fcntl::OFlag;
     let path = format!("/proc/self/fd/{}", file.as_raw_fd());
     nix::fcntl::open(
         path.as_str(),
-        nix::fcntl::OFlag::O_RDONLY | nix::fcntl::OFlag::O_CLOEXEC | nix::fcntl::OFlag::O_NOCTTY,
+        OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOCTTY | OFlag::O_NONBLOCK,
         nix::sys::stat::Mode::empty(),
     )
     .ok()
@@ -712,13 +723,13 @@ mod test {
     /// The entry pipes take at most their share of the descriptor limit
     #[test]
     fn entry_pipes_stay_within_their_share_of_descriptors() {
+        // The default soft limit of 1024: 256 descriptors, 128 pipes, over 32 rings 4 each
+        assert_eq!(pipe_share(1024 / PIPE_FDS_SHARE, 32), 4);
+        assert_eq!(pipe_share(1024 / PIPE_FDS_SHARE, 1), 128);
+        assert_eq!(pipe_share(usize::MAX, 0), usize::MAX / 2);
         let policy = Policy::default();
-        policy.pipe_fds.store(5, Ordering::Relaxed);
-        assert!(policy.take_pipe());
-        assert!(policy.take_pipe());
-        assert!(!policy.take_pipe(), "1 descriptor left");
-        policy.return_pipe();
-        assert!(policy.take_pipe());
+        policy.share_pipes(4);
+        assert_eq!(policy.pipes_per_ring(), pipe_share(pipe_fd_budget(), 4));
         assert!(policy.first_without_pipe());
         assert!(!policy.first_without_pipe(), "logged once");
     }
@@ -758,6 +769,63 @@ mod test {
         let d = policy.descriptor(write_only.as_fd());
         assert!(!d.buffered.unwrap().1.buffered_writes_inline);
         assert!(policy.filesystems.lock().is_empty(), "not cached");
+    }
+
+    /// On ext4 the type decides, so an unreadable write-only descriptor still tells, and its
+    /// filesystem is cached: no probe again for each of its descriptors
+    #[test]
+    fn ext4_decides_without_a_read() {
+        let dir = tempfile::tempdir_in(std::env::temp_dir()).unwrap();
+        let path = dir.path().join("f");
+        let write_only = File::create(&path).unwrap();
+        let ext4 = nix::sys::statfs::fstatfs(write_only.as_fd())
+            .is_ok_and(|fs| fs.filesystem_type() == nix::sys::statfs::EXT4_SUPER_MAGIC);
+        if !ext4 {
+            eprintln!("skipping: {} is not on ext4", path.display());
+            return;
+        }
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o200))
+            .unwrap();
+        let fs = probe(write_only.as_fd()).expect("ext4 tells by its type");
+        assert!(!fs.buffered_writes_inline);
+    }
+
+    /// The reopen of a write-only descriptor does not wait for a lease on the file to break:
+    /// it fails at once, and the filesystem stays unknown
+    #[test]
+    fn a_leased_file_does_not_stall_the_probe() {
+        let dir = tempfile::tempdir_in("/dev/shm").unwrap();
+        let path = dir.path().join("f");
+        let write_only = File::create(&path).unwrap();
+        // A write lease, as a filesystem's other user could hold: an open breaks it, and an
+        // open that waits for that waits up to lease-break-time
+        let lease = |kind: libc::c_int| {
+            // SAFETY: F_SETLEASE on a descriptor this test owns takes an int and no pointer.
+            unsafe { libc::fcntl(write_only.as_raw_fd(), libc::F_SETLEASE, kind) }
+        };
+        // The break is signalled to this process: SIGURG, which is ignored by default, instead
+        // of SIGIO, which would end the test binary
+        /// `F_SETSIG` of Linux's `fcntl.h`, which the libc crate does not export
+        const F_SETSIG: libc::c_int = 10;
+        // SAFETY: F_SETSIG on a descriptor this test owns takes an int and no pointer.
+        assert_eq!(
+            unsafe { libc::fcntl(write_only.as_raw_fd(), F_SETSIG, libc::SIGURG) },
+            0
+        );
+        if lease(libc::F_WRLCK) != 0 {
+            eprintln!("skipping: no write lease (fs.leases-enable)");
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let fd = write_only.as_raw_fd();
+        std::thread::spawn(move || {
+            // SAFETY: `write_only` stays open until this thread answered or the test ended.
+            let file = unsafe { BorrowedFd::borrow_raw(fd) };
+            tx.send(reopen_for_reading(file).is_some()).unwrap();
+        });
+        let reopened = rx.recv_timeout(Duration::from_secs(10));
+        assert_eq!(reopened, Ok(false), "the reopen waited for the lease");
+        assert_eq!(lease(libc::F_UNLCK), 0);
     }
 
     /// tmpfs files reject `RWF_NOWAIT` reads where they lack `FMODE_NOWAIT`; whatever this

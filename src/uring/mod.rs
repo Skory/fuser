@@ -249,6 +249,9 @@ impl RingSet {
         let policy = pools
             .is_some_and(|p| p.zero_copy && p.adaptive)
             .then(|| Arc::new(policy::Policy::default()));
+        if let Some(policy) = &policy {
+            policy.share_pipes(rings.len());
+        }
         // Ring 0 holds the most queues, so if its table fits, every ring's does
         let slots = largest.saturating_add(entries);
         if set.zero_copy && slots > IORING_MAX_REG_BUFFERS {
