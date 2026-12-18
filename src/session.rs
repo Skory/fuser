@@ -7189,6 +7189,16 @@ pub(crate) mod uring_test {
             io_uring_queue_depth: 1,
             ..ring_config()
         };
+        // The INIT reply is sent on this thread. Other threads may fail to send a reply too:
+        // the /dev/fuse session tests run alongside
+        let this_thread = thread::current().name().unwrap_or_default().to_string();
+        let broken_pipe = || {
+            logged_by(
+                &this_thread,
+                log::Level::Error,
+                "Failed to send FUSE reply: Broken pipe",
+            )
+        };
         let (session, _kernel) =
             from_fd_over_socketpair(InitFlags::FUSE_OVER_IO_URING, true, config);
         let err = session.err().expect("a ring session cannot go on");
@@ -7204,7 +7214,7 @@ pub(crate) mod uring_test {
         );
         assert!(logged(log::Level::Debug, "ring 0 registered").is_empty());
         assert!(logged(log::Level::Error, &format!("leaking {}", reserved_bytes(1))).is_empty());
-        assert!(logged(log::Level::Error, "Failed to send FUSE reply: Broken pipe").is_empty());
+        assert!(broken_pipe().is_empty());
 
         let (session, _kernel) =
             from_fd_over_socketpair(InitFlags::FUSE_OVER_IO_URING, true, Config::default());
@@ -7212,9 +7222,6 @@ pub(crate) mod uring_test {
             session.is_ok(),
             "a /dev/fuse session is failed by its event loop"
         );
-        assert_eq!(
-            logged(log::Level::Error, "Failed to send FUSE reply: Broken pipe").len(),
-            1
-        );
+        assert_eq!(broken_pipe().len(), 1);
     }
 }
