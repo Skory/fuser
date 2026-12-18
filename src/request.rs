@@ -1073,8 +1073,8 @@ mod test {
         let filesystem = Arc::new(FilesystemHolder::new(HoldingFs::new(Answer::Eagain(0))));
         let (se, kernel) = event_loop(&filesystem);
         let fs = filesystem.fs.as_ref().unwrap();
-        // So that the thread that passes interrupts on again, which would a little after the
-        // request began, does not pass this one on first
+        // So that the thread that passes interrupts on again, which would pass this one on a
+        // little after the request began, does not do so first
         se.in_flight.end();
 
         interrupt(&se, 6);

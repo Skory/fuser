@@ -164,8 +164,9 @@ pub(crate) mod test {
 
     use super::*;
 
-    /// Held by every test that asserts a mapping is gone: a concurrent test's mapping of the
-    /// same size would otherwise be placed exactly where the unmapped one was
+    /// Held by every test that asserts a mapping is gone: where the kernel cannot name it (see
+    /// `Watched`), a concurrent test's mapping of the same size would otherwise be placed
+    /// exactly where the unmapped one was
     pub(crate) static UNMAP_CHECK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
     /// A mapping large enough that the small mappings of concurrent tests, which the kernel
@@ -197,8 +198,49 @@ pub(crate) mod test {
             .map(str::to_owned)
     }
 
-    pub(crate) fn is_mapped(addr: usize) -> bool {
-        mapping_of(addr).is_some()
+    /// A mapping that a test watches. Named after the test where the kernel names anonymous
+    /// mappings (Linux 5.17), so that what concurrent tests map where it was once it is gone,
+    /// which is mapped soon on a busy host, is not taken for it; otherwise found by its first
+    /// byte
+    pub(crate) struct Watched {
+        base: usize,
+        name: Option<String>,
+    }
+
+    impl Watched {
+        pub(crate) fn new(mem: &RingMemory) -> Self {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let base = mem.header(0).as_ptr() as usize;
+            let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let name = format!("fuser-test-{}-{next}", std::process::id());
+            let c_name = std::ffi::CString::new(name.clone()).unwrap();
+            // SAFETY: names the mapping that `mem` holds, which outlives the call; the kernel
+            // copies the name
+            let named = unsafe {
+                libc::prctl(
+                    libc::PR_SET_VMA,
+                    libc::PR_SET_VMA_ANON_NAME as libc::c_ulong,
+                    base as libc::c_ulong,
+                    mem.len() as libc::c_ulong,
+                    c_name.as_ptr(),
+                )
+            } == 0;
+            Self {
+                base,
+                name: named.then_some(name),
+            }
+        }
+
+        pub(crate) fn is_mapped(&self) -> bool {
+            match &self.name {
+                Some(name) => {
+                    let tag = format!("[anon:{name}]");
+                    let maps = fs::read_to_string("/proc/self/maps").unwrap();
+                    maps.lines().any(|line| line.ends_with(&tag))
+                }
+                None => mapping_of(self.base).is_some(),
+            }
+        }
     }
 
     /// The `VmFlags` of the mapping covering `addr`, from one read of smaps: a concurrent
@@ -242,6 +284,7 @@ pub(crate) mod test {
         let _serial = UNMAP_CHECK.lock();
         let page = page_size::get();
         let Some(mem) = try_big(3) else { return };
+        let mapping = Watched::new(&mem);
         let base = mem.header(0).as_ptr() as usize;
         assert_eq!(base % page, 0);
         assert_eq!(mem.buf_size(), 1 << 30);
@@ -255,13 +298,13 @@ pub(crate) mod test {
             assert_eq!(payload % page, 0);
             assert_eq!(mem.queue_block(e).as_ptr() as usize, payloads, "one queue");
         }
-        assert!(is_mapped(base));
+        assert!(mapping.is_mapped());
         let vm_flags = vm_flags(base);
         let flags: Vec<&str> = vm_flags.split(' ').collect();
         assert!(flags.contains(&"dc"), "MADV_DONTFORK: {flags:?}");
         assert!(flags.contains(&"nr"), "MAP_NORESERVE: {flags:?}");
         drop(mem);
-        assert!(!is_mapped(base));
+        assert!(!mapping.is_mapped());
     }
 
     /// Each queue's block starts at its first entry's buffer and holds `depth` buffers

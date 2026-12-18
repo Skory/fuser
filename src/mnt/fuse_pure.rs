@@ -193,7 +193,9 @@ fn receive_fusermount_message(socket: &UnixStream) -> Result<DevFuse, Error> {
             socket.as_raw_fd(),
             &mut iov,
             Some(&mut cmsg_buffer),
-            MsgFlags::empty(),
+            // Close-on-exec from the start, so that a process that another thread forks and
+            // execs meanwhile does not keep the device open
+            MsgFlags::MSG_CMSG_CLOEXEC,
         ) {
             Ok(msg) => break msg,
             Err(nix::errno::Errno::EINTR) => continue,
@@ -337,9 +339,6 @@ fn fuse_mount_fusermount(
             }
         }
     }
-
-    // TODO: do not ignore error.
-    let _ = fcntl(&file, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC));
 
     Ok((file, receive_socket))
 }
@@ -495,6 +494,9 @@ mod test {
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::net::UnixStream;
 
+    use nix::fcntl::FcntlArg;
+    use nix::fcntl::FdFlag;
+    use nix::fcntl::fcntl;
     use nix::sys::socket::ControlMessage;
     use nix::sys::socket::MsgFlags;
     use nix::sys::socket::sendmsg;
@@ -520,6 +522,29 @@ mod test {
         let sent = file.metadata().unwrap();
         let received = received.file().metadata().unwrap();
         assert_eq!((received.dev(), received.ino()), (sent.dev(), sent.ino()));
+    }
+
+    /// The device is close-on-exec as soon as it is received, before fusermount is waited
+    /// for: a process that another thread execs meanwhile does not inherit it
+    #[test]
+    fn the_received_fd_is_close_on_exec() {
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        let file = tempfile::tempfile().unwrap();
+        sendmsg::<()>(
+            sender.as_raw_fd(),
+            &[IoSlice::new(&[0])],
+            &[ControlMessage::ScmRights(&[file.as_raw_fd()])],
+            MsgFlags::empty(),
+            None,
+        )
+        .unwrap();
+
+        let received = receive_fusermount_message(&receiver).unwrap();
+        let flags = fcntl(received.file(), FcntlArg::F_GETFD).unwrap();
+        assert!(
+            FdFlag::from_bits_retain(flags).contains(FdFlag::FD_CLOEXEC),
+            "flags {flags:#x}"
+        );
     }
 
     #[test]

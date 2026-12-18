@@ -25,7 +25,7 @@ use crate::ll::flags::init_flags::InitFlags;
 use crate::ll::fuse_abi as abi;
 use crate::ll::fuse_abi::fuse_in_header;
 use crate::ll::fuse_abi::fuse_opcode;
-use crate::ll::reply::WriteCount;
+use crate::ll::reply::CopyCount;
 
 /// Error that may occur while reading and parsing a request from the kernel driver.
 #[derive(Debug)]
@@ -277,7 +277,7 @@ mod op {
     use crate::ll::flags::read_flags::ReadFlags;
     use crate::ll::flags::release_flags::ReleaseFlags;
     use crate::ll::flags::statx_flags::StatxMask;
-    use crate::ll::reply::WriteCount;
+    use crate::ll::reply::CopyCount;
     use crate::ll::request::FileHandle;
     use crate::ll::request::FilenameInDir;
     use crate::ll::request::INodeNo;
@@ -1734,19 +1734,19 @@ mod op {
         /// reports it in 32 bits, and a kernel before 7.45 may ask for more than that
         pub(crate) fn len(&self) -> u64 {
             match self.count() {
-                WriteCount::U32 => self.arg.len.min(max_copy_len_32()),
-                WriteCount::U64 => self.arg.len,
+                CopyCount::U32 => self.arg.len.min(max_copy_len_32()),
+                CopyCount::U64 => self.arg.len,
             }
         }
         pub(crate) fn flags(&self) -> CopyFileRangeFlags {
             CopyFileRangeFlags::from_bits_retain(self.arg.flags)
         }
         /// How the reply reports the number of bytes copied
-        pub(crate) fn count(&self) -> WriteCount {
+        pub(crate) fn count(&self) -> CopyCount {
             if self.header.opcode == fuse_opcode::FUSE_COPY_FILE_RANGE_64 as u32 {
-                WriteCount::U64
+                CopyCount::U64
             } else {
-                WriteCount::U32
+                CopyCount::U32
             }
         }
     }
@@ -2310,8 +2310,8 @@ impl fmt::Display for Operation<'_> {
                 f,
                 "{} src {:?}, dest {:?}, len {}",
                 match x.count() {
-                    WriteCount::U32 => "COPY_FILE_RANGE",
-                    WriteCount::U64 => "COPY_FILE_RANGE_64",
+                    CopyCount::U32 => "COPY_FILE_RANGE",
+                    CopyCount::U64 => "COPY_FILE_RANGE_64",
                 },
                 x.src(),
                 x.dest(),
@@ -3163,7 +3163,7 @@ mod tests {
         assert_eq!(dest.file_handle, FileHandle(0x0a0b_0c0d_0e0f_1011));
         assert_eq!(dest.offset, (2 << 32) + 4096);
         assert_eq!(x.len(), 6 << 30);
-        assert_eq!(x.count(), WriteCount::U64);
+        assert_eq!(x.count(), CopyCount::U64);
         assert!(format!("{req}").contains("COPY_FILE_RANGE_64 "), "{req}");
     }
 
@@ -3179,7 +3179,7 @@ mod tests {
         };
         let page = page_size::get() as u64;
         assert_eq!(x.len(), u64::from(u32::MAX) / page * page);
-        assert_eq!(x.count(), WriteCount::U32);
+        assert_eq!(x.count(), CopyCount::U32);
         assert!(format!("{req}").contains("COPY_FILE_RANGE src"), "{req}");
     }
 
