@@ -113,7 +113,13 @@ pub struct Config {
     /// bytes count against `RLIMIT_MEMLOCK`, which is shared by all of the user's processes.
     /// The option is meant for a `max_write` near 1 MiB. The pools are registered, all of a
     /// ring's at once, before the INIT reply; if the kernel refuses (for example, the limit is
-    /// too low), the session does not start and the error says why. A server that wants
+    /// too low), the session does not start and the error says why. Before pinning anything,
+    /// the session refuses pools larger than `RLIMIT_MEMLOCK` (unless `CAP_IPC_LOCK` is among
+    /// its effective capabilities) or than half of `MemTotal`. That check cannot see the
+    /// memory the user's other processes have locked, nor tell `CAP_IPC_LOCK` in a user
+    /// namespace (which does not exempt the pins) from the real one, nor a cgroup's
+    /// `memory.max`; past those, the kernel refuses after pinning, or the cgroup runs out of
+    /// memory. A server that wants
     /// registered pools only where possible retries with the option off; the refused
     /// session's pins are released asynchronously, shortly after it ends. On a session
     /// without pools this option does nothing.

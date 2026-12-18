@@ -147,19 +147,25 @@ pub(crate) enum NewError {
 }
 
 impl NewError {
-    /// A refusal with `err`'s errno, `EIO` when it has none.
+    /// A refusal with the errno of `err`, its OS error or else that of its kind.
     pub(crate) fn refused(err: io::Error) -> Self {
         NewError::Refused {
-            errno: err.raw_os_error().unwrap_or(libc::EIO),
+            errno: crate::Errno::of_io_error(&err).code(),
             err,
         }
     }
 
-    /// `err` before any pool is registered may fall back to `/dev/fuse`; after, the
-    /// registration the configuration asked for would be lost, so it is a refusal.
-    fn after_registration(registered: bool, err: io::Error) -> Self {
+    /// `cause`, of `what` when given, before any pool is registered may fall back to
+    /// `/dev/fuse`; after, the registration the configuration asked for would be lost, so it
+    /// is a refusal, with the errno of `cause`.
+    fn after_registration(registered: bool, what: Option<&str>, cause: io::Error) -> Self {
+        let errno = crate::Errno::of_io_error(&cause).code();
+        let err = match what {
+            Some(what) => io::Error::new(cause.kind(), format!("{what} failed ({cause})")),
+            None => cause,
+        };
         if registered {
-            NewError::refused(err)
+            NewError::Refused { errno, err }
         } else {
             NewError::Unavailable(err)
         }
@@ -245,6 +251,18 @@ impl RingSet {
             payloads: None,
         };
         let register_bufs = set.pool_bufs.filter(|_| pools.is_some_and(|p| p.register));
+        if let Some(bufs) = register_bufs {
+            // A buffer too large for an entry is refused when its memory is reserved
+            let buf_size = mem::payload_buf_size(buf)
+                .and_then(|b| u64::try_from(b).ok())
+                .unwrap_or(u64::MAX);
+            PinBudget::of_this_process()
+                .check(n_queues, bufs, buf_size)
+                .map_err(|why| NewError::Refused {
+                    errno: libc::ENOMEM,
+                    err: io::Error::new(io::ErrorKind::OutOfMemory, why),
+                })?;
+        }
         // One policy for the session: a file's requests arrive on every CPU's queue
         let policy = pools
             .is_some_and(|p| p.zero_copy && p.adaptive)
@@ -273,11 +291,12 @@ impl RingSet {
             // The cheapest and likeliest refusal (a sandbox without io_uring) comes first
             let (sq, cq) = ring_sizes(qids.len() * depth as usize);
             // Once a ring pinned its pools, falling back would drop what was asked for
-            let fail = |err| NewError::after_registration(set.pools_registered, err);
-            let mut io = RingIo::open(sq, cq)
-                .map_err(|err| fail(io::Error::other(format!("io_uring_setup failed ({err})"))))?;
-            let ring =
-                Ring::new(index, mounted, device.clone(), &qids, depth, buf).map_err(fail)?;
+            let registered = set.pools_registered;
+            let mut io = RingIo::open(sq, cq).map_err(|err| {
+                NewError::after_registration(registered, Some("io_uring_setup"), err)
+            })?;
+            let ring = Ring::new(index, mounted, device.clone(), &qids, depth, buf)
+                .map_err(|err| NewError::after_registration(registered, None, err))?;
             if let Some(policy) = &policy {
                 let _ = ring.policy_for_zero_copy.set(Arc::clone(policy));
             }
@@ -317,7 +336,8 @@ impl RingSet {
         set.threads = spawn_named(bodies).map_err(|err| {
             NewError::after_registration(
                 set.pools_registered,
-                io::Error::other(format!("creating the ring threads failed ({err})")),
+                Some("creating the ring threads"),
+                err,
             )
         })?;
         if let (true, Some(bufs)) = (set.pools_registered, set.pool_bufs) {
@@ -464,6 +484,93 @@ fn wait_registered(
     })?
 }
 
+/// What registered pools may pin: the kernel pins every page of them before the INIT reply,
+/// for the life of the session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PinBudget {
+    /// `RLIMIT_MEMLOCK`, which the pins count against; `None` when unlimited or the process has
+    /// `CAP_IPC_LOCK`.
+    memlock: Option<u64>,
+    /// Physical memory, `MemTotal`; `None` when unknown.
+    mem_total: Option<u64>,
+}
+
+impl PinBudget {
+    fn of_this_process() -> Self {
+        let soft = nix::sys::resource::getrlimit(nix::sys::resource::Resource::RLIMIT_MEMLOCK)
+            .ok()
+            .map(|(soft, _)| soft);
+        Self::from_parts(
+            soft,
+            &fs::read_to_string("/proc/self/status").unwrap_or_default(),
+            &fs::read_to_string("/proc/meminfo").unwrap_or_default(),
+        )
+    }
+
+    /// The budget of a process whose soft `RLIMIT_MEMLOCK` is `soft` (`None` when unknown),
+    /// with `status` and `meminfo` the text of its `/proc/self/status` and `/proc/meminfo`
+    fn from_parts(soft: Option<u64>, status: &str, meminfo: &str) -> Self {
+        let memlock = soft
+            .filter(|&soft| soft != nix::sys::resource::RLIM_INFINITY && !has_cap_ipc_lock(status));
+        Self {
+            memlock,
+            mem_total: mem_total(meminfo),
+        }
+    }
+
+    /// Refuses `queues` pools of `bufs` buffers of `buf_size` bytes that exceed
+    /// `RLIMIT_MEMLOCK` or half of physical memory, before any is pinned: the kernel would
+    /// refuse the first with `ENOMEM` after pinning what fits, and pin the second.
+    fn check(self, queues: u16, bufs: u32, buf_size: u64) -> Result<(), String> {
+        let total = u64::from(queues)
+            .saturating_mul(u64::from(bufs))
+            .saturating_mul(buf_size);
+        let pools = format!(
+            "registered buffer pools would pin {total} bytes ({queues} queues x {bufs} buffers \
+             x {buf_size} bytes)"
+        );
+        let lower = "lower max_write or io_uring_bufpool_buffers, or turn off \
+                     io_uring_register_bufpool";
+        if let Some(limit) = self.memlock.filter(|&limit| total > limit) {
+            return Err(format!(
+                "io_uring: {pools}, but RLIMIT_MEMLOCK is {limit} bytes; raise it \
+                 (ulimit -l, LimitMEMLOCK=), grant CAP_IPC_LOCK, or {lower}"
+            ));
+        }
+        if let Some(mem) = self.mem_total.filter(|&mem| total > mem / 2) {
+            return Err(format!(
+                "io_uring: {pools}, more than half of the {mem} bytes of memory; {lower}"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Whether the effective capabilities in `status`, the text of `/proc/self/status`, hold
+/// `CAP_IPC_LOCK`, which exempts pins from `RLIMIT_MEMLOCK`; false when it cannot tell. Only
+/// the capability in the initial user namespace exempts them, which `CapEff` does not show: in a
+/// user namespace the check is skipped and the kernel refuses past the limit, after pinning.
+fn has_cap_ipc_lock(status: &str) -> bool {
+    const CAP_IPC_LOCK: u32 = 14;
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("CapEff:"))
+        .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())
+        .is_some_and(|caps| caps & (1 << CAP_IPC_LOCK) != 0)
+}
+
+/// `MemTotal` of `meminfo`, the text of `/proc/meminfo`, in bytes. That is all of the
+/// machine's memory: a cgroup's `memory.max` is not taken into account.
+fn mem_total(meminfo: &str) -> Option<u64> {
+    let kb = meminfo
+        .lines()
+        .find_map(|l| l.strip_prefix("MemTotal:"))?
+        .trim()
+        .strip_suffix("kB")?
+        .trim();
+    kb.parse::<u64>().ok()?.checked_mul(1024)
+}
+
 /// Buffers per queue pool: `wanted`, but no more than `depth`, since only entries in
 /// userspace hold one, and no more than a `u32` pool length allows; at least 1.
 fn pool_size(wanted: u32, depth: u32, buf: usize) -> u32 {
@@ -586,6 +693,101 @@ pub(crate) fn partition(n_queues: u16, n_threads: usize) -> Vec<Vec<u16>> {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    /// 48 queues of 8 buffers of 16 MiB are 6 GiB: refused past `RLIMIT_MEMLOCK` or half of
+    /// memory, with the arithmetic and the limit named; allowed within both
+    #[test]
+    fn registered_pools_are_refused_past_the_pin_budget() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let check = |memlock, mem_total| PinBudget { memlock, mem_total }.check(48, 8, 16 * MIB);
+        let err = check(Some(8 << 20), Some(188 * GIB)).unwrap_err();
+        assert!(
+            err.contains("would pin 6442450944 bytes (48 queues x 8 buffers x 16777216 bytes)"),
+            "{err}"
+        );
+        assert!(err.contains("RLIMIT_MEMLOCK is 8388608 bytes"), "{err}");
+        let err = check(None, Some(8 * GIB)).unwrap_err();
+        assert!(
+            err.contains("more than half of the 8589934592 bytes"),
+            "{err}"
+        );
+        assert_eq!(check(None, Some(188 * GIB)), Ok(()));
+        assert_eq!(check(Some(6 * GIB), Some(13 * GIB)), Ok(()));
+        assert_eq!(check(None, None), Ok(()));
+        assert!(check(Some(6 * GIB - 1), None).is_err());
+        assert!(check(None, Some(12 * GIB - 1)).is_err());
+        // Exactly half of memory, or exactly the limit, still fits
+        assert_eq!(check(None, Some(12 * GIB)), Ok(()));
+        assert_eq!(check(Some(6 * GIB), None), Ok(()));
+    }
+
+    /// The budget reads the soft limit, which `CAP_IPC_LOCK` (bit 14 of `CapEff`) or
+    /// `RLIM_INFINITY` lifts, and `MemTotal`
+    #[test]
+    fn the_pin_budget_follows_the_limit_the_capability_and_memtotal() {
+        const MEMINFO: &str = "MemFree:  100 kB\nMemTotal:       197604248 kB\nBuffers: 1 kB\n";
+        const MEM: Option<u64> = Some(197_604_248 * 1024);
+        let status = |caps: &str| format!("Name:\tfuser\nCapPrm:\t{caps}\nCapEff:\t{caps}\n");
+        let budget = |soft, status: &str, meminfo| PinBudget::from_parts(soft, status, meminfo);
+        let limited = PinBudget {
+            memlock: Some(8 << 20),
+            mem_total: MEM,
+        };
+        assert_eq!(
+            budget(Some(8 << 20), &status("0000000000000000"), MEMINFO),
+            limited
+        );
+        // Every other capability, without CAP_IPC_LOCK
+        assert_eq!(
+            budget(Some(8 << 20), &status("000001ffffffbfff"), MEMINFO),
+            limited
+        );
+        let unlimited = PinBudget {
+            memlock: None,
+            mem_total: MEM,
+        };
+        assert_eq!(
+            budget(Some(8 << 20), &status("0000000000004000"), MEMINFO),
+            unlimited
+        );
+        assert_eq!(
+            budget(Some(8 << 20), &status("000001ffffffffff"), MEMINFO),
+            unlimited
+        );
+        let infinity = Some(nix::sys::resource::RLIM_INFINITY);
+        assert_eq!(
+            budget(infinity, &status("0000000000000000"), MEMINFO),
+            unlimited
+        );
+        assert_eq!(
+            budget(None, &status("0000000000000000"), MEMINFO),
+            unlimited
+        );
+        // Unreadable status is no capability; unreadable meminfo, no memory figure
+        assert_eq!(budget(Some(8 << 20), "", MEMINFO), limited);
+        assert_eq!(budget(Some(8 << 20), "CapEff:\tzz\n", MEMINFO), limited);
+        assert_eq!(
+            budget(Some(8 << 20), "", "MemTotal: 12 MB\n"),
+            PinBudget {
+                memlock: Some(8 << 20),
+                mem_total: None,
+            }
+        );
+    }
+
+    /// `of_this_process` is `from_parts` of this process's own limit and /proc files
+    #[test]
+    fn the_pin_budget_of_this_process_reads_this_process() {
+        let soft = nix::sys::resource::getrlimit(nix::sys::resource::Resource::RLIMIT_MEMLOCK)
+            .ok()
+            .map(|(soft, _)| soft);
+        let status = fs::read_to_string("/proc/self/status").unwrap();
+        let meminfo = fs::read_to_string("/proc/meminfo").unwrap();
+        let budget = PinBudget::of_this_process();
+        assert_eq!(budget, PinBudget::from_parts(soft, &status, &meminfo));
+        assert!(budget.mem_total.is_some_and(|mem| mem > 0), "{budget:?}");
+    }
 
     /// The probe answers by filesystem: tmpfs and ext4 punt buffered writes, xfs and btrfs do
     /// them inline; a file is no directory to probe
@@ -712,17 +914,38 @@ mod test {
     /// Before any pool is pinned a failure may fall back to `/dev/fuse`; after, it refuses
     #[test]
     fn failures_after_registration_refuse() {
-        let err = || io::Error::other("io_uring_setup failed (EPERM)");
+        let eperm = || io::Error::from_raw_os_error(libc::EPERM);
         assert!(matches!(
-            NewError::after_registration(false, err()),
+            NewError::after_registration(false, Some("io_uring_setup"), eperm()),
             NewError::Unavailable(_)
         ));
-        match NewError::after_registration(true, err()) {
-            NewError::Refused { errno, err } => {
-                assert_eq!(errno, libc::EIO);
-                assert_eq!(err.to_string(), "io_uring_setup failed (EPERM)");
+        // The OS errno answers INIT, not the errno of the error's kind (EACCES for EPERM, EIO
+        // for EMFILE), and the error says what failed
+        for (what, errno, text) in [
+            (
+                Some("io_uring_setup"),
+                libc::EPERM,
+                "io_uring_setup failed (",
+            ),
+            (
+                Some("creating the ring threads"),
+                libc::EMFILE,
+                "creating the ring threads failed (",
+            ),
+            (None, libc::ENFILE, ""),
+        ] {
+            let cause = io::Error::from_raw_os_error(errno);
+            let shown = format!("{text}{cause}");
+            match NewError::after_registration(true, what, cause) {
+                NewError::Refused {
+                    errno: answered,
+                    err,
+                } => {
+                    assert_eq!(answered, errno, "{err}");
+                    assert!(err.to_string().starts_with(&shown), "{err}");
+                }
+                other => panic!("{other}"),
             }
-            other => panic!("{other}"),
         }
         let NewError::Refused { errno, .. } =
             NewError::refused(io::Error::from_raw_os_error(libc::ENOMEM))

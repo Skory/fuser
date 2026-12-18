@@ -6,8 +6,10 @@
 #
 # The guest sees the repository at /work (read-only) and vm/out read-write at /var/out; its
 # root is the image's filesystem with tmpfs over /tmp, /var and /etc. Environment:
-#   KERNEL    v7.3.9 (default): a prebuilt Ubuntu mainline kernel, downloaded once; or the
-#             path of a built kernel tree under /work
+#   KERNEL    v7.3.9 (default): a prebuilt Ubuntu mainline kernel, downloaded once;
+#             7.3.9-debug: the KASAN and lockdep build of vm/kernel/build-debug.sh, at
+#             $VM_CACHE/7.3.9-debug/bzImage, booted only if its sha256 is the one pinned in
+#             vm/kernel/7.3.9-debug.sha256; or the path of a built kernel tree under /work
 #   CPUS (4), MEM (4G)
 #   CPUSET    host CPUs of the container (0-7, the P-cores of an i7-1260P; "" for all)
 #   VM_CACHE  host directory caching the downloaded kernels (vm/.cache)
@@ -18,7 +20,8 @@
 #             a guest that drops its caches reads them from the host's device
 #   IMAGE     fuser-uring-vm
 # A prebuilt kernel's debs must match vm/kernels.sha256 (Ubuntu's published checksums); one
-# not listed there runs with a warning.
+# not listed there runs with a warning. The kernel unpacked from them must also match
+# vm/kernel/$KERNEL.sha256 where that file exists (v7.3.9).
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 kernel=${KERNEL:-v7.3.9}
@@ -26,6 +29,15 @@ cache=${VM_CACHE:-$root/vm/.cache}
 name=${VM_NAME:-fuser-vm-$$}
 cpuset=${CPUSET-0-7}
 mkdir -p "$cache" "$root/vm/out"
+case $kernel in
+  7.3.9-debug)
+    if ! (cd "$cache/$kernel" 2>/dev/null && sha256sum -c --quiet "$root/vm/kernel/$kernel.sha256"); then
+      echo "vm.sh: $cache/$kernel/bzImage is missing or not the build pinned in" \
+        "vm/kernel/$kernel.sha256; build it with vm/kernel/build-debug.sh (vm/README.md)" >&2
+      exit 1
+    fi
+    kernel=/root/.cache/virtme-ng/$kernel/bzImage ;;
+esac
 
 sampler=
 if [ -n "${HOST_LOAD:-}" ]; then
@@ -63,6 +75,12 @@ docker run --rm --name "$name" -e CPUS="${CPUS:-4}" -e MEM="${MEM:-4G}" -e DISKS
             echo "vm.sh: kernel $kernel is not pinned in vm/kernels.sha256" >&2
           elif ! (cd /root/.cache/virtme-ng && echo "$sums" | sha256sum -c --quiet); then
             echo "vm.sh: kernel $kernel does not match vm/kernels.sha256" >&2
+            give_back; exit 3
+          fi
+          # The kernel unpacked from the debs, which vng boots, is checked too where it is pinned
+          if [ -f "/work/vm/kernel/$kernel.sha256" ] \
+            && ! (cd "$d/boot" && sha256sum -c --quiet "/work/vm/kernel/$kernel.sha256"); then
+            echo "vm.sh: $d/boot does not match vm/kernel/$kernel.sha256" >&2
             give_back; exit 3
           fi
           [ -e "$d/lib" ] || ln -s usr/lib "$d/lib" ;;

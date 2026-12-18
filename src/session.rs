@@ -603,7 +603,7 @@ impl<FS: Filesystem> Session<FS> {
             };
             let res = filesystem.init(Request::ref_cast(request.header()), &mut config);
             if let Err(error) = res {
-                let errno = Errno::from_i32(error.raw_os_error().unwrap_or(0));
+                let errno = Errno::of_io_error(&error);
                 <ReplyRaw as Reply>::new(request.unique(), ReplySender::Channel(self.ch.sender()))
                     .send_ll(&ResponseErrno(errno));
                 return Err(error);
@@ -1509,13 +1509,7 @@ mod test {
 
         // Teardown intentionally leaves the dead mount in the mount table (the
         // same as libfuse); detach it so the tempdir can be removed
-        let _ = nix::mount::umount2(&mountpoint, nix::mount::MntFlags::MNT_DETACH);
-        for fusermount in ["fusermount3", "fusermount"] {
-            let _ = std::process::Command::new(fusermount)
-                .args(["-u", "-q", "-z", "--"])
-                .arg(&mountpoint)
-                .status();
-        }
+        detach(&mountpoint);
         ManuallyDrop::into_inner(tmp);
     }
 
@@ -3813,6 +3807,23 @@ mod test {
         ManuallyDrop::into_inner(tmp);
     }
 
+    /// Whether nothing is mounted at `mountpoint` any longer: it had no mount, or its mount
+    /// is detached lazily, with `umount2` or, where that needs root, as it does for a mount
+    /// that `fusermount3` made, with `fusermount3 -u -z`. A mountinfo that cannot be read
+    /// counts as a mount still there
+    pub(super) fn detach(mountpoint: &Path) -> bool {
+        mounts_at(mountpoint).is_ok_and(|mounts| mounts.is_empty())
+            || nix::mount::umount2(mountpoint, nix::mount::MntFlags::MNT_DETACH).is_ok()
+            || ["fusermount3", "fusermount"].iter().any(|bin| {
+                std::process::Command::new(bin)
+                    .args(["-u", "-z"])
+                    .arg(mountpoint)
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .is_ok_and(|status| status.success())
+            })
+    }
+
     /// The fusectl abort file for the FUSE mount at `mountpoint`: the connection
     /// directory is named after the mount's anonymous device number.
     pub(super) fn fusectl_abort_path(mountpoint: &Path) -> Option<std::path::PathBuf> {
@@ -4374,6 +4385,8 @@ pub(crate) mod uring_test {
         fills: Arc<AtomicUsize>,
         /// `init` negotiates `FUSE_ABORT_ERROR`
         abort_error: bool,
+        /// `init` fails with an error of this kind, which has no OS errno
+        init_error: Option<io::ErrorKind>,
         /// `read` of `hello.txt` was dispatched
         hello_read: Option<mpsc::Sender<Instant>>,
         /// `read` of `other.txt` was dispatched
@@ -4444,6 +4457,9 @@ pub(crate) mod uring_test {
 
     impl Filesystem for RingFs {
         fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> io::Result<()> {
+            if let Some(kind) = self.init_error {
+                return Err(io::Error::new(kind, "deliberate init failure"));
+            }
             if self.abort_error {
                 let _ = config.add_capabilities(InitFlags::FUSE_ABORT_ERROR);
             }
@@ -4637,28 +4653,11 @@ pub(crate) mod uring_test {
                 if let Some(abort) = super::test::fusectl_abort_path(&self.mountpoint) {
                     let _ = std::fs::write(abort, b"1");
                 }
-                if !detach(&self.mountpoint) {
+                if !super::test::detach(&self.mountpoint) {
                     std::mem::forget(tmp);
                 }
             }
         }
-    }
-
-    /// Whether nothing is mounted at `mountpoint` any longer: it had no mount, or its mount
-    /// is detached lazily, with `umount2` or, where that needs root, as it does for a mount
-    /// that `fusermount3` made, with `fusermount3 -u -z`. A mountinfo that cannot be read
-    /// counts as a mount still there
-    fn detach(mountpoint: &Path) -> bool {
-        super::test::mounts_at(mountpoint).is_ok_and(|mounts| mounts.is_empty())
-            || nix::mount::umount2(mountpoint, nix::mount::MntFlags::MNT_DETACH).is_ok()
-            || ["fusermount3", "fusermount"].iter().any(|bin| {
-                std::process::Command::new(bin)
-                    .args(["-u", "-z"])
-                    .arg(mountpoint)
-                    .stderr(std::process::Stdio::null())
-                    .status()
-                    .is_ok_and(|status| status.success())
-            })
     }
 
     /// A failed test whose mount is gone already, as when its session was dropped first,
@@ -4671,7 +4670,7 @@ pub(crate) mod uring_test {
             super::test::mounts_at(&mountpoint).unwrap(),
             Vec::<String>::new()
         );
-        assert!(detach(&mountpoint), "nothing is mounted there");
+        assert!(super::test::detach(&mountpoint), "nothing is mounted there");
         drop(m);
         assert!(
             !mountpoint.exists(),
@@ -6656,6 +6655,97 @@ pub(crate) mod uring_test {
         }
     }
 
+    /// The ring modes a session can be asked for, with the mode it must then report
+    fn ring_modes() -> [(IoUringMode, Config); 4] {
+        [
+            (
+                IoUringMode::PerEntry,
+                Config {
+                    io_uring_bufpool: false,
+                    ..ring_config()
+                },
+            ),
+            (IoUringMode::Bufpool, ring_config()),
+            (
+                IoUringMode::Bufpool,
+                Config {
+                    io_uring_register_bufpool: true,
+                    ..ring_config()
+                },
+            ),
+            (
+                IoUringMode::ZeroCopy,
+                Config {
+                    io_uring_zero_copy: true,
+                    ..ring_config()
+                },
+            ),
+        ]
+    }
+
+    /// Dropping a session while the filesystem holds requests, in every ring mode: the drop
+    /// detaches the mount, which the held clients keep alive, so it stops waiting for the
+    /// connection to end after `UNMOUNT_WAIT` and leaves the session serving them; once they
+    /// are answered the connection ends, and so must the session, with no ring thread left
+    #[test]
+    fn dropping_a_session_with_requests_in_flight_leaves_no_ring_thread() {
+        let _serial = serial();
+        if let Some(why) = uring_unavailable() {
+            eprintln!("skipping dropping_a_session_with_requests_in_flight: {why}");
+            return;
+        }
+        const CLIENTS: usize = 4;
+        for (want, config) in ring_modes() {
+            let m = Mounted::new();
+            let held = Arc::new(Mutex::new(Vec::new()));
+            let fs = RingFs {
+                hold_getattr: Some(held.clone()),
+                ..RingFs::default()
+            };
+            let session = m.session(fs, &config);
+            let mode = session.io_uring_mode();
+            let bg = session.spawn().unwrap();
+            if mode != want {
+                // Pools need Linux 7.3, zero-copy CAP_SYS_ADMIN as well
+                eprintln!("skipping {want:?}: the session got {mode:?}");
+                umount_and_join_within(bg, Duration::from_secs(5)).unwrap();
+                m.finish();
+                continue;
+            }
+            let stats: Vec<_> = (0..CLIENTS)
+                .map(|_| {
+                    let path = m.mountpoint.clone();
+                    thread::spawn(move || std::fs::metadata(path).map(drop))
+                })
+                .collect();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while held.lock().len() < CLIENTS {
+                assert!(
+                    Instant::now() < deadline,
+                    "{mode:?}: {} of {CLIENTS} requests arrived",
+                    held.lock().len()
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                drop(bg);
+                let _ = tx.send(());
+            });
+            rx.recv_timeout(UNMOUNT_WAIT + Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("{mode:?}: dropping the session blocked"));
+            for reply in held.lock().drain(..) {
+                reply.attr(&Duration::ZERO, &RingFs::attr(INodeNo::ROOT));
+            }
+            for stat in stats {
+                stat.join().unwrap().unwrap();
+            }
+            super::test::detach(&m.mountpoint);
+            m.finish();
+        }
+    }
+
     /// With depth 1 and a request held on every queue nothing of the ring's is in the kernel
     #[test]
     fn teardown_ends_a_ring_whose_entries_are_all_held() {
@@ -6776,7 +6866,7 @@ pub(crate) mod uring_test {
         assert!(logged(log::Level::Error, &format!("leaking {}", reserved_bytes(1))).is_empty());
 
         // The dead mount stays in the table after an abort, as after any abort
-        let _ = nix::mount::umount2(&m.mountpoint, nix::mount::MntFlags::MNT_DETACH);
+        super::test::detach(&m.mountpoint);
         m.finish();
     }
 
@@ -6981,7 +7071,7 @@ pub(crate) mod uring_test {
         );
         assert!(logged(log::Level::Error, "ring 0").is_empty());
         // The dead mount stays in the table after an abort, as after any abort
-        let _ = nix::mount::umount2(&m.mountpoint, nix::mount::MntFlags::MNT_DETACH);
+        super::test::detach(&m.mountpoint);
         m.finish();
     }
 
@@ -7076,7 +7166,7 @@ pub(crate) mod uring_test {
         assert!(reader.join().unwrap().is_err(), "the aborted read fails");
         umount_and_join_within(bg, Duration::from_secs(5))
             .expect("session must end cleanly after the connection was aborted");
-        let _ = nix::mount::umount2(&m.mountpoint, nix::mount::MntFlags::MNT_DETACH);
+        super::test::detach(&m.mountpoint);
         m.finish();
     }
 
@@ -7109,6 +7199,16 @@ pub(crate) mod uring_test {
     /// `Session::from_fd` over a socketpair standing in for the kernel; `close_peer` closes the
     /// kernel end first so the INIT reply cannot be written
     fn from_fd_over_socketpair(
+        flags: InitFlags,
+        close_peer: bool,
+        config: Config,
+    ) -> (io::Result<Session<RingFs>>, OwnedFd) {
+        from_fd_over_socketpair_with(RingFs::default(), flags, close_peer, config)
+    }
+
+    /// `from_fd_over_socketpair` serving `fs`
+    fn from_fd_over_socketpair_with(
+        fs: RingFs,
         flags: InitFlags,
         close_peer: bool,
         config: Config,
@@ -7155,9 +7255,43 @@ pub(crate) mod uring_test {
             kernel
         };
         (
-            Session::from_fd(RingFs::default(), daemon, SessionACL::Owner, config),
+            Session::from_fd(fs, daemon, SessionACL::Owner, config),
             kernel,
         )
+    }
+
+    /// A failed `init` answers INIT with the errno of its error's kind, and `Session::from_fd`
+    /// returns that error
+    #[test]
+    fn a_failed_init_answers_with_the_errno_of_its_cause() {
+        let _serial = serial();
+        for (kind, errno) in [
+            (io::ErrorKind::InvalidInput, libc::EINVAL),
+            (io::ErrorKind::PermissionDenied, libc::EACCES),
+            (io::ErrorKind::OutOfMemory, libc::ENOMEM),
+            (io::ErrorKind::Other, libc::EIO),
+        ] {
+            let fs = RingFs {
+                init_error: Some(kind),
+                ..RingFs::default()
+            };
+            let (session, kernel) = from_fd_over_socketpair_with(
+                fs,
+                InitFlags::FUSE_ASYNC_READ,
+                false,
+                Config::default(),
+            );
+            let Err(err) = session else {
+                panic!("{kind:?}: the session started");
+            };
+            assert_eq!(err.kind(), kind);
+            assert_eq!(err.to_string(), "deliberate init failure");
+            let mut reply = [0u8; 64];
+            let n = nix::unistd::read(&kernel, &mut reply).unwrap();
+            assert_eq!(n, 16, "{kind:?}: an error reply is a bare fuse_out_header");
+            let error = i32::from_ne_bytes(reply[4..8].try_into().unwrap());
+            assert_eq!(error, -errno, "{kind:?}");
+        }
     }
 
     #[test]

@@ -261,16 +261,65 @@ impl Errno {
         self.0.get()
     }
 }
-impl From<std::io::Error> for Errno {
-    fn from(err: std::io::Error) -> Self {
-        let errno = err.raw_os_error().unwrap_or(0);
-        Errno::from_i32(errno)
+impl Errno {
+    /// The errno of `err`: its OS error, else the errno of its kind.
+    pub(crate) fn of_io_error(err: &std::io::Error) -> Errno {
+        err.raw_os_error()
+            .map_or_else(|| Errno::from(err.kind()), Errno::from_i32)
     }
 }
+/// The OS error of `err`, else the errno of its kind (see `From<io::ErrorKind>`).
+impl From<std::io::Error> for Errno {
+    fn from(err: std::io::Error) -> Self {
+        Errno::of_io_error(&err)
+    }
+}
+/// The errno that `std` reads as this kind, `EIO` for the kinds that have none (`Other`,
+/// `UnexpectedEof`, `WriteZero` and those newer than this mapping, such as `InvalidFilename`,
+/// which Rust 1.85 cannot name and `std` reads from `ENAMETOOLONG`). `InvalidData` is `EINVAL`,
+/// and `Unsupported` is `EOPNOTSUPP` rather than `ENOSYS`, which a FUSE reply reserves for an
+/// unimplemented operation.
 impl From<std::io::ErrorKind> for Errno {
-    fn from(x: std::io::ErrorKind) -> Self {
-        let err: std::io::Error = x.into();
-        err.into()
+    fn from(kind: std::io::ErrorKind) -> Self {
+        use std::io::ErrorKind;
+        let errno = match kind {
+            ErrorKind::NotFound => libc::ENOENT,
+            ErrorKind::PermissionDenied => libc::EACCES,
+            ErrorKind::ConnectionRefused => libc::ECONNREFUSED,
+            ErrorKind::ConnectionReset => libc::ECONNRESET,
+            ErrorKind::HostUnreachable => libc::EHOSTUNREACH,
+            ErrorKind::NetworkUnreachable => libc::ENETUNREACH,
+            ErrorKind::ConnectionAborted => libc::ECONNABORTED,
+            ErrorKind::NotConnected => libc::ENOTCONN,
+            ErrorKind::AddrInUse => libc::EADDRINUSE,
+            ErrorKind::AddrNotAvailable => libc::EADDRNOTAVAIL,
+            ErrorKind::NetworkDown => libc::ENETDOWN,
+            ErrorKind::BrokenPipe => libc::EPIPE,
+            ErrorKind::AlreadyExists => libc::EEXIST,
+            ErrorKind::WouldBlock => libc::EAGAIN,
+            ErrorKind::NotADirectory => libc::ENOTDIR,
+            ErrorKind::IsADirectory => libc::EISDIR,
+            ErrorKind::DirectoryNotEmpty => libc::ENOTEMPTY,
+            ErrorKind::ReadOnlyFilesystem => libc::EROFS,
+            ErrorKind::StaleNetworkFileHandle => libc::ESTALE,
+            ErrorKind::InvalidInput | ErrorKind::InvalidData => libc::EINVAL,
+            ErrorKind::TimedOut => libc::ETIMEDOUT,
+            ErrorKind::StorageFull => libc::ENOSPC,
+            ErrorKind::NotSeekable => libc::ESPIPE,
+            ErrorKind::QuotaExceeded => libc::EDQUOT,
+            ErrorKind::FileTooLarge => libc::EFBIG,
+            ErrorKind::ResourceBusy => libc::EBUSY,
+            ErrorKind::ExecutableFileBusy => libc::ETXTBSY,
+            ErrorKind::Deadlock => libc::EDEADLK,
+            ErrorKind::CrossesDevices => libc::EXDEV,
+            ErrorKind::TooManyLinks => libc::EMLINK,
+            ErrorKind::ArgumentListTooLong => libc::E2BIG,
+            ErrorKind::Interrupted => libc::EINTR,
+            ErrorKind::Unsupported => libc::EOPNOTSUPP,
+            ErrorKind::OutOfMemory => libc::ENOMEM,
+            _ => libc::EIO,
+        };
+        Errno::from_i32(errno)
     }
 }
 impl From<Errno> for i32 {
@@ -301,6 +350,73 @@ pub(crate) mod test {
     use std::ops::DerefMut;
 
     use zerocopy::IntoBytes;
+
+    use super::Errno;
+
+    /// An error kind becomes the errno that `std` reads back as that kind, and an OS error
+    /// keeps its own errno
+    #[test]
+    fn errno_of_an_error_kind_reads_back_as_that_kind() {
+        use std::io::Error;
+        use std::io::ErrorKind::*;
+        for kind in [
+            NotFound,
+            PermissionDenied,
+            ConnectionRefused,
+            ConnectionReset,
+            HostUnreachable,
+            NetworkUnreachable,
+            ConnectionAborted,
+            NotConnected,
+            AddrInUse,
+            AddrNotAvailable,
+            NetworkDown,
+            BrokenPipe,
+            AlreadyExists,
+            WouldBlock,
+            NotADirectory,
+            IsADirectory,
+            DirectoryNotEmpty,
+            ReadOnlyFilesystem,
+            StaleNetworkFileHandle,
+            InvalidInput,
+            TimedOut,
+            StorageFull,
+            NotSeekable,
+            QuotaExceeded,
+            FileTooLarge,
+            ResourceBusy,
+            ExecutableFileBusy,
+            Deadlock,
+            CrossesDevices,
+            TooManyLinks,
+            ArgumentListTooLong,
+            Interrupted,
+            OutOfMemory,
+        ] {
+            let errno = Errno::from(kind);
+            assert_eq!(
+                Error::from_raw_os_error(errno.code()).kind(),
+                kind,
+                "{kind:?}"
+            );
+            assert_eq!(
+                Errno::from(Error::new(kind, "no OS errno")),
+                errno,
+                "{kind:?}"
+            );
+        }
+        assert_eq!(Errno::from(InvalidData), Errno::EINVAL);
+        // Not ENOSYS, which std reads as Unsupported but a FUSE reply as "not implemented"
+        assert_eq!(Errno::from(Unsupported), Errno::from_i32(libc::EOPNOTSUPP));
+        for kind in [Other, UnexpectedEof, WriteZero] {
+            assert_eq!(Errno::from(kind), Errno::EIO, "{kind:?}");
+        }
+        assert_eq!(
+            Errno::from(Error::from_raw_os_error(libc::ENOSYS)),
+            Errno::ENOSYS
+        );
+    }
 
     /// If we want to be able to cast bytes to our fuse C struct types we need it
     /// to be aligned.  This struct helps getting &[u8]s which are 8 byte aligned.

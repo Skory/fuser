@@ -13,6 +13,7 @@ use tokio::process::Command;
 use crate::ansi::green;
 use crate::canonical_temp_dir::CanonicalTempDir;
 use crate::cargo::cargo_build_example;
+use crate::commands::simple::concurrent_creates;
 use crate::features::Feature;
 use crate::fusermount::Fusermount;
 use crate::mount_util::wait_for_fuse_mount;
@@ -62,7 +63,8 @@ fn is_ring_ready(line: &str) -> bool {
 /// on a kernel with pools the resident ring memory of `hello` is reported for both modes.
 /// On a kernel with pools, `hello` and the writers run again with the pools registered as
 /// io_uring fixed buffers, and an unprivileged session that asks for registered pools beyond
-/// its `RLIMIT_MEMLOCK` must fail to start with an error naming the limit.
+/// its `RLIMIT_MEMLOCK` must fail to start with an error naming the limit, as must a root one
+/// whose pools would pin more than half of memory.
 pub(crate) async fn run_io_uring_tests() -> anyhow::Result<()> {
     let enable_uring = uring_enabled().await;
     let pools = kernel_has_bufpool()?;
@@ -84,7 +86,9 @@ pub(crate) async fn run_io_uring_tests() -> anyhow::Result<()> {
 
     let simple_exe = cargo_build_example("simple", &[Feature::IoUring]).await?;
     concurrent_writers(&simple_exe, mode, &[]).await?;
+    concurrent_creates(&simple_exe, &["--io-uring"]).await?;
     if pools {
+        concurrent_creates(&simple_exe, &["--io-uring", "--no-io-uring-bufpool"]).await?;
         hello_read(&hello_exe, enable_uring, &[REGISTER], BUFPOOL).await?;
         concurrent_writers(&simple_exe, mode, &[REGISTER]).await?;
         // Below the first pool, and between one pool and all of them (finding 1 of verify-E3:
@@ -96,6 +100,9 @@ pub(crate) async fn run_io_uring_tests() -> anyhow::Result<()> {
             &["--io-uring-bufpool-buffers", "1"],
         )
         .await?;
+        if nix::unistd::geteuid().is_root() {
+            half_memory_refusal(&simple_exe).await?;
+        }
     }
 
     if pools {
@@ -473,16 +480,96 @@ async fn memlock_refusal(exe: &Path, limit_kib: u32, extra: &[&str]) -> anyhow::
     if out.status.success() {
         bail!("simple started with registered pools beyond RLIMIT_MEMLOCK:\n{log}");
     }
-    let Some(refusal) = log
-        .lines()
-        .find(|line| line.contains(&format!("RLIMIT_MEMLOCK is {} bytes", limit_kib * 1024)))
-    else {
+    // The check before pinning says what the pools would pin; the kernel's refusal, which
+    // comes after pinning what fits, names the limit too but not that
+    let Some(refusal) = log.lines().find(|line| {
+        line.contains("registered buffer pools would pin")
+            && line.contains(&format!("RLIMIT_MEMLOCK is {} bytes", limit_kib * 1024))
+    }) else {
         bail!(
-            "the error does not name RLIMIT_MEMLOCK ({}):\n{log}",
+            "the error is not the refusal before pinning that names RLIMIT_MEMLOCK ({}):\n{log}",
             out.status
         );
     };
     green!("OK registered pools beyond a {limit_kib} KiB RLIMIT_MEMLOCK refused: {refusal}");
+    Ok(())
+}
+
+/// The payload buffer `simple` registers: its 16 MiB `max_write`.
+const SIMPLE_BUF: u64 = 16 << 20;
+
+/// `simple` with registered pools of enough buffers to pin more than half of memory, as root,
+/// whom `RLIMIT_MEMLOCK` does not limit: the session must not start, the error must give the
+/// bytes, and nothing may stay mounted.
+async fn half_memory_refusal(exe: &Path) -> anyhow::Result<()> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").context("reading meminfo")?;
+    let mem_kb: u64 = meminfo
+        .lines()
+        .find_map(|l| l.strip_prefix("MemTotal:"))
+        .and_then(|v| v.trim().strip_suffix("kB"))
+        .and_then(|v| v.trim().parse().ok())
+        .context("no MemTotal")?;
+    let possible = std::fs::read_to_string("/sys/devices/system/cpu/possible")
+        .context("reading the possible CPUs")?;
+    let queues: u64 = possible
+        .trim()
+        .rsplit(['-', ','])
+        .next()
+        .and_then(|last| last.parse::<u64>().ok())
+        .context("unparsable possible CPUs")?
+        + 1;
+    let bufs = mem_kb * 1024 / 2 / (queues * SIMPLE_BUF) + 1;
+    if bufs > 255 {
+        eprintln!("skipping the half-memory refusal: it needs {bufs} buffers per pool");
+        return Ok(());
+    }
+    let data = tempfile::tempdir().context("Failed to create the data dir")?;
+    let dir = CanonicalTempDir::new()?;
+    let bufs = bufs.to_string();
+    eprintln!("Starting simple {REGISTER} with {queues} queues x {bufs} buffers of 16 MiB");
+    let out = tokio::time::timeout(
+        Duration::from_secs(60),
+        Command::new(exe)
+            .arg("--data-dir")
+            .arg(data.path())
+            .arg("--mount-point")
+            .arg(dir.path())
+            .args(["--io-uring", REGISTER, "--io-uring-queue-depth", &bufs])
+            .args(["--io-uring-bufpool-buffers", &bufs])
+            .env(Fusermount::ENV_VAR, Fusermount::False.as_path())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .context("simple did not exit in 60 s")?
+    .context("Failed to run simple")?;
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mounts = std::fs::read_to_string("/proc/self/mounts").context("reading mounts")?;
+    let path = dir.path().to_str().context("Mount path is not UTF-8")?;
+    if mounts
+        .lines()
+        .any(|line| line.split(' ').nth(1) == Some(path))
+    {
+        let _ = std::process::Command::new("umount").arg(path).status();
+        bail!("{path} is still mounted after the refused start:\n{log}");
+    }
+    if out.status.success() {
+        bail!("simple started with registered pools of more than half of memory:\n{log}");
+    }
+    let Some(refusal) = log
+        .lines()
+        .find(|line| line.contains("more than half of the"))
+    else {
+        bail!(
+            "the error does not give the memory ({}):\n{log}",
+            out.status
+        );
+    };
+    green!("OK registered pools of more than half of memory refused: {refusal}");
     Ok(())
 }
 

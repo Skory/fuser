@@ -234,6 +234,20 @@ Bug fixes:
 * Android: `XattrFlags` and `FallocateFlags` have their named flags, as on Linux
 * A WRITE whose size disagrees with the data that follows it is refused as malformed instead of
   panicking
+* `Config::io_uring_register_bufpool`: a session refuses to start, before it pins anything, when
+  its pools would pin more than `RLIMIT_MEMLOCK` (for a process without `CAP_IPC_LOCK`) or more
+  than half of physical memory, and says how many bytes (queues x buffers x buffer size). With
+  the defaults a 48-CPU machine would pin 6 GiB
+* An `io::Error` without an OS error converts to the `Errno` of its kind (`InvalidInput` is
+  `EINVAL`, `NotFound` is `ENOENT`, `Unsupported` is `EOPNOTSUPP`, ...) instead of always to
+  `EIO`, and so does an `io::ErrorKind`; one with an OS error converts to that errno, as before.
+  The kernel's INIT is answered with the errno of the error, its OS errno or else that of its
+  kind, rather than always `EIO`, when `init()` fails, and when the io_uring setup is refused
+  (registered pools past the pin budget, or `io_uring_setup`, the ring setup or the ring
+  threads failing once pools are pinned)
+* The `simple` example serves one request at a time with `--n-threads` above 1, as its async
+  API mode does. Concurrent creates used to give files the same inode number, and could panic
+  the server
 * A mount through fusermount receives the `/dev/fuse` descriptor close-on-exec on Linux, Android
   and the BSDs. A process that another thread of the program started while fusermount ran used
   to inherit the device, and kept the connection open

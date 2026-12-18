@@ -3783,6 +3783,7 @@ mod tests {
     use std::sync::atomic::AtomicU64;
     use std::sync::mpsc;
     use std::thread;
+    use std::time::Instant;
     use std::time::UNIX_EPOCH;
 
     #[cfg(feature = "tokio")]
@@ -5355,14 +5356,24 @@ mod tests {
     /// No request is answered for a while: long enough for one that was interrupted, and is
     /// dropped for it, to be
     fn assert_unanswered(kernel: &mut UnixStream) {
-        kernel
-            .set_read_timeout(Some(Duration::from_millis(200)))
-            .unwrap();
-        let unanswered = kernel.read(&mut [0; 16]).unwrap_err();
-        assert!(matches!(
-            unanswered.kind(),
-            ErrorKind::WouldBlock | ErrorKind::TimedOut
-        ));
+        let deadline = Instant::now() + Duration::from_millis(200);
+        // A read with a timeout fails with EINTR whenever the thread is woken for a signal,
+        // even one restarted elsewhere: that is no answer, so wait out the rest
+        let unanswered = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break None;
+            }
+            kernel.set_read_timeout(Some(left)).unwrap();
+            match kernel.read(&mut [0; 16]) {
+                Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    break None;
+                }
+                answered => break Some(answered),
+            }
+        };
+        assert!(unanswered.is_none(), "answered: {unanswered:?}");
         kernel
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();

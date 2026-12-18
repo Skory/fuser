@@ -284,42 +284,55 @@ fn pool_offset(
 /// Whether the kernel's request for `opcode` has out-arguments, as `fs/fuse` builds them in
 /// Linux 7.3: the opcodes whose replies carry more than a `fuse_out_header`.
 ///
-/// An opcode missing here is treated as having none: the request then gets no buffer, and a
-/// reply payload for it is refused rather than written to buffer 0, which another entry of
-/// the queue may hold.
+/// An opcode fuser does not know (`FUSE_SETUPMAPPING` and `FUSE_REMOVEMAPPING` in 7.3) is
+/// treated as having none: the request then gets no buffer, and its `ENOSYS` reply needs none.
+/// A reply payload for it would be refused rather than written to buffer 0, which another
+/// entry of the queue may hold.
 fn has_out_args(opcode: u32) -> bool {
+    fuse_opcode::try_from(opcode).is_ok_and(opcode_has_out_args)
+}
+
+/// The kernel's table for the opcodes fuser knows. No wildcard arm: an opcode added to
+/// `fuse_opcode` does not build until it is classified here.
+fn opcode_has_out_args(opcode: fuse_opcode) -> bool {
     use fuse_opcode::*;
-    matches!(
-        fuse_opcode::try_from(opcode),
-        Ok(FUSE_LOOKUP
-            | FUSE_GETATTR
-            | FUSE_SETATTR
-            | FUSE_READLINK
-            | FUSE_SYMLINK
-            | FUSE_MKNOD
-            | FUSE_MKDIR
-            | FUSE_LINK
-            | FUSE_OPEN
-            | FUSE_READ
-            | FUSE_WRITE
-            | FUSE_STATFS
-            | FUSE_GETXATTR
-            | FUSE_LISTXATTR
-            | FUSE_INIT
-            | FUSE_OPENDIR
-            | FUSE_READDIR
-            | FUSE_GETLK
-            | FUSE_CREATE
-            | FUSE_BMAP
-            | FUSE_IOCTL
-            | FUSE_POLL
-            | FUSE_READDIRPLUS
-            | FUSE_LSEEK
-            | FUSE_COPY_FILE_RANGE
-            | FUSE_COPY_FILE_RANGE_64
-            | FUSE_TMPFILE
-            | FUSE_STATX)
-    )
+    match opcode {
+        FUSE_LOOKUP
+        | FUSE_GETATTR
+        | FUSE_SETATTR
+        | FUSE_READLINK
+        | FUSE_SYMLINK
+        | FUSE_MKNOD
+        | FUSE_MKDIR
+        | FUSE_LINK
+        | FUSE_OPEN
+        | FUSE_READ
+        | FUSE_WRITE
+        | FUSE_STATFS
+        | FUSE_GETXATTR
+        | FUSE_LISTXATTR
+        | FUSE_INIT
+        | FUSE_OPENDIR
+        | FUSE_READDIR
+        | FUSE_GETLK
+        | FUSE_CREATE
+        | FUSE_BMAP
+        | FUSE_IOCTL
+        | FUSE_POLL
+        | FUSE_READDIRPLUS
+        | FUSE_LSEEK
+        | FUSE_COPY_FILE_RANGE
+        | FUSE_COPY_FILE_RANGE_64
+        | FUSE_TMPFILE
+        | FUSE_STATX
+        | CUSE_INIT => true,
+        FUSE_FORGET | FUSE_UNLINK | FUSE_RMDIR | FUSE_RENAME | FUSE_RELEASE | FUSE_FSYNC
+        | FUSE_SETXATTR | FUSE_REMOVEXATTR | FUSE_FLUSH | FUSE_RELEASEDIR | FUSE_FSYNCDIR
+        | FUSE_SETLK | FUSE_SETLKW | FUSE_ACCESS | FUSE_INTERRUPT | FUSE_DESTROY
+        | FUSE_NOTIFY_REPLY | FUSE_BATCH_FORGET | FUSE_FALLOCATE | FUSE_RENAME2 | FUSE_SYNCFS => {
+            false
+        }
+    }
 }
 
 /// The opcode in a fetched header's `fuse_in_header`.
@@ -476,6 +489,7 @@ pub(crate) mod test {
             FUSE_COPY_FILE_RANGE_64,
             FUSE_TMPFILE,
             FUSE_STATX,
+            CUSE_INIT,
         ];
         let without = [
             FUSE_FORGET,
@@ -510,13 +524,28 @@ pub(crate) mod test {
             assert!(!has_out_args(op as u32), "{name}");
         }
         // Every opcode fuser knows is in one list
-        let known = (0..=u32::from(u16::MAX))
+        let known: Vec<u32> = (0..=u32::from(u16::MAX))
             .filter(|op| fuse_opcode::try_from(*op).is_ok())
-            .filter(|op| *op != fuse_opcode::CUSE_INIT as u32)
-            .count();
-        assert_eq!(known, with_len + without_len);
-        // Opcodes fuser does not know
-        for op in [0, 54, 4097, u32::MAX] {
+            .collect();
+        assert_eq!(known.len(), with_len + without_len);
+        // Every opcode of the 7.3 `enum fuse_opcode` is known to fuser, or is one of those it
+        // answers `ENOSYS` without a buffer: SETUPMAPPING and REMOVEMAPPING, which only
+        // virtiofs sends
+        let unknown = [48, 49];
+        let kernel: Vec<u32> = (1..=53)
+            .filter(|op| ![7, 19].contains(op))
+            .chain([4096])
+            .collect();
+        for op in &kernel {
+            assert!(
+                known.contains(op) != unknown.contains(op),
+                "opcode {op} of Linux 7.3: known to fuser {}, listed unknown {}",
+                known.contains(op),
+                unknown.contains(op)
+            );
+        }
+        assert!(known.iter().all(|op| kernel.contains(op)), "{known:?}");
+        for op in unknown.into_iter().chain([0, 54, 4097, u32::MAX]) {
             assert!(!has_out_args(op), "{op}");
         }
     }

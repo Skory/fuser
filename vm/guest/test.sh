@@ -2,8 +2,9 @@
 # Guest side of `make vm_test`: the io_uring smoke test, the library tests of
 # `cargo test --features io-uring` and of the library with tokio too, `fuser-tests
 # linux-io-uring` and `simple`, spliced reads over /dev/fuse (splice_check.sh), the zero-copy
-# read checks (zc.sh, zc_read_edges.sh), the read_from_extents checks (extents.sh),
-# copy_file_range(2) (copy_range.sh), and pjdfstest over io_uring, all as root. Prints a PASS/FAIL line per step and fails if any step did.
+# read checks (zc.sh, zc_read_edges.sh), the read_from_extents checks (extents.sh), abort and
+# teardown (teardown.sh), copy_file_range(2) (copy_range.sh), and pjdfstest over io_uring, all
+# as root. Prints a PASS/FAIL line per step and fails if any step did.
 set -u
 target=/work/target/vm
 export FUSER_TESTS_IN_DOCKER=true FUSER_TESTS_PREBUILT=$target
@@ -63,6 +64,10 @@ if [ "$pools" = Bufpool ]; then
 fi
 # One reply read from several files, in every mode the kernel has
 step "read_from_extents (extents)" 120 /work/vm/guest/extents.sh
+# Abort and teardown in every mode, which needs pools and zero-copy too
+if [ "$pools" = Bufpool ]; then
+  step "abort and teardown (teardown.sh)" 1800 /work/vm/guest/teardown.sh
+fi
 # copy_file_range(2) of more than 4 GiB in one request, and the fallback without the method
 step "copy_file_range (simple, zc_passthrough)" 300 /work/vm/guest/copy_range.sh
 if [ "${PJDFS:-1}" != 0 ]; then
@@ -74,7 +79,7 @@ if [ "${PJDFS:-1}" != 0 ]; then
       PJDFS_REGISTERED=1 PJDFS_ARGS=--io-uring-register-bufpool /work/vm/guest/pjdfs.sh
   fi
 fi
-dmesg | grep -E 'WARNING:|BUG:|Oops|Kernel panic|Call Trace' && failed="$failed
-  dmesg has a WARNING, BUG, Oops or panic"
+dmesg | grep -E 'WARNING:|BUG:|Oops|Kernel panic|Call Trace|INFO: task .* blocked|corruption' && failed="$failed
+  dmesg has a WARNING, BUG, Oops, panic, hung task or corruption"
 if [ -n "$failed" ]; then echo "vm_test FAILED:$failed"; exit 1; fi
 echo "vm_test passed on $(uname -r)"
