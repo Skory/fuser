@@ -45,6 +45,7 @@
 //!
 //! With the feature, each method runs as a task of a tokio runtime, which it starts on the
 //! session thread that read its request and leaves at its first `.await` that is not ready.
+//! `Resume::RingThread` keeps a method that came over io_uring on its ring's thread instead.
 //!
 //! Without the feature, fuser does not depend on tokio, and each method runs on the session
 //! thread that read its request.
@@ -1107,12 +1108,15 @@ mod executor {
     use tokio::sync::RwLock;
     use tokio::sync::oneshot;
 
+    use super::Resume;
     use crate::Errno;
 
     #[derive(Debug)]
     pub(super) struct Executor {
         /// The runtime that the methods run on
         runtime: Handle,
+        /// Where a method that waits goes on
+        resume: Resume,
         /// The runtime that `new()` started, which is shut down with the executor. `None`
         /// for one that was given its runtime, which is the caller's to shut down
         owned_runtime: Option<Runtime>,
@@ -1175,6 +1179,7 @@ mod executor {
             Self {
                 watch: Watch::new(runtime.handle()),
                 runtime: runtime.handle().clone(),
+                resume: Resume::default(),
                 owned_runtime: Some(runtime),
                 running: Arc::default(),
             }
@@ -1185,16 +1190,22 @@ mod executor {
             Self {
                 watch: Watch::new(&runtime),
                 runtime,
+                resume: Resume::default(),
                 owned_runtime: None,
                 running: Arc::default(),
             }
         }
 
+        pub(super) fn resume_on(&mut self, resume: Resume) {
+            self.resume = resume;
+        }
+
         /// Runs `method` in a task that `finish` waits for. The task is polled once on this
-        /// thread, in the runtime's context, and is handed to the runtime only if it waits:
-        /// a method with nothing to wait for answers without a wake of a runtime thread and
-        /// of the ring thread after it. A runtime that has shut down runs nothing, as
-        /// `Handle::spawn` would not
+        /// thread, in the runtime's context, and is handed on only if it waits: a method with
+        /// nothing to wait for answers without a wake of a runtime thread and of the ring
+        /// thread after it. A task that waits goes to the runtime, or with
+        /// `Resume::RingThread` to this thread's ring, if it is a ring thread. A runtime that
+        /// has shut down runs nothing, as `Handle::spawn` would not
         pub(super) fn spawn(&self, method: impl Future<Output = ()> + Send + 'static) {
             // Taken before the handler returns: `finish` follows the handlers, but not the
             // tasks they start. Never refused, as only `finish` holds it for writing, and no
@@ -1214,6 +1225,19 @@ mod executor {
                     Ok(Poll::Ready(())) => return,
                     // As a task that panics in the runtime: dropped, so its reply is EIO
                     Err(_) => return,
+                }
+                // The ring polls the task again in its next pass, with a waker of its own
+                #[cfg(all(feature = "io-uring", target_os = "linux"))]
+                if self.resume == Resume::RingThread {
+                    let on_ring = OnRing {
+                        runtime: self.runtime.clone(),
+                        alive: self.watch.alive.clone(),
+                        task,
+                    };
+                    if let Err(on_ring) = crate::uring::tasks::spawn(Box::pin(on_ring)) {
+                        on_ring.evict();
+                    }
+                    return;
                 }
             }
             self.runtime.spawn(task);
@@ -1237,12 +1261,47 @@ mod executor {
             })
         }
 
-        /// Runs `last` once every task that `spawn` started has completed, and waits for it
+        /// Runs `last` once every task that `spawn` started has completed, and waits for it.
+        /// On a ring thread, as when the kernel's `FUSE_DESTROY` came over a ring, the ring's
+        /// tasks go to the runtime first, as this thread no longer polls them while it waits
         pub(super) fn finish(&self, last: impl Future<Output = ()> + Send) -> io::Result<()> {
+            #[cfg(all(feature = "io-uring", target_os = "linux"))]
+            crate::uring::tasks::evict_all();
             self.block_on(async {
                 let _no_task = self.running.write().await;
                 last.await;
             })
+        }
+    }
+
+    /// A method that waited, which a ring thread polls in the runtime's context
+    #[cfg(all(feature = "io-uring", target_os = "linux"))]
+    struct OnRing<F> {
+        runtime: Handle,
+        /// The runtime's [`Watch`]
+        alive: Arc<AtomicBool>,
+        task: std::pin::Pin<Box<F>>,
+    }
+
+    #[cfg(all(feature = "io-uring", target_os = "linux"))]
+    impl<F: Future<Output = ()> + Send> Future for OnRing<F> {
+        type Output = ();
+
+        fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            // As a runtime that shuts down drops its tasks: dropped, so its reply is EIO
+            if !self.alive.load(Ordering::Acquire) {
+                return Poll::Ready(());
+            }
+            let _in_runtime = self.runtime.enter();
+            self.task.as_mut().poll(cx)
+        }
+    }
+
+    #[cfg(all(feature = "io-uring", target_os = "linux"))]
+    impl<F: Future<Output = ()> + Send + 'static> crate::uring::tasks::RingTask for OnRing<F> {
+        fn evict(self: std::pin::Pin<Box<Self>>) {
+            let Self { runtime, task, .. } = *std::pin::Pin::into_inner(self);
+            runtime.spawn(task);
         }
     }
 
@@ -1350,6 +1409,20 @@ mod executor {
 
 use executor::Executor;
 
+/// Where a method of an [`AsyncFilesystem`] goes on once it has waited, with the `tokio`
+/// feature: see [`AsyncAdapter::resume_on`]
+#[cfg(feature = "tokio")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Resume {
+    /// On a thread of the runtime, as a task of it
+    #[default]
+    Runtime,
+    /// On the ring thread that read its request, for a session over io_uring. A method whose
+    /// request came over `/dev/fuse` goes on on the runtime
+    RingThread,
+}
+
 /// Serves an [`AsyncFilesystem`] as a [`Filesystem`], which is what a session is given.
 ///
 /// How it runs the methods of the filesystem depends on whether fuser is built with its
@@ -1398,6 +1471,10 @@ use executor::Executor;
 ///   work, but `tokio::task::id()` panics, which answers the request with `EIO`, and
 ///   `tokio::task::try_id()` returns `None`. They work after the first `.await` that is not
 ///   ready.
+///
+/// `resume_on(Resume::RingThread)`, which only exists with the feature, keeps a method whose
+/// request came over io_uring on its ring's thread once it waits, too: it goes on there when
+/// woken, without a wake of a runtime thread and then of the ring's thread.
 ///
 /// [`new()`](Self::new) starts a runtime for the filesystem alone. Use it in a program that
 /// has no other async code.
@@ -1451,6 +1528,34 @@ impl<T: AsyncFilesystem> AsyncAdapter<T> {
     #[cfg(feature = "tokio")]
     pub fn with_runtime(inner: T, runtime: Handle) -> Self {
         Self::on(inner, Executor::on(runtime))
+    }
+
+    /// Sets where a method goes on once it has waited, which is [`Resume::Runtime`] unless
+    /// this says otherwise. Only with the `tokio` feature of fuser.
+    ///
+    /// With [`Resume::RingThread`], a method whose request came over a ring of a session over
+    /// io_uring ([`Config::io_uring`](crate::Config::io_uring)) runs on that ring's thread
+    /// from start to end. When it is woken, the ring's thread polls it again, and no thread of
+    /// the runtime does. A method that waits for a timer, a channel or a blocking task thus
+    /// answers with one wake of the ring's thread, where it takes a wake of a runtime thread
+    /// and then one of the ring's thread on the runtime.
+    ///
+    /// It runs in the runtime's context throughout, so timers, sockets, `spawn` and
+    /// `spawn_blocking` work, and the runtime's threads drive its timers and sockets. It is
+    /// never in a task of the runtime: `tokio::task::id()` panics, which answers the request
+    /// with `EIO`, `try_id()` returns `None`, and `block_in_place` panics.
+    ///
+    /// All of the method's work is done on the ring's thread, which reads the ring's next
+    /// requests only in between. Work that takes long holds up every request of that ring:
+    /// move it off the ring's thread with `spawn_blocking` or `spawn`, and await that.
+    ///
+    /// Once the ring's thread stops serving, as when the session ends, the methods that still
+    /// wait on it go on as tasks of the runtime. A method that panics is answered with `EIO`.
+    #[cfg(feature = "tokio")]
+    #[must_use]
+    pub fn resume_on(mut self, resume: Resume) -> Self {
+        self.executor.resume_on(resume);
+        self
     }
 
     fn on(inner: T, executor: Executor) -> Self {
@@ -7386,6 +7491,22 @@ mod tests {
         assert_eq!(threads.try_recv(), this_thread);
         assert_eq!(reply(&mut kernel), (libc::ENOENT, vec![]));
 
+        dispatch(&se, getattr_request(INodeNo(2)));
+        assert_eq!(threads.try_recv(), this_thread);
+        assert_eq!(reply(&mut kernel), (libc::ENOENT, vec![]));
+        let went_on = threads.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_ne!(Ok(went_on), this_thread);
+    }
+
+    /// With `Resume::RingThread`, a method whose request came over `/dev/fuse` goes on on the
+    /// runtime once it waits, as no ring thread polls it
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn a_method_from_dev_fuse_goes_on_on_the_runtime_with_resume_ring_thread() {
+        let this_thread = Ok(thread::current().id());
+        let (sender, threads) = mpsc::channel();
+        let adapter = AsyncAdapter::new(ThreadMover(sender)).resume_on(Resume::RingThread);
+        let (se, mut kernel) = event_loop_with(adapter);
         dispatch(&se, getattr_request(INodeNo(2)));
         assert_eq!(threads.try_recv(), this_thread);
         assert_eq!(reply(&mut kernel), (libc::ENOENT, vec![]));

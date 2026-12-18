@@ -16,7 +16,8 @@
 # reads and writes wait first (--wait: a wake that comes at once, a tokio timer of WAIT_US
 # (50), an empty job on tokio's blocking pool, an answer from a runtime task over a channel),
 # so they answer once woken, as a filesystem whose data arrives later does; +wN runs on a
-# runtime of N worker threads (--runtime-workers N). E.g. async-dio+sleep+w2.
+# runtime of N worker threads (--runtime-workers N); +ring polls a method that waits on its
+# ring thread (--resume ring, AsyncAdapter::resume_on). E.g. async-dio+sleep+ring.
 # ARM@TAG runs the arm on the binary EXAMPLE-TAG beside the example (a build of another commit).
 # Rows (ROWS): rw:bs:jobs, e.g. read:128k:1. REPS (5), SECS (5 s per run), PERF (a directory
 # under /var/out: after the measured runs, per arm and row one run under perf stat of the
@@ -55,6 +56,7 @@ for arm in $arms; do
     case $opt in
       yield|sleep|blocking|task) opts="$opts --wait $opt --wait-us ${WAIT_US:-50}" ;;
       w[0-9]*) opts="$opts --runtime-workers ${opt#w}" ;;
+      ring) opts="$opts --resume ring" ;;
       *) echo "unknown option $opt of $arm"; exit 2 ;;
     esac
   done

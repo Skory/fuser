@@ -84,6 +84,8 @@ mod linux {
     use fuser::asynchronous::ReadResponse;
     use fuser::asynchronous::RequestContext;
     use fuser::asynchronous::Result;
+    #[cfg(feature = "tokio")]
+    use fuser::asynchronous::Resume;
     use fuser::asynchronous::SetAttr;
     use fuser::asynchronous::StatfsResponse;
     use fuser::asynchronous::WriteData;
@@ -124,12 +126,17 @@ mod linux {
         writeback: bool,
         /// What `read`, `write` and `write_zero_copy` wait for before they answer, as a
         /// filesystem whose data arrives later does: with the `tokio` feature, a method that
-        /// waits then answers from a thread of the runtime instead of the session's
+        /// waits then answers from where `--resume` says
         #[clap(long, value_enum, default_value_t = Wait::None)]
         wait: Wait,
         /// How long `--wait sleep` sleeps, in microseconds
         #[clap(long, default_value_t = 50)]
         wait_us: u64,
+        /// Where a method that waited goes on: on a thread of the runtime, or on the ring
+        /// thread that read its request (`AsyncAdapter::resume_on`)
+        #[cfg(feature = "tokio")]
+        #[clap(long, value_enum, default_value_t = ResumeArg::Runtime)]
+        resume: ResumeArg,
         /// Run on a tokio runtime of this many worker threads, given to the adapter with
         /// `AsyncAdapter::with_runtime`, instead of the adapter's own (one per CPU)
         #[cfg(feature = "tokio")]
@@ -187,6 +194,14 @@ mod linux {
         backend: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<Job>>,
         max_write: Option<u32>,
         counts: Counts,
+    }
+
+    /// `--resume`, as `Resume`
+    #[cfg(feature = "tokio")]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+    enum ResumeArg {
+        Runtime,
+        Ring,
     }
 
     /// What `--wait` makes reads and writes wait for
@@ -856,7 +871,11 @@ mod linux {
         let fs = match &runtime {
             Some(runtime) => AsyncAdapter::with_runtime(fs, runtime.handle().clone()),
             None => AsyncAdapter::new(fs),
-        };
+        }
+        .resume_on(match args.resume {
+            ResumeArg::Runtime => Resume::Runtime,
+            ResumeArg::Ring => Resume::RingThread,
+        });
         #[cfg(not(feature = "tokio"))]
         let fs = AsyncAdapter::new(fs);
         let session = Session::new(fs, &args.common_args.mount_point, &config)?;

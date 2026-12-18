@@ -4,6 +4,8 @@
 //! writing the entry's buffers under the entry state machine, queueing the entry in
 //! `Live::pending` and waking the ring thread through an eventfd. Lock order is an entry's
 //! `state`, then `live`; neither is held while buffers are written or the io_uring is used.
+//! The ring thread also runs the futures of methods that waited (`uring::tasks`), which are
+//! woken the same way.
 //!
 //! On a zero-copy queue the kernel puts a reader's pages in the entry's slot of the ring's
 //! fixed-buffer table instead of lending a buffer. A reply then reaches them only through a
@@ -65,6 +67,7 @@ use crate::uring::mem::FLAGS_OFFSET;
 use crate::uring::mem::HEADER_SZ;
 use crate::uring::mem::PAYLOAD_SZ_OFFSET;
 use crate::uring::mem::RingMemory;
+use crate::uring::tasks;
 
 /// `user_data` of the eventfd poll. Entry `user_data` is `qid << 32 | idx`, so it never gets here.
 pub(crate) const WAKE: u64 = u64::MAX;
@@ -280,6 +283,9 @@ pub(crate) struct Ring {
     ring_thread: OnceLock<ThreadId>,
     wake: EventFd,
     live: Mutex<Live>,
+    /// Ids of the ring thread's tasks that were woken since it last polled them
+    /// (`uring::tasks`). Pushed by any thread; taken by the ring thread at the top of a pass
+    woken: Mutex<Vec<u64>>,
     entries: Box<[RingEntry]>,
     /// Set by the ring thread before its first REGISTER.
     payloads: OnceLock<Payloads>,
@@ -1486,6 +1492,7 @@ impl Ring {
             device,
             ring_thread: OnceLock::new(),
             wake,
+            woken: Mutex::default(),
             live: Mutex::new(Live {
                 in_kernel: 0,
                 outstanding: 0,
@@ -1870,9 +1877,6 @@ impl Ring {
         debug!("io_uring: ring {} serving", self.index);
         let outcome = self.serve(&mut io, &mut *handler);
         let mut live = self.live.lock();
-        if outcome.is_err() {
-            live.exited = true;
-        }
         debug!(
             "io_uring: ring {} exited, in_kernel={} outstanding={}",
             self.index, live.in_kernel, live.outstanding
@@ -2428,6 +2432,32 @@ impl Ring {
         }
     }
 
+    /// Queues task `id` for the ring thread to poll. Only the wake that finds the list empty
+    /// writes the eventfd: a later one finds the list as an earlier foreign wake left it, whose
+    /// write is still to be drained, or as the ring thread filled it, which checks the list
+    /// before it waits.
+    pub(super) fn wake_task(&self, id: u64) {
+        let first = {
+            let mut woken = self.woken.lock();
+            woken.push(id);
+            woken.len() == 1
+        };
+        if first && self.ring_thread.get() != Some(&thread::current().id()) {
+            #[cfg(test)]
+            self.hooks
+                .task_wake_writes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Err(err) = self.wake.write(1) {
+                error!("io_uring: eventfd write failed: {err}");
+            }
+        }
+    }
+
+    /// The ids queued by `wake_task` since the last call
+    pub(super) fn take_woken(&self) -> Vec<u64> {
+        std::mem::take(&mut *self.woken.lock())
+    }
+
     /// Releases the payload buffers' pages once the ring has waited `after` with nothing to
     /// do; set before the ring serves.
     pub(crate) fn release_idle_after(&self, after: Duration) {
@@ -2479,12 +2509,29 @@ impl Ring {
     /// anyway), or a fatal error was recorded and no fetched request is still held, since
     /// leaving earlier would drop the replies of those requests and hang the applications
     /// behind them.
+    ///
+    /// The thread runs the ring's tasks meanwhile (`uring::tasks`), and evicts those left once
+    /// it leaves, after the ring has exited.
     fn serve(self: &Arc<Self>, io: &mut RingIo, handler: &mut dyn FetchHandler) -> io::Result<()> {
+        let _serving = tasks::Serving::new(self);
+        let outcome = self.serve_passes(io, handler);
+        if outcome.is_err() {
+            self.live.lock().exited = true;
+        }
+        outcome
+    }
+
+    fn serve_passes(
+        self: &Arc<Self>,
+        io: &mut RingIo,
+        handler: &mut dyn FetchHandler,
+    ) -> io::Result<()> {
         let (mut wake_retried, mut wake_dead) = (false, false);
         let idle_release = self.idle_release();
         // Whether the payloads were released since the last CQE
         let mut released = false;
         loop {
+            tasks::run_woken(self);
             self.flush_pending(io)?;
             {
                 let mut live = self.live.lock();
@@ -2500,15 +2547,23 @@ impl Ring {
             self.hooks
                 .exit_checks
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // A task woken since `run_woken` is polled in the next pass, which must not wait
+            let woken = !self.woken.lock().is_empty();
             // Once the eventfd poll is dead foreign commits cannot wake this thread, so the
             // wait is bounded and flush_pending runs on every pass; the idle wait is then off
-            let idle_wait = idle_release.filter(|_| !wake_dead && !released && self.idle());
+            let idle_wait =
+                idle_release.filter(|_| !woken && !wake_dead && !released && self.idle());
             let timeout = if wake_dead {
                 Some(Duration::from_millis(10))
             } else {
                 idle_wait
             };
-            match io.submit_and_wait(timeout) {
+            let entered = if woken {
+                io.submit()
+            } else {
+                io.submit_and_wait(timeout)
+            };
+            match entered {
                 // An enter that submitted SQEs returns their count even when its wait then
                 // timed out, so an idle wait that ends with an empty CQ timed out too
                 Ok(_) if idle_wait.is_some() && io.io.completion().is_empty() => {
@@ -2795,9 +2850,11 @@ impl Drop for Ring {
 #[cfg(test)]
 pub(crate) mod test {
     use std::fs::File;
+    use std::pin::Pin;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
     use std::sync::mpsc::Sender;
+    use std::task::Poll;
     use std::time::Duration;
     use std::time::Instant;
 
@@ -2874,6 +2931,8 @@ pub(crate) mod test {
         pub(super) events: Mutex<Vec<(u32, Event)>>,
         /// Every fixed-read SQE pushed, as bytes.
         pub(super) op_sqes: Mutex<Vec<[u8; 128]>>,
+        /// Eventfd writes of `wake_task`.
+        pub(crate) task_wake_writes: AtomicUsize,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6953,5 +7012,328 @@ pub(crate) mod test {
             format!("{:?}", EntryState::InKernel { last: 0 }),
             "InKernel { last: 0 }"
         );
+    }
+
+    /// A ring task of these tests: `future`, sent to `evicted`, if any, once evicted
+    struct TestTask {
+        future: Pin<Box<dyn Future<Output = ()> + Send>>,
+        evicted: Option<mpsc::Sender<Pin<Box<dyn Future<Output = ()> + Send>>>>,
+    }
+
+    impl Future for TestTask {
+        type Output = ();
+
+        fn poll(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<()> {
+            self.future.as_mut().poll(cx)
+        }
+    }
+
+    impl tasks::RingTask for TestTask {
+        fn evict(self: Pin<Box<Self>>) {
+            let this = *Pin::into_inner(self);
+            if let Some(evicted) = this.evicted {
+                evicted.send(this.future).unwrap();
+            }
+        }
+    }
+
+    /// What a test runs for one fetch, as a ring task given the fetch's commit
+    type Method = Box<dyn FnOnce(RingCommit) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
+
+    /// A fake ring served on its own thread, whose fetches a test makes up: for tests of what
+    /// runs on a ring thread
+    pub(crate) struct ServedFetches(Served);
+
+    impl ServedFetches {
+        /// A ring of `entries` entries whose fetches go to `handler`. `None` where io_uring, or
+        /// `IORING_NOP_INJECT_RESULT` that the fetches are made up with, is missing
+        pub(crate) fn start(entries: u16, handler: Box<dyn FetchHandler>) -> Option<Self> {
+            let mut probe = try_ring_io(8, 16)?;
+            probe.enable().unwrap();
+            if !nop_results_supported(&mut probe) {
+                return None;
+            }
+            let io = try_ring_io(16, 32)?;
+            let ring = fake_ring(entries, true);
+            Some(Self(Served::start_with(io, ring, true, handler)))
+        }
+
+        /// Entry `idx` fetches request `unique`, as the kernel would fill it in
+        pub(crate) fn fetch(&self, idx: usize, unique: u64, opcode: fuse_opcode, op_in: &[u8]) {
+            let ring = &self.0.ring;
+            let e = &ring.entries[idx];
+            fake_fetch(e, unique, opcode, op_in, &[]);
+            set_in_kernel(ring, idx, 0);
+            let fetched = nop_with_result(user_data(e.qid, e.idx), 0);
+            ring.hooks.inject.lock().push(fetched);
+            self.0.wake();
+        }
+
+        /// The next reply that the ring pushes: its entry and its error, `None` if none comes
+        /// within `within`
+        pub(crate) fn replied(&self, within: Duration) -> Option<(u32, i32)> {
+            let idx = self.0.flushed.recv_timeout(within).ok()?;
+            let header = header_bytes(&self.0.ring.entries[idx as usize]);
+            Some((idx, u32_at(&header, 4) as i32))
+        }
+
+        pub(crate) fn ring_thread(&self) -> ThreadId {
+            *self.0.ring.ring_thread.get().unwrap()
+        }
+
+        /// Eventfd writes that wakes of the ring's tasks have made
+        pub(crate) fn task_wake_writes(&self) -> usize {
+            self.0.ring.hooks.task_wake_writes.load(Ordering::SeqCst)
+        }
+
+        /// Ends the ring as a session that ends does, also while requests are unanswered
+        pub(crate) fn finish(self) {
+            self.0.ring.shutdown();
+            let (outcome, _io) = self.0.finish();
+            outcome.unwrap();
+        }
+    }
+
+    /// Serves a fake ring whose handler runs the next of `methods` as a ring task for each
+    /// fetch, evicted to `evicted`
+    fn task_ring(
+        entries: u16,
+        methods: Vec<Method>,
+        evicted: Option<mpsc::Sender<Pin<Box<dyn Future<Output = ()> + Send>>>>,
+    ) -> Option<ServedFetches> {
+        let mut methods = methods.into_iter();
+        let handler = move |commit: RingCommit, _: SplitRequest<'_>| {
+            let method = methods.next().expect("a method for each fetch");
+            // As a reply object does, which the method answers through
+            commit.reply_created();
+            let task = TestTask {
+                future: method(commit),
+                evicted: evicted.clone(),
+            };
+            assert!(
+                tasks::spawn(Box::pin(task)).is_ok(),
+                "a handler runs on a ring thread"
+            );
+        };
+        ServedFetches::start(entries, Box::new(handler))
+    }
+
+    fn reply_ok(commit: &RingCommit) {
+        let header = ok_header(commit.commit_id);
+        commit.commit(&[IoSlice::new(header.as_bytes())]).unwrap();
+    }
+
+    /// A future that each poll counts and keeps the waker of, ready once `done`
+    #[derive(Clone, Default)]
+    struct Parked {
+        polls: Arc<AtomicUsize>,
+        waker: Arc<Mutex<Option<std::task::Waker>>>,
+        done: Arc<AtomicBool>,
+    }
+
+    impl Parked {
+        fn wait(&self) -> impl Future<Output = ()> + Send + 'static {
+            let parked = self.clone();
+            std::future::poll_fn(move |cx| {
+                parked.polls.fetch_add(1, Ordering::SeqCst);
+                *parked.waker.lock() = Some(cx.waker().clone());
+                if parked.done.load(Ordering::SeqCst) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+        }
+
+        fn wake(&self) {
+            self.waker.lock().as_ref().unwrap().wake_by_ref();
+        }
+
+        fn polled(&self, n: usize) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while self.polls.load(Ordering::SeqCst) < n {
+                assert!(Instant::now() < deadline, "never polled {n} times");
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    /// A task woken from another thread is polled again on its ring thread, which the wake
+    /// reaches through the eventfd, written once
+    #[test]
+    fn a_task_woken_from_another_thread_goes_on_on_its_ring_thread() {
+        let parked = Parked::default();
+        let (ran_on, went_on) = mpsc::channel();
+        let wait = parked.wait();
+        let methods: Vec<Method> = vec![Box::new(move |commit| {
+            Box::pin(async move {
+                wait.await;
+                ran_on.send(thread::current().id()).unwrap();
+                reply_ok(&commit);
+            })
+        })];
+        let Some(served) = task_ring(1, methods, None) else {
+            return;
+        };
+        served.fetch(0, 11, fuse_opcode::FUSE_GETATTR, &[0; 16]);
+        parked.polled(1);
+        assert_eq!(served.replied(Duration::from_millis(50)), None, "it waits");
+
+        parked.done.store(true, Ordering::SeqCst);
+        let parked_ = parked.clone();
+        thread::spawn(move || parked_.wake()).join().unwrap();
+        assert_eq!(served.replied(Duration::from_secs(5)), Some((0, 0)));
+        assert_eq!(went_on.try_recv(), Ok(served.ring_thread()));
+        assert_eq!(served.task_wake_writes(), 1);
+        // A wake after the task ended finds nothing to poll
+        parked.wake();
+        served.finish();
+        assert_eq!(parked.polls.load(Ordering::SeqCst), 2);
+    }
+
+    /// A task that wakes itself while polled is polled again in the ring's next pass, which
+    /// does not wait for a CQE, and no eventfd write is made for it
+    #[test]
+    fn a_task_woken_on_its_ring_thread_goes_on_without_the_eventfd() {
+        let methods: Vec<Method> = vec![Box::new(|commit| {
+            Box::pin(async move {
+                let mut yielded = false;
+                std::future::poll_fn(|cx| {
+                    if yielded {
+                        return Poll::Ready(());
+                    }
+                    yielded = true;
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                })
+                .await;
+                reply_ok(&commit);
+            })
+        })];
+        let Some(served) = task_ring(1, methods, None) else {
+            return;
+        };
+        served.fetch(0, 12, fuse_opcode::FUSE_GETATTR, &[0; 16]);
+        assert_eq!(served.replied(Duration::from_secs(5)), Some((0, 0)));
+        assert_eq!(served.task_wake_writes(), 0);
+        served.finish();
+    }
+
+    /// Wakes from other threads while the ring thread is busy: the first writes the eventfd and
+    /// the rest do not, and a task woken twice before it is polled is polled once
+    #[test]
+    fn wakes_that_find_tasks_queued_write_no_eventfd_and_poll_once() {
+        let [busy, twice, once] = [(); 3].map(|()| Parked::default());
+        let (inside, is_inside) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let busy_wait = busy.wait();
+        let methods: Vec<Method> = vec![
+            Box::new(move |_commit| {
+                Box::pin(async move {
+                    busy_wait.await;
+                    // Its second poll holds the ring thread until the test lets it go
+                    std::future::poll_fn(move |_| {
+                        inside.send(()).unwrap();
+                        released.recv().unwrap();
+                        Poll::Ready(())
+                    })
+                    .await;
+                    std::future::pending::<()>().await;
+                })
+            }),
+            Box::new({
+                let wait = twice.wait();
+                move |_commit| Box::pin(wait)
+            }),
+            Box::new({
+                let wait = once.wait();
+                move |_commit| Box::pin(wait)
+            }),
+        ];
+        let Some(served) = task_ring(3, methods, None) else {
+            return;
+        };
+        for (idx, parked) in [&busy, &twice, &once].into_iter().enumerate() {
+            served.fetch(idx, 20 + idx as u64, fuse_opcode::FUSE_GETATTR, &[0; 16]);
+            parked.polled(1);
+        }
+        busy.done.store(true, Ordering::SeqCst);
+        busy.wake();
+        is_inside.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(served.task_wake_writes(), 1);
+
+        twice.wake();
+        twice.wake();
+        once.wake();
+        release.send(()).unwrap();
+        twice.polled(2);
+        once.polled(2);
+        assert_eq!(
+            served.task_wake_writes(),
+            2,
+            "one write for the three wakes"
+        );
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            twice.polls.load(Ordering::SeqCst),
+            2,
+            "woken twice, polled once"
+        );
+        served.finish();
+    }
+
+    /// The tasks that a ring thread still has when it stops serving are evicted, not dropped
+    #[test]
+    fn tasks_left_when_the_ring_stops_are_evicted() {
+        let parked = Parked::default();
+        let wait = parked.wait();
+        let methods: Vec<Method> = vec![Box::new(move |_commit| Box::pin(wait))];
+        let (evicted, was_evicted) = mpsc::channel();
+        let Some(served) = task_ring(1, methods, Some(evicted)) else {
+            return;
+        };
+        served.fetch(0, 30, fuse_opcode::FUSE_GETATTR, &[0; 16]);
+        parked.polled(1);
+        served.finish();
+        let mut task = was_evicted.try_recv().expect("evicted");
+        // It goes on wherever it is polled next
+        parked.done.store(true, Ordering::SeqCst);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert_eq!(task.as_mut().poll(&mut cx), Poll::Ready(()));
+    }
+
+    /// A task that panics is dropped, and the ring thread goes on with the others
+    #[test]
+    fn a_task_that_panics_is_dropped_and_its_ring_goes_on() {
+        struct Dropped(mpsc::Sender<()>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        let (dropped, was_dropped) = mpsc::channel();
+        let parked = Parked::default();
+        let wait = parked.wait();
+        let methods: Vec<Method> = vec![
+            Box::new(move |_commit| {
+                Box::pin(async move {
+                    let _dropped = Dropped(dropped);
+                    wait.await;
+                    panic!("a ring task panics");
+                })
+            }),
+            Box::new(|commit| Box::pin(async move { reply_ok(&commit) })),
+        ];
+        let Some(served) = task_ring(2, methods, None) else {
+            return;
+        };
+        served.fetch(0, 40, fuse_opcode::FUSE_GETATTR, &[0; 16]);
+        parked.polled(1);
+        parked.done.store(true, Ordering::SeqCst);
+        parked.wake();
+        was_dropped.recv_timeout(Duration::from_secs(5)).unwrap();
+        served.fetch(1, 41, fuse_opcode::FUSE_GETATTR, &[0; 16]);
+        assert_eq!(served.replied(Duration::from_secs(5)), Some((1, 0)));
+        served.finish();
     }
 }
