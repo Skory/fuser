@@ -172,7 +172,10 @@ New features:
   (ext4, tmpfs), where zero-copied writes gain only when large
 * Add `ReplyData::read_from_extents(extents)` and `Extent`, which answer a read with the bytes of
   several file ranges, one after another, such as a file stored as chunks. On a zero-copied read
-  the ring reads each range straight into the reader's pages; elsewhere they are read with
+  the ring reads the ranges at once, up to 17 in flight, each straight into the reader's pages
+  (a 128 KiB read as 16 ranges of an `O_DIRECT` file runs at 72% of the speed of one range,
+  where reading them one after another ran at 20%);
+  elsewhere they are read with
   `pread` into the reply buffer. The reply ends at the first range that comes back short. Add
   the `extents` example. An empty range is skipped wherever its offset is, so a zero-copied
   `read_from(file, offset, 0)` with an offset past `i64::MAX` now gets an empty reply, as a copied

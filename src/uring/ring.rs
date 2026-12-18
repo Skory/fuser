@@ -9,11 +9,10 @@
 //!
 //! On a zero-copy queue the kernel puts a reader's pages in the entry's slot of the ring's
 //! fixed-buffer table instead of lending a buffer. A reply then reaches them only through a
-//! `READ_FIXED` on this ring, from a file (or several, one after another) or from the ring's
+//! `READ_FIXED` on this ring, from a file (or several at once) or from the ring's
 //! bounce memfd, and the entry's COMMIT_AND_FETCH is pushed only after the last CQE of those
 //! reads (`EntryState::Io`): the commit wakes the reader and releases the pages.
 
-use std::collections::VecDeque;
 use std::fmt;
 use std::fs::File;
 use std::io;
@@ -89,6 +88,12 @@ const FIXED_OP: u64 = 1 << 62;
 /// answered with what landed: io_uring punts or polls regular files, pipes and sockets instead
 /// of returning `-EAGAIN`, so reaching this means a source that never makes progress.
 const OP_RETRIES: u32 = 1000;
+/// Extents of a zero-copied READ read at once beside its first (`Lanes`).
+const LANES: usize = 16;
+/// Where a fixed operation's `user_data` carries its lane, between the `qid` and `FIXED_OP`:
+/// 0 for the operation's own read or write, `slot + 1` for the lane in `Lanes::slots[slot]`.
+const LANE_SHIFT: u32 = 48;
+const LANE_MASK: u64 = (1 << 14) - 1;
 /// Slots of an io_uring fixed-buffer table (`IORING_MAX_REG_BUFFERS`, `io_uring/rsrc.c`).
 pub(crate) const IORING_MAX_REG_BUFFERS: usize = 1 << 14;
 /// How often a setup command answered `-EAGAIN` is retried, 1 ms apart: the kernel says
@@ -672,9 +677,8 @@ impl EntryState {
 /// `WRITE_FIXED` of a WRITE's pages to `file` at `offset`. `then` says which, and what the
 /// last CQE leads to.
 ///
-/// A READ answered from several extents reads them one at a time: once this one is done,
-/// the next of `rest` takes its place `len` bytes further into the pages. Only one operation
-/// of an entry is ever in flight, so the commit, after the last, follows all of them.
+/// A READ answered from several extents reads the first itself and the rest in `lanes`, all
+/// at once; the commit follows the last CQE of all of them.
 #[derive(Debug)]
 struct FixedOp {
     file: OpFile,
@@ -684,10 +688,133 @@ struct FixedOp {
     /// `-EAGAIN`/`-EINTR` results in a row, bounded by `OP_RETRIES`.
     retries: u32,
     then: Then,
-    /// Bytes of the pages that earlier extents filled; this operation's land after them.
+    /// The extents of a READ after the one this operation reads.
+    lanes: Lanes,
+}
+
+/// The extents of a zero-copied READ after its first, each read by a `READ_FIXED` of its own
+/// into its place in the pages, up to `LANES` in flight beside the first extent's read. The
+/// reply is the bytes up to the first extent that ended early (its file ended, or it failed),
+/// so it is a contiguous prefix of the extents, as on the copied path; lanes after that one
+/// are not pushed, and those already in flight are waited for.
+#[derive(Debug)]
+struct Lanes {
+    lanes: Vec<Lane>,
+    /// Lanes pushed so far, in order.
+    next: usize,
+    /// The lane in flight under each tag (`LANE_SHIFT`): `LANES` of them, or one per lane
+    /// when there are fewer.
+    slots: Vec<Option<usize>>,
+    /// The outcome of the first extent's read, once its last CQE came.
+    lead: Option<Result<u32, Errno>>,
+    /// Lanes from here on are not read: an extent before ended early (0 for the first).
+    cut: usize,
+}
+
+/// One extent of `Lanes`.
+#[derive(Debug)]
+struct Lane {
+    extent: Extent,
+    /// Where its bytes land in the pages: the extents before it end there.
     at: u32,
-    /// The extents still to read after this one, in order.
-    rest: VecDeque<Extent>,
+    done: u32,
+    /// `-EAGAIN`/`-EINTR` results in a row, bounded by `OP_RETRIES`.
+    retries: u32,
+    state: LaneState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LaneState {
+    Waiting,
+    Reading,
+    /// Read up to `done`: short of the extent's length where its file ended or a read
+    /// failed. The first extent always moved bytes before a lane's count matters, so a
+    /// lane's error never reaches the reply, only where its bytes end.
+    Ended,
+}
+
+impl Lanes {
+    /// `extents` in order, the first landing `at` bytes into the pages.
+    fn new(extents: impl IntoIterator<Item = Extent>, mut at: u32) -> Self {
+        let lanes: Vec<Lane> = extents
+            .into_iter()
+            .map(|extent| {
+                let lane = Lane {
+                    at,
+                    done: 0,
+                    retries: 0,
+                    state: LaneState::Waiting,
+                    extent,
+                };
+                at += lane.extent.len;
+                lane
+            })
+            .collect();
+        Self {
+            cut: lanes.len(),
+            slots: vec![None; lanes.len().min(LANES)],
+            lanes,
+            next: 0,
+            lead: None,
+        }
+    }
+
+    fn in_flight(&self) -> bool {
+        self.slots.iter().any(Option::is_some)
+    }
+
+    /// The next lane to read and the slot it takes, now `Reading`; `None` when no lane is left
+    /// to read or every slot is taken.
+    fn start_next(&mut self) -> Option<(usize, &Lane)> {
+        if self.next >= self.cut {
+            return None;
+        }
+        let slot = self.slots.iter().position(Option::is_none)?;
+        let idx = self.next;
+        self.next += 1;
+        self.slots[slot] = Some(idx);
+        let lane = &mut self.lanes[idx];
+        lane.state = LaneState::Reading;
+        Some((slot, lane))
+    }
+
+    /// The lane in flight in `slot` ended, freeing the slot.
+    fn end(&mut self, slot: usize) {
+        let Some(idx) = self.slots[slot].take() else {
+            return;
+        };
+        let lane = &mut self.lanes[idx];
+        lane.state = LaneState::Ended;
+        if lane.done < lane.extent.len {
+            self.cut = self.cut.min(idx + 1);
+        }
+    }
+
+    /// The reply, once the first extent's read and every lane in flight are done: the bytes
+    /// up to the first extent that ended early, or the first extent's error when it moved
+    /// nothing.
+    fn outcome(&self) -> Option<Result<u32, Errno>> {
+        let lead = self.lead?;
+        if self.in_flight() {
+            return None;
+        }
+        let Ok(mut total) = lead else {
+            return Some(lead);
+        };
+        if self.cut == 0 {
+            return Some(lead);
+        }
+        for lane in &self.lanes {
+            total += lane.done;
+            match lane.state {
+                LaneState::Ended if lane.done == lane.extent.len => {}
+                LaneState::Waiting | LaneState::Reading | LaneState::Ended => {
+                    return Some(Ok(total));
+                }
+            }
+        }
+        Some(Ok(total))
+    }
 }
 
 /// What a fixed operation reads from or writes to; it stays open until the last CQE.
@@ -787,8 +914,7 @@ impl FixedOp {
             done: 0,
             retries: 0,
             then,
-            at: 0,
-            rest: VecDeque::new(),
+            lanes: Lanes::new([], 0),
         }
     }
 
@@ -796,13 +922,10 @@ impl FixedOp {
     /// byte to read. Empty extents are dropped here, so a zero-byte result always means the
     /// file ended, never an extent with nothing to read.
     fn read(extents: impl IntoIterator<Item = Extent>) -> Option<Self> {
-        let mut extents: VecDeque<Extent> = extents
-            .into_iter()
-            .filter(|extent| extent.len > 0)
-            .collect();
-        let first = extents.pop_front()?;
+        let mut extents = extents.into_iter().filter(|extent| extent.len > 0);
+        let first = extents.next()?;
         Some(Self {
-            rest: extents,
+            lanes: Lanes::new(extents, first.len),
             ..Self::new(
                 OpFile::File(first.file),
                 first.offset,
@@ -818,20 +941,14 @@ impl FixedOp {
         !matches!(self.then, Then::ReadReply)
     }
 
-    /// Bytes of the request's pages moved so far, by this operation and the extents before it.
-    fn moved(&self) -> u32 {
-        self.at + self.done
-    }
-
-    /// Moves on to the next extent once this one is done, handing back the finished one's
-    /// file for the caller to close outside the entry's lock; `None` when none is left.
-    fn next_extent(&mut self) -> Option<OpFile> {
-        let next = self.rest.pop_front()?;
-        self.at += self.len;
-        self.offset = next.offset;
-        self.len = next.len;
-        self.done = 0;
-        Some(std::mem::replace(&mut self.file, OpFile::File(next.file)))
+    /// This operation's own read or write ended with `outcome`: the reply, or `None` while
+    /// lanes are still in flight.
+    fn ended(&mut self, outcome: Result<u32, Errno>) -> Option<Result<u32, Errno>> {
+        if !matches!(outcome, Ok(n) if n == self.len) {
+            self.lanes.cut = 0;
+        }
+        self.lanes.lead = Some(outcome);
+        self.lanes.outcome()
     }
 }
 
@@ -844,6 +961,8 @@ enum OpStep {
         commit_id: u64,
         outcome: Result<u32, Errno>,
     },
+    /// Nothing yet: lanes of the READ are in flight, and the last of them answers.
+    Wait,
     /// The bounced WRITE's data is in the bounce region: dispatch it.
     Dispatch {
         commit_id: u64,
@@ -1215,8 +1334,8 @@ impl RingCommit {
     }
 
     /// Replies to a zero-copied READ with `extents`, which `ReplyData` cut to the read's size
-    /// (the size of the reader's pages): the ring thread
-    /// reads them one after another straight into the reader's pages, then commits with the
+    /// (the size of the reader's pages): the ring thread reads them all at once (up to
+    /// `LANES` beside the first) straight into the reader's pages, then commits with the
     /// count, up to the first extent that comes back short. The files stay open until the
     /// reads are done.
     ///
@@ -1275,7 +1394,7 @@ impl RingCommit {
                                 Ok(n) => {
                                     // A short extent ends the read, as on the copied path
                                     if n < op.len {
-                                        op.rest.clear();
+                                        op.lanes.cut = 0;
                                     }
                                     op.len = n;
                                 }
@@ -1672,6 +1791,17 @@ fn decode(ud: u64) -> (u16, u32) {
     ((ud >> 32) as u16, ud as u32)
 }
 
+/// The `user_data` of lane `slot`'s read on entry `idx` of queue `qid`.
+fn lane_user_data(qid: u16, idx: u32, slot: usize) -> u64 {
+    user_data(qid, idx) | FIXED_OP | ((slot as u64 + 1) << LANE_SHIFT)
+}
+
+/// The lane slot a fixed operation's `user_data` names, `None` for the operation's own.
+fn lane_slot(ud: u64) -> Option<usize> {
+    let tag = (ud >> LANE_SHIFT) & LANE_MASK;
+    tag.checked_sub(1).map(|slot| slot as usize)
+}
+
 /// `opcode::UringCmd80` has no `len` setter, and REGISTER needs `len == 2` (the iovec count).
 fn set_sqe_len(sqe: squeue::Entry128, len: u32) -> squeue::Entry128 {
     // SAFETY: Entry128 is repr(C), 128 bytes, and every bit pattern of its integer fields is
@@ -2038,7 +2168,7 @@ impl Ring {
                 .checked_add(u64::from(op.done))
                 .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?,
         };
-        let addr = u64::from(op.moved());
+        let addr = u64::from(op.done);
         #[cfg(test)]
         let addr = addr + self.hooks.slot_base.load(Ordering::SeqCst);
         let (len, slot) = (op.len - op.done, self.zero_copy_slot(e));
@@ -2479,7 +2609,8 @@ impl Ring {
                     let sqe = self.op_sqe(e, op);
                     *pushed = true;
                     drop(state);
-                    return self.push_op(io, e, commit_id, sqe);
+                    self.push_op(io, e, commit_id, sqe)?;
+                    return self.push_lanes(io, e);
                 }
                 other => panic!(
                     "io_uring: entry {idx} queued in pending is {other:?}; every queued index is \
@@ -2532,12 +2663,162 @@ impl Ring {
              {}: {err}",
             e.qid
         );
-        let (done, then) = match &*e.state.lock() {
-            EntryState::Io { op, .. } => (op.moved(), op.then.clone()),
-            _ => (0, Then::ReadReply),
+        let (outcome, then) = match &mut *e.state.lock() {
+            EntryState::Io { op, .. } => {
+                (op.ended(partial_or(op.done, Errno::EIO)), op.then.clone())
+            }
+            _ => (Some(Err(Errno::EIO)), Then::ReadReply),
         };
-        self.answer_op(e, commit_id, &then, partial_or(done, Errno::EIO));
+        if let Some(outcome) = outcome {
+            self.answer_op(e, commit_id, &then, outcome);
+        }
         Ok(())
+    }
+
+    /// The `READ_FIXED` of what is left of `lane`, in `slot` of entry `e`'s READ.
+    fn lane_sqe(&self, e: &RingEntry, slot: usize, lane: &Lane) -> io::Result<squeue::Entry128> {
+        let offset = lane
+            .extent
+            .offset
+            .checked_add(u64::from(lane.done))
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+        let addr = u64::from(lane.at + lane.done);
+        #[cfg(test)]
+        let addr = addr + self.hooks.slot_base.load(Ordering::SeqCst);
+        let fd = types::Fd(lane.extent.file.as_fd().as_raw_fd());
+        let len = lane.extent.len - lane.done;
+        let sqe = opcode::ReadFixed::new(fd, addr as *mut u8, len, self.zero_copy_slot(e))
+            .offset(offset)
+            .build();
+        Ok(sqe.user_data(lane_user_data(e.qid, e.idx, slot)).into())
+    }
+
+    /// Pushes the read of the lane in `slot` of entry `e`'s READ; one that cannot be pushed
+    /// ends the lane failed.
+    fn push_lane(
+        &self,
+        io: &mut RingIo,
+        e: &RingEntry,
+        slot: usize,
+        sqe: io::Result<squeue::Entry128>,
+    ) -> io::Result<()> {
+        #[cfg(test)]
+        if let Ok(sqe) = &sqe {
+            self.hooks.op_sqes.lock().push(test::sqe_bytes(sqe.clone()));
+        }
+        let err = match sqe.and_then(|sqe| io.push_or_submit(&sqe)) {
+            Ok(()) => {
+                #[cfg(test)]
+                self.hooks.event(e.idx, test::Event::OpPushed);
+                return Ok(());
+            }
+            Err(err) if is_ring_failure(&err) => return Err(err),
+            Err(err) => err,
+        };
+        error!(
+            "io_uring: could not submit an extent of a zero-copied read on qid {} entry {}: {err}",
+            e.qid, e.idx
+        );
+        if let EntryState::Io { op, .. } = &mut *e.state.lock() {
+            op.lanes.end(slot);
+        }
+        Ok(())
+    }
+
+    /// Pushes the lanes of entry `e`'s READ that wait, into the free slots, then answers the
+    /// READ if its own read and every lane are done.
+    fn push_lanes(&self, io: &mut RingIo, e: &RingEntry) -> io::Result<()> {
+        loop {
+            let (slot, sqe) = {
+                let mut state = e.state.lock();
+                let EntryState::Io {
+                    op, pushed: true, ..
+                } = &mut *state
+                else {
+                    return Ok(());
+                };
+                let Some((slot, lane)) = op.lanes.start_next() else {
+                    break;
+                };
+                (slot, self.lane_sqe(e, slot, lane))
+            };
+            self.push_lane(io, e, slot, sqe)?;
+        }
+        let (commit_id, outcome) = match &*e.state.lock() {
+            EntryState::Io {
+                commit_id,
+                op,
+                pushed: true,
+            } => (*commit_id, op.lanes.outcome()),
+            _ => return Ok(()),
+        };
+        if let Some(outcome) = outcome {
+            self.answer_op(e, commit_id, &Then::ReadReply, outcome);
+        }
+        Ok(())
+    }
+
+    /// The CQE of the lane in `slot` of entry `e`'s READ: reads on until the extent is done,
+    /// its file ends or it fails, then pushes the lanes that wait, or answers after the last.
+    fn lane_done(&self, io: &mut RingIo, e: &RingEntry, slot: usize, res: i32) -> io::Result<()> {
+        #[cfg(test)]
+        self.hooks.event(e.idx, test::Event::OpDone(res));
+        let again = {
+            let mut state = e.state.lock();
+            let EntryState::Io {
+                commit_id,
+                op,
+                pushed: true,
+            } = &mut *state
+            else {
+                error!(
+                    "io_uring: extent CQE for qid {} entry {} which is {:?}",
+                    e.qid, e.idx, *state
+                );
+                return Ok(());
+            };
+            let commit_id = *commit_id;
+            let Some(idx) = op.lanes.slots.get(slot).copied().flatten() else {
+                error!(
+                    "io_uring: CQE for extent slot {slot} of unique {commit_id}, which has none \
+                     in flight"
+                );
+                return Ok(());
+            };
+            let lane = &mut op.lanes.lanes[idx];
+            let ended = match res {
+                n if n > 0 => {
+                    lane.retries = 0;
+                    // The kernel never moves more than asked; a larger count is clamped
+                    lane.done = lane
+                        .done
+                        .saturating_add(n.unsigned_abs())
+                        .min(lane.extent.len);
+                    lane.done == lane.extent.len
+                }
+                // The end of the file: the extents after this one are not read
+                0 => true,
+                r if (r == -libc::EAGAIN || r == -libc::EINTR) && lane.retries < OP_RETRIES => {
+                    lane.retries += 1;
+                    false
+                }
+                r => {
+                    let errno = Errno::from_i32(-r);
+                    debug!("io_uring: an extent of unique {commit_id} failed: {errno:?}");
+                    true
+                }
+            };
+            if ended {
+                op.lanes.end(slot);
+                None
+            } else {
+                Some(self.lane_sqe(e, slot, lane))
+            }
+        };
+        if let Some(sqe) = again {
+            self.push_lane(io, e, slot, sqe)?;
+        }
+        self.push_lanes(io, e)
     }
 
     /// The CQE of entry `e`'s fixed operation: moves on until the request's bytes are done, the
@@ -2552,8 +2833,6 @@ impl Ring {
     ) -> io::Result<()> {
         #[cfg(test)]
         self.hooks.event(e.idx, test::Event::OpDone(res));
-        // A finished extent's file, closed once the entry's lock is released
-        let mut finished = None;
         let (step, then) = {
             let mut state = e.state.lock();
             let EntryState::Io {
@@ -2587,9 +2866,6 @@ impl Ring {
                         op.retries = 0;
                         // The kernel never moves more than asked; a larger count is clamped
                         op.done = op.done.saturating_add(n.unsigned_abs()).min(op.len);
-                        if op.done == op.len {
-                            finished = op.next_extent();
-                        }
                         if op.done < op.len {
                             match self.op_sqe(e, op) {
                                 Ok(sqe) => OpStep::Again(sqe),
@@ -2597,21 +2873,21 @@ impl Ring {
                                     error!(
                                         "io_uring: zero-copy operation for unique {commit_id}: {err}"
                                     );
-                                    reply(Ok(op.moved()))
+                                    reply(Ok(op.done))
                                 }
                             }
                         } else {
-                            reply(Ok(op.moved()))
+                            reply(Ok(op.done))
                         }
                     }
                     // The end of the file, or a write that made no progress; the extents after a
                     // short one are not read, so the reply is the bytes before the gap
-                    0 => reply(Ok(op.moved())),
+                    0 => reply(Ok(op.done)),
                     r if (r == -libc::EAGAIN || r == -libc::EINTR) && op.retries < OP_RETRIES => {
                         op.retries += 1;
                         match self.op_sqe(e, op) {
                             Ok(sqe) => OpStep::Again(sqe),
-                            Err(_) => reply(partial_or(op.moved(), Errno::EIO)),
+                            Err(_) => reply(partial_or(op.done, Errno::EIO)),
                         }
                     }
                     r if r == -libc::EAGAIN || r == -libc::EINTR => {
@@ -2619,16 +2895,24 @@ impl Ring {
                             "io_uring: zero-copy operation for unique {commit_id} made no progress in \
                          {OP_RETRIES} retries; replying with what moved"
                         );
-                        reply(partial_or(op.moved(), Errno::EIO))
+                        reply(partial_or(op.done, Errno::EIO))
                     }
                     r => {
                         let errno = Errno::from_i32(-r);
                         debug!(
                             "io_uring: zero-copy operation for unique {commit_id} failed: {errno:?}"
                         );
-                        reply(partial_or(op.moved(), errno))
+                        reply(partial_or(op.done, errno))
                     }
                 },
+            };
+            // A READ's reply waits for its lanes
+            let step = match step {
+                OpStep::Reply { commit_id, outcome } => match op.ended(outcome) {
+                    Some(outcome) => OpStep::Reply { commit_id, outcome },
+                    None => OpStep::Wait,
+                },
+                step => step,
             };
             // A bounced WRITE is dispatched only with all of its bytes
             let step = match (step, &op.then) {
@@ -2655,7 +2939,6 @@ impl Ring {
             };
             (step, op.then.clone())
         };
-        drop(finished);
         match step {
             OpStep::Again(sqe) => {
                 let commit_id = match &*e.state.lock() {
@@ -2668,6 +2951,7 @@ impl Ring {
                 self.answer_op(e, commit_id, &then, outcome);
                 Ok(())
             }
+            OpStep::Wait => Ok(()),
             OpStep::Dispatch {
                 commit_id,
                 payload,
@@ -2717,12 +3001,12 @@ impl Ring {
             };
         };
         match pipe.fill_from(file.as_fd(), at, want) {
-            Ok(0) => Probed::Reply(Ok(op.moved())),
+            Ok(0) => Probed::Reply(Ok(op.done)),
             Ok(n) => {
                 // The pipe holds the rest of the extent, up to where the file ends, and an
                 // extent that ends early ends the read
                 if n < want {
-                    op.rest.clear();
+                    op.lanes.cut = 0;
                 }
                 op.len = op.done + n;
                 Probed::Again
@@ -3171,7 +3455,10 @@ impl Ring {
                     continue;
                 };
                 if ud & FIXED_OP != 0 {
-                    self.op_done(io, e, res, handler)?;
+                    match lane_slot(ud) {
+                        None => self.op_done(io, e, res, handler)?,
+                        Some(slot) => self.lane_done(io, e, slot, res)?,
+                    }
                     continue;
                 }
                 let Some(last) = Self::last_command(e) else {
@@ -6329,10 +6616,15 @@ pub(crate) mod test {
             EntryState::Io {
                 op, pushed: false, ..
             } => {
-                let rest: Vec<(u64, u32)> = op.rest.iter().map(|x| (x.offset, x.len)).collect();
+                let lanes: Vec<(u64, u32, u32)> = op
+                    .lanes
+                    .lanes
+                    .iter()
+                    .map(|lane| (lane.extent.offset, lane.extent.len, lane.at))
+                    .collect();
                 assert_eq!(
-                    (op.offset, op.len, op.at, rest),
-                    (0, 3000, 0, vec![(5000, 1000), (0, 9)])
+                    (op.offset, op.len, lanes),
+                    (0, 3000, vec![(5000, 1000, 3000), (0, 9, 4000)])
                 );
             }
             other => panic!("not a queued read: {other:?}"),
@@ -6631,12 +6923,12 @@ pub(crate) mod test {
         ring.live.lock().pending.clear();
     }
 
-    /// Made-up fixed-read results for a reply of three extents: each extent lands where the
-    /// ones before it end in the pages, a short read within one continues it, the first that
-    /// ends early (or fails after earlier bytes) ends the reply with the bytes before it and
-    /// the extents after it are never read, and only the final result queues the commit
+    /// Made-up fixed-read results for a reply of three extents: all three reads are pushed at
+    /// once, each into its place in the pages, a short read within one continues it, CQEs
+    /// come in any order, the reply is the bytes up to the first extent that ends early (or
+    /// fails after earlier bytes), and only the last CQE queues the commit
     #[test]
-    fn extents_are_read_one_after_another_into_the_pages() {
+    fn extents_are_read_at_once_into_the_pages() {
         let Some(mut io) = try_ring_io(2048, 4096) else {
             return;
         };
@@ -6648,108 +6940,237 @@ pub(crate) mod test {
         let e = &ring.entries[1];
         let slot = ring.zero_copy_slot(e);
         let ud = user_data(e.qid, e.idx) | FIXED_OP;
-        // Extents of 300 bytes at 1000, 200 at 50 and 100 at 7, of files 0, 1 and 2
-        let in_io = |commit_id: u64| {
+        // Extents of 300 bytes at 1000, 200 at 50 and 100 at 7, of files 0, 1 and 2, queued
+        // and flushed as `read_from` and the ring thread do
+        let in_io = |io: &mut RingIo, commit_id: u64| {
             std::mem::take(&mut *ring.hooks.op_sqes.lock());
-            std::mem::take(&mut ring.live.lock().pending);
             ring.live.lock().in_kernel = 1;
             let extent = |i: usize, offset, len| Extent::new(Arc::clone(&files[i]), offset, len);
             *e.state.lock() = EntryState::Io {
                 commit_id,
                 op: FixedOp::read([extent(0, 1000, 300), extent(1, 50, 200), extent(2, 7, 100)])
                     .expect("extents with bytes to read"),
-                pushed: true,
+                pushed: false,
             };
+            ring.flush_one(io, e.idx).unwrap();
         };
-        // (fd, file offset, page address, length) of the last pushed read
-        let last_read = || {
-            let sqe = *ring.hooks.op_sqes.lock().last().expect("a read was pushed");
-            let (opcode, offset, addr, len, user_data, buf_index) = op_sqe_fields(&sqe);
-            assert_eq!((opcode, user_data, buf_index), (4, ud, slot));
-            (u32_at(&sqe, 4), offset, addr, len)
+        // (fd, file offset, page address, length, user_data) of the pushed reads
+        let reads = || -> Vec<(u32, u64, u64, u32, u64)> {
+            ring.hooks
+                .op_sqes
+                .lock()
+                .iter()
+                .map(|sqe| {
+                    let (opcode, offset, addr, len, user_data, buf_index) = op_sqe_fields(sqe);
+                    assert_eq!((opcode, buf_index), (4, slot));
+                    (u32_at(sqe, 4), offset, addr, len, user_data)
+                })
+                .collect()
         };
-        let pushed = || ring.hooks.op_sqes.lock().len();
-        let done = |io: &mut RingIo, res: i32| {
+        let lane = |n: u64| ud | (n << LANE_SHIFT);
+        let lead = |io: &mut RingIo, res: i32| {
             ring.op_done(io, e, res, &mut no_dispatch()).unwrap();
+        };
+        let lane_done = |io: &mut RingIo, slot: usize, res: i32| {
+            ring.lane_done(io, e, slot, res).unwrap();
         };
         let replied = |unique: u64| -> (i32, u32) {
             assert_eq!(state_name(e), "Pending");
             assert_eq!(ring.live.lock().pending, [e.idx]);
+            assert_eq!(ring.live.lock().in_kernel, 1, "counted until its commit");
             let bytes = header_bytes(e);
             assert_eq!(u64_at(&bytes, 8), unique);
             let n = u32_at(&bytes, PAYLOAD_SZ_OFFSET);
             assert_eq!(u32_at(&bytes, 0), 16 + n);
+            std::mem::take(&mut ring.live.lock().pending);
             (u32_at(&bytes, 4) as i32, n)
         };
 
-        // Every extent whole, the middle one in two reads
-        in_io(90);
-        done(&mut io, 300);
-        assert_eq!(state_name(e), "Io");
-        assert_eq!(last_read(), (fds[1], 50, 300, 200));
-        done(&mut io, 120);
-        assert_eq!(last_read(), (fds[1], 170, 420, 80));
-        done(&mut io, 80);
-        assert_eq!(last_read(), (fds[2], 7, 500, 100));
-        assert_eq!(state_name(e), "Io", "no commit before the last extent");
-        done(&mut io, 100);
-        assert_eq!(replied(90), (0, 600));
-        assert_eq!(pushed(), 3);
-
-        // The middle extent's file ends after 50 bytes: the reply is the first 350 bytes, and
-        // the third extent is never read
-        in_io(91);
-        done(&mut io, 300);
-        done(&mut io, 50);
-        done(&mut io, 0);
-        assert_eq!(replied(91), (0, 350));
-        assert!(
-            pushed() == 2 && last_read().0 == fds[1],
-            "file 2 never read"
+        // Every extent whole, the last first and the middle one in two reads
+        in_io(&mut io, 90);
+        assert_eq!(
+            reads(),
+            [
+                (fds[0], 1000, 0, 300, ud),
+                (fds[1], 50, 300, 200, lane(1)),
+                (fds[2], 7, 500, 100, lane(2)),
+            ],
+            "all three in flight at once"
         );
+        lane_done(&mut io, 1, 100);
+        lead(&mut io, 300);
+        lane_done(&mut io, 0, 120);
+        assert_eq!(reads()[3], (fds[1], 170, 420, 80, lane(1)));
+        assert_eq!(state_name(e), "Io", "no commit before the last extent");
+        lane_done(&mut io, 0, 80);
+        assert_eq!(replied(90), (0, 600));
+        assert_eq!(reads().len(), 4);
 
-        // An error in the last extent, or at the first byte of the middle one, replies with
+        // The middle extent's file ends after 50 bytes: the reply is the first 350 bytes,
+        // although the third extent's bytes landed, and it waits for the third's CQE
+        in_io(&mut io, 91);
+        lead(&mut io, 300);
+        lane_done(&mut io, 0, 50);
+        lane_done(&mut io, 0, 0);
+        assert_eq!(state_name(e), "Io", "the third extent is still in flight");
+        lane_done(&mut io, 1, 100);
+        assert_eq!(replied(91), (0, 350));
+
+        // An error at the first byte of the middle extent, or in the last one, replies with
         // the bytes before it
-        in_io(92);
-        done(&mut io, 300);
-        done(&mut io, 200);
-        done(&mut io, -libc::EIO);
-        assert_eq!(replied(92), (0, 500));
-        in_io(93);
-        done(&mut io, 300);
-        done(&mut io, -libc::EBADF);
-        assert_eq!(replied(93), (0, 300));
+        in_io(&mut io, 92);
+        lane_done(&mut io, 0, -libc::EBADF);
+        lane_done(&mut io, 1, 100);
+        lead(&mut io, 300);
+        assert_eq!(replied(92), (0, 300));
+        in_io(&mut io, 93);
+        lead(&mut io, 300);
+        lane_done(&mut io, 0, 200);
+        lane_done(&mut io, 1, -libc::EIO);
+        assert_eq!(replied(93), (0, 500));
 
-        // EAGAIN in the middle extent resubmits it where it stands
+        // An error before any byte is the reply, once the extents in flight are done; so is
+        // a first extent that ends early, whatever the others read
+        in_io(&mut io, 95);
+        lead(&mut io, -libc::EBADF);
+        assert_eq!(state_name(e), "Io", "the other extents are still in flight");
+        lane_done(&mut io, 0, 200);
+        lane_done(&mut io, 1, 100);
+        assert_eq!(replied(95), (-libc::EBADF, 0));
+        in_io(&mut io, 96);
+        lane_done(&mut io, 0, 200);
+        lane_done(&mut io, 1, 100);
+        lead(&mut io, 30);
+        lead(&mut io, 0);
+        assert_eq!(replied(96), (0, 30));
+
+        // A connection that ends mid-read cancels what is in flight: the reply is still the
+        // bytes before the first cancelled extent, after the last CQE
+        in_io(&mut io, 97);
+        lead(&mut io, 300);
+        lane_done(&mut io, 1, -libc::ECANCELED);
+        assert_eq!(state_name(e), "Io");
+        lane_done(&mut io, 0, -libc::ECANCELED);
+        assert_eq!(replied(97), (0, 300));
+
+        // EAGAIN or EINTR in the middle extent resubmits it where it stands
         // A fresh ring, since the pushed SQEs are never submitted
         let mut io = try_ring_io(2048, 4096).unwrap();
-        in_io(94);
-        done(&mut io, 300);
-        done(&mut io, 10);
-        done(&mut io, -libc::EAGAIN);
-        assert_eq!(last_read(), (fds[1], 60, 310, 190));
-        done(&mut io, 190);
-        done(&mut io, 100);
-        assert_eq!(replied(94), (0, 600));
+        in_io(&mut io, 98);
+        lane_done(&mut io, 0, 10);
+        lane_done(&mut io, 0, -libc::EAGAIN);
+        assert_eq!(reads().last(), Some(&(fds[1], 60, 310, 190, lane(1))));
+        lane_done(&mut io, 0, -libc::EINTR);
+        assert_eq!(reads().last(), Some(&(fds[1], 60, 310, 190, lane(1))));
+        assert_eq!(reads().len(), 6, "pushed again after each");
+        lane_done(&mut io, 0, 190);
+        lead(&mut io, 300);
+        lane_done(&mut io, 1, 100);
+        assert_eq!(replied(98), (0, 600));
 
         // A middle extent that never makes progress is given up on, with what landed
         let mut io = try_ring_io(2048, 4096).unwrap();
-        in_io(96);
-        done(&mut io, 300);
-        done(&mut io, 10);
+        in_io(&mut io, 99);
+        lead(&mut io, 300);
+        lane_done(&mut io, 1, 100);
+        lane_done(&mut io, 0, 10);
         for _ in 0..=OP_RETRIES {
-            done(&mut io, -libc::EAGAIN);
+            lane_done(&mut io, 0, -libc::EAGAIN);
         }
-        assert_eq!(replied(96), (0, 310));
+        assert_eq!(replied(99), (0, 310));
 
-        // An error before any byte is the reply
-        in_io(95);
-        done(&mut io, -libc::EBADF);
-        assert_eq!(replied(95), (-libc::EBADF, 0));
+        // A CQE for a slot with nothing in flight changes nothing
+        let mut io = try_ring_io(2048, 4096).unwrap();
+        in_io(&mut io, 100);
+        lane_done(&mut io, 5, 100);
+        lane_done(&mut io, 0, 200);
+        lane_done(&mut io, 0, 200);
+        lead(&mut io, 300);
+        lane_done(&mut io, 1, 100);
+        assert_eq!(replied(100), (0, 600));
 
         *e.state.lock() = EntryState::Dead;
         ring.live.lock().in_kernel = 0;
         ring.live.lock().pending.clear();
+    }
+
+    /// More extents than `LANES`: that many are in flight beside the first, each that ends
+    /// whole frees its slot for the next, and none is pushed after one that ends early
+    #[test]
+    fn extents_beyond_the_lanes_wait_for_a_slot() {
+        let Some(mut io) = try_ring_io(2048, 4096) else {
+            return;
+        };
+        let ring = zero_copy_ring(1, 2, 2, 8192);
+        let file = Arc::new(tempfile::tempfile().unwrap());
+        let e = &ring.entries[1];
+        let count = LANES + 4;
+        ring.live.lock().in_kernel = 1;
+        let extents = (0..=count as u64).map(|i| Extent::new(Arc::clone(&file), i * 100, 10));
+        *e.state.lock() = EntryState::Io {
+            commit_id: 7,
+            op: FixedOp::read(extents).expect("extents with bytes to read"),
+            pushed: false,
+        };
+        ring.flush_one(&mut io, e.idx).unwrap();
+        // (file offset, page address, lane tag) of the pushed reads
+        let reads = || -> Vec<(u64, u64, u64)> {
+            ring.hooks
+                .op_sqes
+                .lock()
+                .iter()
+                .map(|sqe| {
+                    let (_, offset, addr, _, user_data, _) = op_sqe_fields(sqe);
+                    (offset, addr, (user_data >> LANE_SHIFT) & LANE_MASK)
+                })
+                .collect()
+        };
+        assert_eq!(reads().len(), 1 + LANES, "the first extent and LANES more");
+        assert_eq!(
+            reads()[LANES],
+            (LANES as u64 * 100, LANES as u64 * 10, LANES as u64)
+        );
+        // Lane 0 (the second extent) ends whole: its slot takes the next extent
+        ring.lane_done(&mut io, e, 0, 10).unwrap();
+        assert_eq!(reads().len(), 2 + LANES);
+        assert_eq!(
+            reads()[1 + LANES],
+            ((LANES as u64 + 1) * 100, (LANES as u64 + 1) * 10, 1)
+        );
+        // The third extent's file ends: nothing more is pushed, and the reply waits for the
+        // rest in flight
+        ring.lane_done(&mut io, e, 1, 0).unwrap();
+        assert_eq!(reads().len(), 2 + LANES);
+        ring.op_done(&mut io, e, 10, &mut no_dispatch()).unwrap();
+        for slot in 0..LANES {
+            assert_eq!(state_name(e), "Io");
+            ring.lane_done(&mut io, e, slot, 10).unwrap();
+        }
+        assert_eq!(state_name(e), "Pending");
+        assert_eq!(
+            reads().len(),
+            2 + LANES,
+            "nothing pushed after the short extent"
+        );
+        assert_eq!(u32_at(&header_bytes(e), PAYLOAD_SZ_OFFSET), 20);
+
+        *e.state.lock() = EntryState::Dead;
+        ring.live.lock().in_kernel = 0;
+        ring.live.lock().pending.clear();
+    }
+
+    /// A lane's tag rides in `user_data` beside the entry's, and the CQE loop tells it from
+    /// the operation's own and from `WAKE` and `SETUP`
+    #[test]
+    fn lane_user_data_round_trips() {
+        for slot in 0..LANES {
+            let ud = lane_user_data(u16::MAX, u32::MAX, slot);
+            assert_eq!(lane_slot(ud), Some(slot));
+            assert_ne!(ud & FIXED_OP, 0);
+            assert_eq!(decode(ud & !FIXED_OP), (u16::MAX, u32::MAX));
+            assert!(ud != WAKE && ud != SETUP);
+        }
+        assert_eq!(lane_slot(user_data(3, 4) | FIXED_OP), None);
     }
 
     /// A stand-in for the pages the kernel registers in an entry's slot: a user buffer in
@@ -6870,8 +7291,7 @@ pub(crate) mod test {
                     done: 0,
                     retries: 0,
                     then: Then::WriteOut(reply_buf),
-                    at: 0,
-                    rest: VecDeque::new(),
+                    lanes: Lanes::new([], 0),
                 },
                 pushed: true,
             };
@@ -6965,8 +7385,7 @@ pub(crate) mod test {
                     done: 0,
                     retries: 0,
                     then: Then::ReadReply,
-                    at: 0,
-                    rest: VecDeque::new(),
+                    lanes: Lanes::new([], 0),
                 },
                 pushed: true,
             };
@@ -7040,8 +7459,7 @@ pub(crate) mod test {
                 done: 0,
                 retries: 0,
                 then: Then::ReadReply,
-                at: 0,
-                rest: VecDeque::new(),
+                lanes: Lanes::new([], 0),
             },
             pushed: true,
         };
@@ -7172,8 +7590,7 @@ pub(crate) mod test {
                 done: 0,
                 retries: 0,
                 then: Then::ReadReply,
-                at: 0,
-                rest: VecDeque::new(),
+                lanes: Lanes::new([], 0),
             },
             pushed: true,
         };
@@ -7294,8 +7711,7 @@ pub(crate) mod test {
                     done: 0,
                     retries: 0,
                     then: Then::ReadReply,
-                    at: 0,
-                    rest: VecDeque::new(),
+                    lanes: Lanes::new([], 0),
                 },
                 pushed: true,
             };
@@ -7378,8 +7794,7 @@ pub(crate) mod test {
                 done: 0,
                 retries: 0,
                 then: Then::ReadReply,
-                at: 0,
-                rest: VecDeque::new(),
+                lanes: Lanes::new([], 0),
             },
             pushed: true,
         };
@@ -7885,17 +8300,18 @@ pub(crate) mod test {
         let (got, n, err) = read(Box::new(move |c| c.read_from(whole).unwrap()));
         assert_eq!((n, err), (8193, 0));
         assert_eq!(got, chunks.concat());
+        // All three reads are pushed before any completes, which they do in any order
+        let mut seen = events(ring, 0);
+        assert_eq!(seen[..3], [Event::OpPushed; 3]);
+        assert_eq!(seen.pop(), Some(Event::CommitPushed));
+        let mut done = seen.split_off(3);
+        done.sort_by_key(|event| match event {
+            Event::OpDone(n) => *n,
+            _ => i32::MIN,
+        });
         assert_eq!(
-            events(ring, 0),
-            [
-                Event::OpPushed,
-                Event::OpDone(4095),
-                Event::OpPushed,
-                Event::OpDone(1),
-                Event::OpPushed,
-                Event::OpDone(4097),
-                Event::CommitPushed
-            ]
+            done,
+            [Event::OpDone(1), Event::OpDone(4095), Event::OpDone(4097)]
         );
         // An empty middle extent is skipped, not taken for the end of a file
         let gap = extents([(0, 4095), (0, 0), (0, 4097)]);
@@ -7907,17 +8323,24 @@ pub(crate) mod test {
         let (got, n, err) = read(Box::new(move |c| c.read_from(short).unwrap()));
         assert_eq!((n, err), (3996, 0));
         assert_eq!(got, [&chunks[0][100..], &chunks[1][..]].concat());
+        // The third extent was in flight beside the others, so it is read too, and the
+        // commit waits for it; the middle one reads on after its byte and finds the end
+        let mut seen = events(ring, 0);
+        assert_eq!(seen[..3], [Event::OpPushed; 3]);
+        assert_eq!(seen.pop(), Some(Event::CommitPushed));
+        let mut done: Vec<i32> = seen
+            .iter()
+            .filter_map(|event| match event {
+                Event::OpDone(n) => Some(*n),
+                _ => None,
+            })
+            .collect();
+        done.sort_unstable();
+        assert_eq!(done, [0, 1, 3995, 4097]);
         assert_eq!(
-            events(ring, 0),
-            [
-                Event::OpPushed,
-                Event::OpDone(3995),
-                Event::OpPushed,
-                Event::OpDone(1),
-                Event::OpPushed,
-                Event::OpDone(0),
-                Event::CommitPushed
-            ]
+            seen.len(),
+            8,
+            "one more push, the middle extent's continuation"
         );
 
         let (outcome, io) = served.finish();

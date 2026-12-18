@@ -23,6 +23,7 @@ use std::time::UNIX_EPOCH;
 
 use clap::Parser;
 use fuser::Errno;
+use fuser::Extent;
 use fuser::FileAttr;
 use fuser::FileHandle;
 use fuser::FileType;
@@ -68,6 +69,15 @@ struct Args {
     /// and `--reply-data`'s are not, and those fail with EINVAL
     #[clap(long, requires = "backing")]
     backing_direct: bool,
+    /// Answer each `--backing` read with `ReplyData::read_from_extents` as this many extents
+    /// of about equal length, consecutive in the backing file, instead of one
+    #[clap(
+        long,
+        default_value_t = 1,
+        requires = "backing",
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    extents: u32,
     /// Largest write request the kernel may send, in bytes
     #[clap(long)]
     max_write: Option<u32>,
@@ -128,6 +138,8 @@ struct BenchFs {
     data: FileAttr,
     /// Where the bytes of `data` live; `None` serves `FILL_BYTE`s and discards writes.
     backing: Option<Arc<File>>,
+    /// The extents each backing read is answered from.
+    extents: u32,
     reply_data: bool,
     cached: bool,
     max_write: Option<u32>,
@@ -237,7 +249,12 @@ impl Filesystem for BenchFs {
                 Ok(n)
             }),
             (None, true) => reply.data(&vec![FILL_BYTE; n]),
-            (Some(file), false) => reply.read_from(Arc::clone(file), offset, n as u32),
+            (Some(file), false) if self.extents == 1 => {
+                reply.read_from(Arc::clone(file), offset, n as u32);
+            }
+            (Some(file), false) => {
+                reply.read_from_extents(split(file, offset, n as u32, self.extents));
+            }
             (Some(file), true) => {
                 let mut buf = vec![0; n];
                 match read_full(file, &mut buf, offset) {
@@ -317,6 +334,18 @@ impl Filesystem for BenchFs {
     }
 }
 
+/// `len` bytes of `file` at `offset` as `count` consecutive extents, the last taking the rest.
+fn split(file: &Arc<File>, offset: u64, len: u32, count: u32) -> Vec<Extent> {
+    let piece = len / count;
+    (0..count)
+        .map(|i| {
+            let start = i * piece;
+            let end = if i + 1 == count { len } else { start + piece };
+            Extent::new(Arc::clone(file), offset + u64::from(start), end - start)
+        })
+        .collect()
+}
+
 /// Reads `buf.len()` bytes at `offset`, fewer only at the end of the file.
 fn read_full(file: &File, buf: &mut [u8], offset: u64) -> Result<usize, Errno> {
     let mut done = 0;
@@ -366,6 +395,7 @@ fn main() -> io::Result<()> {
     let fs = BenchFs {
         data: data_attr(size),
         backing,
+        extents: args.extents,
         reply_data: args.reply_data,
         cached: args.cached,
         max_write: args.max_write,
