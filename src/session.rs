@@ -5332,7 +5332,8 @@ pub(crate) mod uring_test {
             );
             unconnected_event_loop(fs)
         };
-        // With tokio the method runs as a task, and answers after `handle_fetch` returns
+        // With tokio a method that waits runs on as a task, and answers after `handle_fetch`
+        // returns
         fn answered(commit: &RingCommit) -> &'static str {
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {

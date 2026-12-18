@@ -43,7 +43,8 @@
 //!
 //! How the adapter runs the methods depends on the `tokio` feature of fuser.
 //!
-//! With the feature, each method runs as a task of a tokio runtime.
+//! With the feature, each method runs as a task of a tokio runtime, which it starts on the
+//! session thread that read its request and leaves at its first `.await` that is not ready.
 //!
 //! Without the feature, fuser does not depend on tokio, and each method runs on the session
 //! thread that read its request.
