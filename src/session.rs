@@ -7112,6 +7112,8 @@ pub(crate) mod uring_test {
         close_peer: bool,
         config: Config,
     ) -> (io::Result<Session<RingFs>>, OwnedFd) {
+        use std::os::fd::AsRawFd;
+
         use zerocopy::IntoBytes;
 
         use crate::ll::fuse_abi::fuse_in_header;
@@ -7141,6 +7143,10 @@ pub(crate) mod uring_test {
         // Queued bytes stay readable after the writer closes; the daemon's write then fails
         nix::unistd::write(&kernel, &request).unwrap();
         let kernel = if close_peer {
+            // Shut down, not only closed: a child that another test forks meanwhile holds a
+            // copy of the descriptor until it execs, and would keep the socket writable
+            nix::sys::socket::shutdown(kernel.as_raw_fd(), nix::sys::socket::Shutdown::Both)
+                .unwrap();
             drop(kernel);
             // A stand-in for the closed end, so the caller's binding is the same either way
             OwnedFd::from(File::open("/dev/null").unwrap())
