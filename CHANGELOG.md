@@ -44,7 +44,9 @@ New features:
   on ext4 and tmpfs, reads on tmpfs, a buffered write to a file that has another
   in flight) moves its pages through a per-entry pipe and `splice`, inline, instead. The bytes
   moved are the same. The pipes take two file descriptors per ring entry (2 x possible CPUs x
-  queue depth), at most a quarter of the soft `RLIMIT_NOFILE`
+  queue depth), at most a quarter of the soft `RLIMIT_NOFILE`, spread over the rings and, within
+  a ring, round-robin over its queues, so that each queue gets some while a ring has at least as
+  many pipes as queues (up to 128 CPUs at the default soft limit of 1024)
 * `FUSE_COPY_FILE_RANGE_64` (FUSE 7.45, Linux 6.18) is served by `Filesystem::copy_file_range()`
   and `AsyncFilesystem::copy_file_range()`, so a kernel that sends it can ask for more than 4 GiB
   in one request and no longer gets `ENOSYS` first. On a 32-bit reply a count too large for it is
