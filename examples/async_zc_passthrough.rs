@@ -159,6 +159,7 @@ mod linux {
     #[derive(Default)]
     struct Counts {
         reads: AtomicU64,
+        zero_copied_reads: AtomicU64,
         writes: AtomicU64,
         zero_copied_writes: AtomicU64,
     }
@@ -412,10 +413,11 @@ mod linux {
 
         async fn destroy(&self) {
             let counts = &self.counts;
-            // The zero-copied reads are not known to an `AsyncFilesystem`; zc.sh's line format
-            let reads = counts.reads.load(Ordering::Relaxed);
+            // zc.sh's line format, zc_passthrough's
             eprintln!(
-                "async_zc_passthrough: {reads} reads; {} writes, {} zero-copied",
+                "async_zc_passthrough: {} reads, {} zero-copied; {} writes, {} zero-copied",
+                counts.reads.load(Ordering::Relaxed),
+                counts.zero_copied_reads.load(Ordering::Relaxed),
                 counts.writes.load(Ordering::Relaxed),
                 counts.zero_copied_writes.load(Ordering::Relaxed),
             );
@@ -595,7 +597,7 @@ mod linux {
 
         async fn read(
             &self,
-            _context: &RequestContext,
+            context: &RequestContext,
             _ino: INodeNo,
             file_handle: FileHandle,
             offset: u64,
@@ -608,6 +610,11 @@ mod linux {
             }
             let file = self.file(file_handle)?;
             self.counts.reads.fetch_add(1, Ordering::Relaxed);
+            if context.is_zero_copy() {
+                self.counts
+                    .zero_copied_reads
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             if !self.reply_data {
                 return Ok(ReadResponse::from_file(file, offset, size));
             }

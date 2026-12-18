@@ -157,6 +157,11 @@ New features:
   server's memory falls back after a burst of large requests; the next request faults them in
   again. `None` keeps them. Rings whose buffers are registered with the kernel (registered
   buffer pools, zero-copy queues) keep theirs. The examples take `--io-uring-idle-release-ms`
+* Add `RequestContext::is_zero_copy()` to the async API, the counterpart of
+  `ReplyData::is_zero_copy()`: true in `AsyncFilesystem::read` when the read is zero-copied, so
+  that a filesystem that holds bytes in memory can answer with them where they are copied anyway
+  and with `ReadResponse::from_file` where they need not be. `async_zc_passthrough` counts its
+  zero-copied reads with it
 * With the `tokio` feature, `AsyncAdapter` polls each method once on the session thread that
   read its request, in the runtime's context, and hands it to the runtime only if it waits. A
   method with nothing to wait for is answered without waking a runtime thread and the ring

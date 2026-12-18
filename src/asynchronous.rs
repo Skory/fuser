@@ -188,6 +188,8 @@ pub struct RequestContext {
     interrupt: Arc<Interrupt>,
     /// The device of the session, in the methods that may register a backing file with it
     channel: Option<ChannelSender>,
+    /// The request is a zero-copied read
+    zero_copy: bool,
 }
 
 impl RequestContext {
@@ -199,6 +201,7 @@ impl RequestContext {
             request_id,
             interrupt: Arc::default(),
             channel: None,
+            zero_copy: false,
         }
     }
 
@@ -222,6 +225,41 @@ impl RequestContext {
     /// The unique ID of the request
     pub fn request_id(&self) -> RequestId {
         self.request_id
+    }
+
+    /// Whether the request is a [read](AsyncFilesystem::read) that is zero-copied: the
+    /// reader's pages wait in the session's ring ([`Config::io_uring_zero_copy`], a file
+    /// opened with `FOPEN_IO_URING_ZERO_COPY`). [`ReadResponse::from_file`] then reads the file
+    /// straight into them, while [`ReadResponse::new`] copies its bytes in through a bounce
+    /// file, which is slower than a read that is not zero-copied. Elsewhere both copy the
+    /// bytes into the reply, as on `/dev/fuse` and on rings without zero-copy queues. False
+    /// for every other request, as for a read that is not zero-copied.
+    ///
+    /// A filesystem that holds some files' bytes in memory, such as in a cache of its own,
+    /// can answer from memory where the bytes are copied anyway and from the file where
+    /// they need not be:
+    ///
+    /// ```
+    /// # use std::fs::File;
+    /// # use std::sync::Arc;
+    /// # use fuser::asynchronous::{ReadResponse, RequestContext};
+    /// fn respond(
+    ///     context: &RequestContext,
+    ///     cached: Option<Arc<[u8]>>,
+    ///     file: Arc<File>,
+    ///     offset: u64,
+    ///     size: u32,
+    /// ) -> ReadResponse {
+    ///     match cached {
+    ///         Some(bytes) if !context.is_zero_copy() => ReadResponse::new(bytes),
+    ///         _ => ReadResponse::from_file(file, offset, size),
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// [`Config::io_uring_zero_copy`]: crate::Config
+    pub fn is_zero_copy(&self) -> bool {
+        self.zero_copy
     }
 
     /// Register an open file with the kernel as a backing file, so that a file of this
@@ -1808,7 +1846,8 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
         lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        let (context, request) = self.interruptible(req);
+        let (mut context, request) = self.interruptible(req);
+        context.zero_copy = reply.is_zero_copy();
         let inner = self.inner.clone();
         self.spawn(async move {
             let read = inner.read(&context, ino, fh, offset, size, flags, lock_owner);
@@ -5848,7 +5887,7 @@ mod tests {
     impl AsyncFilesystem for FromFile {
         async fn read(
             &self,
-            _: &RequestContext,
+            context: &RequestContext,
             _: INodeNo,
             _: FileHandle,
             offset: u64,
@@ -5856,6 +5895,7 @@ mod tests {
             _: OpenFlags,
             _: Option<LockOwner>,
         ) -> Result<ReadResponse> {
+            assert!(!context.is_zero_copy(), "a read over /dev/fuse is copied");
             Ok(ReadResponse::from_file(
                 Arc::clone(&self.0),
                 offset,
@@ -5864,8 +5904,9 @@ mod tests {
         }
     }
 
-    /// Over `/dev/fuse` a read answered from a file gets the file's bytes from the offset,
-    /// no more than were asked for, and `EINVAL` for a range no file can have
+    /// Over `/dev/fuse` a read, which is never zero-copied, answered from a file gets the
+    /// file's bytes from the offset, no more than were asked for, and `EINVAL` for a range no
+    /// file can have
     #[test]
     fn a_read_from_a_file_is_answered_with_its_bytes() {
         let mut file = tempfile::tempfile().unwrap();
