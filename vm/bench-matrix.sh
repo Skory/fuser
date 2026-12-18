@@ -10,7 +10,10 @@
 # DISK_GIB GiB, created sparse and, on btrfs, NOCOW) as ext4 or xfs in the guest, which sees it
 # as /dev/vda with the host page cache bypassed. Environment: REPS (5), CPUSET, MEM (5G),
 # VM_CACHE, VM_LOCK (a file to flock around each guest; ../vm.lock next to the worktree if it
-# exists), DISK, DISK_GIB (3), IMAGE (the image tag every guest runs; meta.txt records its layers).
+# exists), DISK, DISK_GIB (3), IMAGE (the image tag every guest runs; meta.txt records its layers),
+# ROWS and TRANSPORTS (the e6c runs' --workloads and --transports), EXTRA_ARGS (more
+# transport-bench arguments), EXTRA_ENV (more guest environment, e.g. PROFILE_MODE=record for
+# vm/guest/profile.sh).
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 out=$1; shift
@@ -32,9 +35,16 @@ cold_rows="$cold_rows,read 128k buffered x1,read 4k direct x1,randread"
 p9_rows="read 1M direct x1,read 1M direct x4,read 128k direct x1,read 4k direct x1"
 decisive_rows="read 1M direct,write 1M direct,read 1M buffered,randread,stat,pread 4k"
 merge_rows="read 1M direct x1,write 1M direct x1,read 4k direct x1,randread,stat (lookup+getattr) x1,pread 4k x1"
+# E6c, the copying paths against libfuse: like for like on a pre-7.3 kernel (6.18, no pools:
+# /dev/fuse and per-entry io_uring) and on 7.3.9 (pools)
+e6c_rows="read 1M direct x1,read 1M direct x4,read 128k direct x1,read 4k direct x1,randread"
+e6c_rows="$e6c_rows,read 1M buffered x1,read 128k buffered x1,write 1M direct x1"
+e6c_rows="$e6c_rows,write 4k direct x1,stat (lookup+getattr) x1"
+pre73=dev,libfuse-dev,libfuse-dev-nosplice,uring-entry,libfuse-uring
 
-# spec RUN: sets fs (tmpfs, ext4 or xfs) and args (transport-bench arguments)
+# spec RUN: sets fs (tmpfs, ext4 or xfs), args (transport-bench arguments) and kernel
 spec() {
+  kernel=${KERNEL:-v7.3.9}
   case $1 in
     plan-ext4-warm) fs=ext4 args="--suite plan --transports $all7 --backing-cache warm" ;;
     plan-xfs-warm) fs=xfs args="--suite plan --transports $all7 --backing-cache warm" ;;
@@ -58,9 +68,12 @@ spec() {
     # The GCP rerun's rows: P1, P2, P5, P6, P8, P10 (1M direct and buffered), P3, P4; the
     # O_DIRECT rows run 5 s each, so the 1M x4 rows move more than ~100 ms of I/O
     decisive-ext4-warm) fs=ext4 args="--suite plan --transports $all7 --backing-cache warm --time-based 5" ;;
+    e6c-618-ext4-warm) fs=ext4 kernel=v6.18.68 args="--suite plan --transports ${TRANSPORTS:-$pre73} --backing-cache warm" ;;
+    e6c-739-ext4-warm) fs=ext4 args="--suite plan --transports ${TRANSPORTS:-$pre73,uring,uring-reg,libfuse-bufpool} --backing-cache warm" ;;
     *) echo "bench-matrix: unknown run $1" >&2; exit 2 ;;
   esac
   case $1 in
+    e6c-*) args="$args --workloads \"${ROWS:-$e6c_rows}\"" ;;
     cold-*) args="$args --workloads \"$cold_rows\"" ;;
     p9-*) args="$args --workloads \"$p9_rows\"" ;;
     cross-*-cold) args="$args --workloads \"read \"" ;;
@@ -93,10 +106,10 @@ for run in $runs; do
   mkdir -p "$dir"
   rm -f "$root/vm/out/bench.txt" "$root/vm/out/bench.tsv" "$root/vm/out/host-load.tsv" \
     "$root/vm/out/disk-rate.txt"
-  guest="/work/vm/guest/bench.sh $common $args"
+  guest="/work/vm/guest/bench.sh $common $args ${EXTRA_ARGS:-}"
   case $fs in
-    tmpfs) env_guest="env" disks= ;;
-    *) env_guest="env BENCH_DISK=/dev/vda BENCH_FS=$fs" disks=$disk ;;
+    tmpfs) env_guest="env ${EXTRA_ENV:-}" disks= ;;
+    *) env_guest="env ${EXTRA_ENV:-} BENCH_DISK=/dev/vda BENCH_FS=$fs" disks=$disk ;;
   esac
   {
     echo "run: $run"
@@ -106,7 +119,7 @@ for run in $runs; do
     # The id is an index digest under the containerd store and changes with every rebuild,
     # even from cache; the layers are content-addressed
     echo "layers: sha256:$(docker image inspect -f '{{json .RootFS.Layers}}' "${IMAGE:-fuser-uring-vm}" | sha256sum | cut -d' ' -f1)"
-    echo "kernel: ${KERNEL:-v7.3.9} ($(grep -c " ${KERNEL:-v7.3.9}/" "$root/vm/kernels.sha256") debs pinned)"
+    echo "kernel: $kernel ($(grep -c " $kernel/" "$root/vm/kernels.sha256") debs pinned)"
     echo "host: $(uname -sr), $(nproc) CPUs, $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | sed 's/^ //')"
     echo "cpuset: ${CPUSET-0-7}, guest: ${CPUS:-4} vCPUs, ${MEM:-5G}"
     echo "backing: $fs${disks:+ on $disks (virtio-blk, cache=none)}"
@@ -118,7 +131,7 @@ for run in $runs; do
   printf '#!/bin/sh\nexec %s %s\n' "$env_guest" "$guest" > "$root/vm/out/bench-run.sh"
   chmod +x "$root/vm/out/bench-run.sh"
   rc=0
-  ${lock:+flock "$lock"} env MEM="${MEM:-5G}" DISKS="$disks" HOST_LOAD="$root/vm/out/host-load.tsv" \
+  ${lock:+flock "$lock"} env KERNEL="$kernel" MEM="${MEM:-5G}" DISKS="$disks" HOST_LOAD="$root/vm/out/host-load.tsv" \
     "$root/vm/vm.sh" /var/out/bench-run.sh > "$dir/guest.log" 2>&1 || rc=$?
   for f in bench.txt bench.tsv host-load.tsv disk-rate.txt; do
     [ -f "$root/vm/out/$f" ] && mv "$root/vm/out/$f" "$dir/$f"
