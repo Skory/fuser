@@ -154,11 +154,17 @@ impl NewError {
         }
     }
 
-    /// `err` before any pool is registered may fall back to `/dev/fuse`; after, the
-    /// registration the configuration asked for would be lost, so it is a refusal.
-    fn after_registration(registered: bool, err: io::Error) -> Self {
+    /// `cause`, of `what` when given, before any pool is registered may fall back to
+    /// `/dev/fuse`; after, the registration the configuration asked for would be lost, so it
+    /// is a refusal, with the errno of `cause`.
+    fn after_registration(registered: bool, what: Option<&str>, cause: io::Error) -> Self {
+        let errno = crate::Errno::of_io_error(&cause).code();
+        let err = match what {
+            Some(what) => io::Error::new(cause.kind(), format!("{what} failed ({cause})")),
+            None => cause,
+        };
         if registered {
-            NewError::refused(err)
+            NewError::Refused { errno, err }
         } else {
             NewError::Unavailable(err)
         }
@@ -272,15 +278,12 @@ impl RingSet {
             // The cheapest and likeliest refusal (a sandbox without io_uring) comes first
             let (sq, cq) = ring_sizes(qids.len() * depth as usize);
             // Once a ring pinned its pools, falling back would drop what was asked for
-            let fail = |err| NewError::after_registration(set.pools_registered, err);
+            let registered = set.pools_registered;
             let mut io = RingIo::open(sq, cq).map_err(|err| {
-                fail(io::Error::new(
-                    err.kind(),
-                    format!("io_uring_setup failed ({err})"),
-                ))
+                NewError::after_registration(registered, Some("io_uring_setup"), err)
             })?;
-            let ring =
-                Ring::new(index, mounted, device.clone(), &qids, depth, buf).map_err(fail)?;
+            let ring = Ring::new(index, mounted, device.clone(), &qids, depth, buf)
+                .map_err(|err| NewError::after_registration(registered, None, err))?;
             // One table per ring: the pools, then an empty slot per entry for zero-copy
             if register_bufs.is_some() || set.zero_copy {
                 match ring.register_buffer_table(&mut io, register_bufs, set.zero_copy) {
@@ -317,10 +320,8 @@ impl RingSet {
         set.threads = spawn_named(bodies).map_err(|err| {
             NewError::after_registration(
                 set.pools_registered,
-                io::Error::new(
-                    err.kind(),
-                    format!("creating the ring threads failed ({err})"),
-                ),
+                Some("creating the ring threads"),
+                err,
             )
         })?;
         if let (true, Some(bufs)) = (set.pools_registered, set.pool_bufs) {
@@ -821,17 +822,38 @@ mod test {
     /// Before any pool is pinned a failure may fall back to `/dev/fuse`; after, it refuses
     #[test]
     fn failures_after_registration_refuse() {
-        let err = || io::Error::other("io_uring_setup failed (EPERM)");
+        let eperm = || io::Error::from_raw_os_error(libc::EPERM);
         assert!(matches!(
-            NewError::after_registration(false, err()),
+            NewError::after_registration(false, Some("io_uring_setup"), eperm()),
             NewError::Unavailable(_)
         ));
-        match NewError::after_registration(true, err()) {
-            NewError::Refused { errno, err } => {
-                assert_eq!(errno, libc::EIO);
-                assert_eq!(err.to_string(), "io_uring_setup failed (EPERM)");
+        // The OS errno answers INIT, not the errno of the error's kind (EACCES for EPERM, EIO
+        // for EMFILE), and the error says what failed
+        for (what, errno, text) in [
+            (
+                Some("io_uring_setup"),
+                libc::EPERM,
+                "io_uring_setup failed (",
+            ),
+            (
+                Some("creating the ring threads"),
+                libc::EMFILE,
+                "creating the ring threads failed (",
+            ),
+            (None, libc::ENFILE, ""),
+        ] {
+            let cause = io::Error::from_raw_os_error(errno);
+            let shown = format!("{text}{cause}");
+            match NewError::after_registration(true, what, cause) {
+                NewError::Refused {
+                    errno: answered,
+                    err,
+                } => {
+                    assert_eq!(answered, errno, "{err}");
+                    assert!(err.to_string().starts_with(&shown), "{err}");
+                }
+                other => panic!("{other}"),
             }
-            other => panic!("{other}"),
         }
         let NewError::Refused { errno, .. } =
             NewError::refused(io::Error::from_raw_os_error(libc::ENOMEM))

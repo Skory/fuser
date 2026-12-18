@@ -221,9 +221,11 @@ Bug fixes:
   the defaults a 48-CPU machine would pin 6 GiB
 * An `io::Error` without an OS error converts to the `Errno` of its kind (`InvalidInput` is
   `EINVAL`, `NotFound` is `ENOENT`, `Unsupported` is `EOPNOTSUPP`, ...) instead of always to
-  `EIO`, and so does an `io::ErrorKind`. An `init()` that fails with such an error, and an
-  io_uring setup refused before the session starts, answer the kernel's INIT with that errno
-  rather than `EIO`
+  `EIO`, and so does an `io::ErrorKind`; one with an OS error converts to that errno, as before.
+  The kernel's INIT is answered with the errno of the error, its OS errno or else that of its
+  kind, rather than always `EIO`, when `init()` fails, and when the io_uring setup is refused
+  (registered pools past the pin budget, or `io_uring_setup`, the ring setup or the ring
+  threads failing once pools are pinned)
 * The `simple` example serves one request at a time with `--n-threads` above 1, as its async
   API mode does. Concurrent creates used to give files the same inode number, and could panic
   the server
