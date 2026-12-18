@@ -623,6 +623,23 @@ mod splice_test {
         assert_eq!(rest, b"", "nothing was sent");
     }
 
+    /// A file declined after the header went into the pipe takes the pipe with it: the
+    /// thread's next splice carries only its own header and bytes
+    #[test]
+    fn a_declined_splice_leaves_no_header_behind() {
+        let (file, bytes) = file_of(4 * 4096);
+        let next = on_fresh_thread(move || {
+            let (sender, mut device) = pipe_sender();
+            let dir = File::open(std::env::temp_dir()).unwrap();
+            let declined = sender.send_spliced(1, dir.as_fd(), 0, 8192).unwrap();
+            assert_eq!(declined, Spliced::Declined);
+            let sent = sender.send_spliced(2, file.as_fd(), 0, 8192).unwrap();
+            assert_eq!(sent, Spliced::Sent);
+            read_reply(&mut device)
+        });
+        assert_eq!(next, ((16 + 8192, 0, 2), bytes[..8192].to_vec()));
+    }
+
     /// A splice to the device that fails leaves the pipe holding the reply, so the pipe is
     /// dropped: the thread's next reply carries only its own bytes
     #[test]
