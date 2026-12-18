@@ -140,3 +140,7 @@ The guest's dmesg showed lockdep on. The pinned config has `KASAN`, `KASAN_GENER
 - cargo-mutants on the pin budget and `after_registration`: 21 caught, 0 missed, 3 unviable.
 - The VM runs (`make vm_test` on v7.3.9 and 7.3.9-debug) are left to the verifier, off the
   preemptible host.
+- recheck-E9 found that the debug kernel had no xfs, which `copy_range.sh` (E14) needs. The
+  fragment now builds `CONFIG_XFS_FS=y` in, and the new bzImage is pinned
+  (`96ac3004...`). `make vm_test KERNEL=7.3.9-debug` then passed all 24 steps, the teardown
+  matrix 20 of 20 and copy_file_range included, with no splat.
