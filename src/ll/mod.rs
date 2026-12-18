@@ -275,7 +275,8 @@ impl From<std::io::Error> for Errno {
     }
 }
 /// The errno that `std` reads as this kind, `EIO` for the kinds that have none (`Other`,
-/// `UnexpectedEof`, `WriteZero` and those newer than this mapping). `InvalidData` is `EINVAL`,
+/// `UnexpectedEof`, `WriteZero` and those newer than this mapping, such as `InvalidFilename`,
+/// which Rust 1.85 cannot name and `std` reads from `ENAMETOOLONG`). `InvalidData` is `EINVAL`,
 /// and `Unsupported` is `EOPNOTSUPP` rather than `ENOSYS`, which a FUSE reply reserves for an
 /// unimplemented operation.
 impl From<std::io::ErrorKind> for Errno {
