@@ -395,10 +395,8 @@ impl EntryPipe {
     /// the file.
     fn holds(&self, offset: u64, len: u32) -> bool {
         let page = page_size::get();
-        let start = u64::try_from(page)
-            .ok()
-            .and_then(|page| usize::try_from(offset % page).ok())
-            .unwrap_or(0);
+        let page64 = u64::try_from(page).expect("a page size fits in a u64");
+        let start = usize::try_from(offset % page64).expect("an offset in a page fits a usize");
         usize::try_from(len)
             .ok()
             .and_then(|len| start.checked_add(len))
@@ -1911,7 +1909,7 @@ impl Ring {
     /// would exceed the ring's share of descriptors (`Policy::pipes_per_ring`); the session's
     /// first such entry is logged.
     fn new_entry_pipe(&self, policy: &Policy, idx: usize, bytes: usize) -> Option<EntryPipe> {
-        let made = if idx < policy.pipes_per_ring() {
+        let made = if self.pipe_rank(idx) < policy.pipes_per_ring() {
             EntryPipe::new(bytes)
         } else {
             Err(io::Error::other(
@@ -1933,6 +1931,16 @@ impl Ring {
                 None
             }
         }
+    }
+
+    /// Entry `idx`'s place in its ring's order for pipes: the first entry of every queue, then
+    /// the second of every queue, and so on. Entries are laid out queue by queue, so with too
+    /// few pipes for all a share taken in that order would leave the last queues, which serve
+    /// the highest CPUs, with none.
+    fn pipe_rank(&self, idx: usize) -> usize {
+        let queues = self.queues.max(1);
+        let depth = (self.entries.len() / queues).max(1);
+        (idx % depth) * queues + idx / depth
     }
 
     /// Slots of a zero-copy ring's buffer table: one per queue for its pool, registered or
@@ -6805,7 +6813,12 @@ pub(crate) mod test {
 
     /// As `adaptive_zero_copy_ring`, with `policy`, which other rings may share
     fn adaptive_ring_with(policy: Arc<Policy>) -> Arc<Ring> {
-        let ring = Ring::new(7, true, not_fuse(), &[0], 2, 8192).unwrap();
+        adaptive_ring_of(policy, &[0], 2)
+    }
+
+    /// As `adaptive_ring_with`, of queues `qids` with `depth` entries each
+    fn adaptive_ring_of(policy: Arc<Policy>, qids: &[u16], depth: u32) -> Arc<Ring> {
+        let ring = Ring::new(7, true, not_fuse(), qids, depth, 8192).unwrap();
         ring.fix_payloads(Payloads::Pool {
             nr_bufs: 2,
             registered: false,
@@ -7106,6 +7119,87 @@ pub(crate) mod test {
                 .collect();
             assert_eq!(made, [true, false]);
         }
+    }
+
+    /// With pipes for fewer entries than a ring has, every queue gets some: the share goes to
+    /// the first entry of each queue, then the second, not to the first queues whole
+    #[test]
+    fn pipes_spread_over_every_queue() {
+        let policy = Arc::new(Policy::default());
+        let ring = adaptive_ring_of(Arc::clone(&policy), &[0, 1, 2], 2);
+        policy.set_pipes_per_ring(4);
+        let made: Vec<(u16, bool)> = ring
+            .entries
+            .iter()
+            .map(|e| (e.qid, ring.entry_pipe(e).is_some()))
+            .collect();
+        assert_eq!(
+            made,
+            [
+                (0, true),
+                (0, true),
+                (1, true),
+                (1, false),
+                (2, true),
+                (2, false)
+            ],
+            "one pipe per queue, then the rest from the first"
+        );
+    }
+
+    /// A refused probe of a read larger than the entry's pipe reads direct, whole, instead of
+    /// a fill the pipe cuts short
+    #[test]
+    fn a_refused_probe_larger_than_the_pipe_reads_direct() {
+        let Some(mut io) = try_ring_io(64, 128) else {
+            return;
+        };
+        let ring = adaptive_zero_copy_ring();
+        let e = &ring.entries[0];
+        let capacity = ring.entry_pipe(e).unwrap().capacity;
+        let len = u32::try_from(2 * capacity).unwrap();
+        let mut file = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut file, &vec![9u8; 2 * capacity + 100]).unwrap();
+        std::mem::take(&mut *ring.hooks.op_sqes.lock());
+        std::mem::take(&mut ring.live.lock().pending);
+        ring.live.lock().in_kernel = 1;
+        *e.state.lock() = EntryState::Io {
+            commit_id: 95,
+            op: FixedOp {
+                file: OpFile::TryInline(Box::new(file)),
+                offset: 0,
+                len,
+                done: 0,
+                retries: 0,
+                then: Then::ReadReply,
+                at: 0,
+                rest: VecDeque::new(),
+            },
+            pushed: true,
+        };
+        ring.op_done(&mut io, e, -libc::EOPNOTSUPP, &mut no_dispatch())
+            .unwrap();
+        const READ_FIXED: u8 = 4;
+        let sqe = *ring.hooks.op_sqes.lock().last().expect("pushed again");
+        let (opcode, offset, _, sqe_len, _, _) = op_sqe_fields(&sqe);
+        assert_eq!(
+            (opcode, offset, sqe_len),
+            (READ_FIXED, 0, len),
+            "the whole read"
+        );
+        assert!(matches!(
+            &*e.state.lock(),
+            EntryState::Io { op, .. } if matches!(op.file, OpFile::File(_)) && op.len == len
+        ));
+        let mut left = [0u8; 16];
+        let pipe = ring.entry_pipe(e).unwrap();
+        assert_eq!(
+            nix::unistd::read(&pipe.read, &mut left),
+            Err(nix::errno::Errno::EAGAIN),
+            "nothing went into the pipe"
+        );
+        *e.state.lock() = EntryState::Dead;
+        ring.live.lock().in_kernel = 0;
     }
 
     /// A pipe-route read larger than the entry's pipe reads direct, whole, instead of a

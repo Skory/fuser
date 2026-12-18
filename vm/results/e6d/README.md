@@ -71,7 +71,9 @@ Every entry's pipe is made at setup, sized for the largest request plus a page: 
 that needs `CAP_SYS_RESOURCE`, which zero-copy's `CAP_SYS_ADMIN` usually comes with. The pipes
 take two descriptors per entry, `2 x possible CPUs x depth` (64 at 4 CPUs and depth 8, 2048 at
 128 CPUs), capped at a quarter of the soft `RLIMIT_NOFILE` and split evenly over the rings, so
-a ring set up last gets as many as the first. An entry without one keeps the direct route, and
+a ring set up last gets as many as the first, and within a ring over its queues (the first
+entry of every queue, then the second, and so on; E6f), so that with the default ring of a
+queue per CPU every CPU's requests still find pipes when there are too few for all. An entry without one keeps the direct route, and
 the session logs the first; so does a read larger than its entry's pipe, which a fill cut short
 by the pipe would otherwise answer as the end of the file. A splice the file refuses falls back to the
 direct route: the write's, and the read's, whose descriptor then reads direct.

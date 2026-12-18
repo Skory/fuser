@@ -464,6 +464,15 @@ fn write_route_for(buffered_writes_inline: bool, contended: bool, len: u32) -> R
 fn probe(file: BorrowedFd<'_>) -> Option<Fs> {
     let ext4 = nix::sys::statfs::fstatfs(file)
         .is_ok_and(|fs| fs.filesystem_type() == nix::sys::statfs::EXT4_SUPER_MAGIC);
+    probe_with(file, ext4, reopen_for_reading)
+}
+
+/// `probe` of `file`, on ext4 or not, reopening a write-only descriptor with `reopen`.
+fn probe_with(
+    file: BorrowedFd<'_>,
+    ext4: bool,
+    reopen: impl FnOnce(BorrowedFd<'_>) -> Option<std::os::fd::OwnedFd>,
+) -> Option<Fs> {
     // Its type decides, whatever a read would say
     if ext4 {
         return Some(Fs {
@@ -471,7 +480,7 @@ fn probe(file: BorrowedFd<'_>) -> Option<Fs> {
         });
     }
     let reads_inline = match reads_without_blocking(file) {
-        Err(nix::errno::Errno::EBADF) => reads_without_blocking(reopen_for_reading(file)?.as_fd()),
+        Err(nix::errno::Errno::EBADF) => reads_without_blocking(reopen(file)?.as_fd()),
         other => other,
     };
     reads_inline.ok().map(|reads_inline| Fs {
@@ -775,6 +784,17 @@ mod test {
     /// filesystem is cached: no probe again for each of its descriptors
     #[test]
     fn ext4_decides_without_a_read() {
+        // Whatever this host's filesystems and privileges: an ext4 file whose write-only
+        // descriptor cannot be reopened for reading
+        let dir = tempfile::tempdir_in("/dev/shm").unwrap();
+        let write_only = File::create(dir.path().join("f")).unwrap();
+        let fs = probe_with(write_only.as_fd(), true, |_| None).expect("ext4 tells by its type");
+        assert!(!fs.buffered_writes_inline);
+        assert!(
+            probe_with(write_only.as_fd(), false, |_| None).is_none(),
+            "tmpfs cannot tell"
+        );
+        // And a real ext4 file, where there is one
         let dir = tempfile::tempdir_in(std::env::temp_dir()).unwrap();
         let path = dir.path().join("f");
         let write_only = File::create(&path).unwrap();
