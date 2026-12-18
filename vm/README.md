@@ -89,5 +89,5 @@ repetitions whose host "other" load is high.
   and, with the `tokio` feature,
   `a_ring_session_resumes_methods_on_its_ring_threads_and_ends_after_abort` fail every time:
   after the abort they detach the mount with `umount2`, which needs root for a `fusermount3`
-  mount. The failed test then detaches its mount with `fusermount3 -u -z` and removes its
-  directory in `/tmp`. All three pass as root in the guest.
+  mount. The failed test then detaches its mount with `fusermount3 -u -z`, or finds it gone
+  already, and removes its directory in `/tmp`. All three pass as root in the guest.
