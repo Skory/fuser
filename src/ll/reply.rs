@@ -179,10 +179,10 @@ impl ResponseStruct<abi::fuse_copy_file_range_out> {
     }
 }
 
-/// The reply struct a count of bytes written or copied goes back in
+/// The reply struct a count of bytes copied goes back in
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WriteCount {
-    /// `fuse_write_out`, for `FUSE_WRITE` and `FUSE_COPY_FILE_RANGE`
+pub(crate) enum CopyCount {
+    /// `fuse_write_out`, for `FUSE_COPY_FILE_RANGE`
     U32,
     /// `fuse_copy_file_range_out`, for `FUSE_COPY_FILE_RANGE_64`
     U64,
