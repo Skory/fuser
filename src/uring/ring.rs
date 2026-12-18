@@ -745,6 +745,18 @@ impl fmt::Debug for RingCommit {
     }
 }
 
+/// Outcome of `Ring::flush_pending`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Flushed {
+    /// The ring still serves. `quiet`: userspace holds no entry, none is queued, and every
+    /// entry is counted in the kernel, which every `idle` ring is; the converse needs the
+    /// entries' own states, which `idle` checks before anything is released.
+    Serving { quiet: bool },
+    /// The ring is done: nothing is in the kernel and the connection ended, the session shut
+    /// down, or a fatal error left no request held.
+    Drained,
+}
+
 /// Outcome of `RingCommit::begin`.
 enum Begun {
     /// The entry is `Committing`; write the buffers and hand off.
@@ -2088,16 +2100,30 @@ impl Ring {
     /// Pushes the COMMIT_AND_FETCH of every `Pending` entry and the fixed read of every
     /// queued `Io` one, until none is left. `Err` only for a ring-level failure; a per-entry
     /// failure retires the entry, or answers its read, and continues.
-    fn flush_pending(&self, io: &mut RingIo) -> io::Result<()> {
+    ///
+    /// Under the lock that finds `pending` empty it also decides whether the ring is done (see
+    /// `serve`), so a pass of `serve` takes `live` once: `Drained` has set `live.exited`.
+    fn flush_pending(&self, io: &mut RingIo) -> io::Result<Flushed> {
         #[cfg(test)]
         self.hooks.inject(io)?;
         let mut batch = std::mem::take(&mut io.batch);
         loop {
-            // The emptied batch goes back as `pending`, its capacity with it
-            std::mem::swap(&mut self.live.lock().pending, &mut batch);
-            if batch.is_empty() {
-                io.batch = batch;
-                return Ok(());
+            {
+                let mut live = self.live.lock();
+                // The emptied batch goes back as `pending`, its capacity with it
+                std::mem::swap(&mut live.pending, &mut batch);
+                if batch.is_empty() {
+                    io.batch = batch;
+                    let drained = live.conn_dead
+                        || live.shutdown
+                        || (live.fatal.is_some() && live.outstanding == 0);
+                    if live.in_kernel == 0 && drained {
+                        live.exited = true;
+                        return Ok(Flushed::Drained);
+                    }
+                    let quiet = live.outstanding == 0 && live.in_kernel == self.entries.len();
+                    return Ok(Flushed::Serving { quiet });
+                }
             }
             for idx in batch.drain(..) {
                 self.flush_one(io, idx)?;
@@ -2552,24 +2578,16 @@ impl Ring {
         // Whether the payloads were released since the last CQE
         let mut released = false;
         loop {
-            self.flush_pending(io)?;
-            {
-                let mut live = self.live.lock();
-                let drained = live.conn_dead
-                    || live.shutdown
-                    || (live.fatal.is_some() && live.outstanding == 0);
-                if live.in_kernel == 0 && drained {
-                    live.exited = true;
-                    return Ok(());
-                }
-            }
+            let Flushed::Serving { quiet } = self.flush_pending(io)? else {
+                return Ok(());
+            };
             #[cfg(test)]
             self.hooks
                 .exit_checks
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // Once the eventfd poll is dead foreign commits cannot wake this thread, so the
             // wait is bounded and flush_pending runs on every pass; the idle wait is then off
-            let idle_wait = idle_release.filter(|_| !wake_dead && !released && self.idle());
+            let idle_wait = idle_release.filter(|_| !wake_dead && !released && quiet);
             let timeout = if wake_dead {
                 Some(Duration::from_millis(10))
             } else {
