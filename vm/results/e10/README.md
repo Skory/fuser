@@ -62,7 +62,11 @@ PerEntry and registered pools. New unit tests cover:
 ### A/B: async zc against async bounce
 
 Run `async-ext4-warm` in vm/bench-matrix.sh: ext4 backing with a warm page cache, O_DIRECT,
-5 s per cell, 5 repetitions, transports interleaved in Williams order.
+5 s per cell, 5 repetitions, transports interleaved in Williams order. `meta.txt` records
+commit d3b53c8 as dirty. The uncommitted part was the transport-bench arms and the
+bench-matrix run, committed unchanged as 0adc652. Any idle-release code in the tree at the
+time cannot affect these numbers. The async arms run on zero-copy rings, which never release,
+and a release happens only after 10 s with no requests.
 - *async zc*: `async_zc_passthrough --zero-copy`.
 - *async bounce*: the same binary and queue with `--reply-data --bounce-writes`. Reads come
   back as bytes in the reply and writes go through `copy_to_write`.
@@ -184,14 +188,26 @@ max_write of touched pages, which is 32 MiB at max_write 1 MiB. At the default m
   scale.
 
 How it works:
-- A ring is idle when nothing is outstanding, nothing is pending, every entry is in the
-  kernel, and its completion queue is empty.
-- While idle, the ring waits in `io_uring_enter` with a timeout. On `ETIME` it madvises its
-  payload buffers once (headers are kept) and does not madvise again until a completion
-  arrives.
+- A ring is idle when:
+  - nothing is outstanding and nothing is pending;
+  - every entry is in the kernel;
+  - its completion queue is empty;
+  - its submission queue is empty.
+
+  The last condition is needed because an entry counts as in the kernel as soon as its
+  COMMIT is pushed. An enter that cannot allocate a request submits only part of the SQ and
+  returns at once with an empty CQ. A COMMIT still in the SQ is a reply in its payload buffer
+  that the kernel has not read yet, and a release would zero it.
+- While idle, the ring waits in `io_uring_enter` with a timeout. The wait counts as timed out
+  in either of two cases:
+  - it returns `ETIME`;
+  - it returns the count of SQEs it submitted, with an empty completion queue.
+
+  On a timeout the ring checks idleness again. If it is still idle, it madvises its payload
+  buffers once (headers are kept) and does not madvise again until a completion arrives.
 - The ring is set up with `IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN`, so the
   kernel copies a request into a payload buffer only while this thread is inside its own
-  `io_uring_enter`. Between that enter returning `ETIME` and the madvise, nothing can write the
+  `io_uring_enter`. Between that enter returning and the madvise, nothing can write the
   buffers.
 
 **Where madvise is skipped, and why it cannot help there.** Registered buffer pools (`pool,

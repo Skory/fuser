@@ -1,0 +1,41 @@
+Lost 7655 events
+@entered[282]: 62929466487
+@entered[281]: 62929724203
+@entered[284]: 62929956362
+@entered[283]: 62930429000
+@left[282]: 62929461068
+@left[281]: 62929719997
+@left[284]: 62929952035
+@left[283]: 62930427488
+@nr[284]: 0
+@nr[281]: 0
+@nr[283]: 0
+@nr[282]: 0
+@out_at[282]: 62929472756
+@out_at[281]: 62929730042
+@out_at[284]: 62929962360
+@out_at[283]: 62930432525
+@sys_n[server, 1]: 1
+@sys_n[server, 10]: 4
+@sys_n[server, 17]: 8192
+@sys_n[server, 0]: 8204
+@sys_n[server, 20]: 8208
+@sys_ns[server, 1]: 17286
+@sys_ns[server, 10]: 72018
+@sys_ns[server, 17]: 139408938
+@sys_ns[server, 20]: 642257488
+@sys_ns[server, 0]: 12346208275
+@sys_off_ns[server, 1]: 0
+@sys_off_ns[server, 20]: 0
+@sys_off_ns[server, 10]: 0
+@sys_off_ns[server, 17]: 8724
+@sys_off_ns[server, 0]: 11599928619
+@user_ns[server]: 151663461
+@wakeups[fio, 2]: 11
+@wakeups[fio, 3]: 12
+@wakeups[fio, 0]: 20
+@wakeups[fio, 1]: 43
+@wakeups[swapper/3, 3]: 1016
+@wakeups[swapper/2, 2]: 1417
+@wakeups[swapper/1, 1]: 2262
+@wakeups[swapper/0, 0]: 3421

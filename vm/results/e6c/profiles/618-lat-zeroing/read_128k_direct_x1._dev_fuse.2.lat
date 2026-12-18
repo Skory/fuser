@@ -1,0 +1,36 @@
+Lost 7514 events
+@entered[265]: 187937480689
+@entered[267]: 187944261811
+@entered[266]: 187944619687
+@entered[268]: 187947594299
+@left[265]: 187937476242
+@left[267]: 187944258916
+@left[266]: 187944615331
+@left[268]: 187947589362
+@nr[268]: 0
+@nr[266]: 0
+@nr[265]: 0
+@nr[267]: 0
+@off[265]: 2813641
+@out_at[265]: 187940305886
+@out_at[267]: 187944268360
+@out_at[266]: 187944627729
+@out_at[268]: 187947600759
+@sys_n[server, 17]: 8192
+@sys_n[server, 0]: 8203
+@sys_n[server, 20]: 8207
+@sys_ns[server, 17]: 111661363
+@sys_ns[server, 20]: 650415981
+@sys_ns[server, 0]: 14835846662
+@sys_off_ns[server, 20]: 0
+@sys_off_ns[server, 17]: 0
+@sys_off_ns[server, 0]: 14205548576
+@user_ns[server]: 142175771
+@wakeups[fio, 3]: 11
+@wakeups[fio, 0]: 18
+@wakeups[fio, 2]: 20
+@wakeups[fio, 1]: 34
+@wakeups[swapper/3, 3]: 353
+@wakeups[swapper/0, 0]: 2027
+@wakeups[swapper/2, 2]: 2475
+@wakeups[swapper/1, 1]: 3215

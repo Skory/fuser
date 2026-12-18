@@ -123,8 +123,10 @@ run() {
   cat "$log"
   grep -q "io_uring mode $mode " "$log" || fail "$name: not in mode $mode"
   counts=$(sed -n "s/^$example: \\([0-9]*\\) reads, \\([0-9]*\\) zero-copied; \\([0-9]*\\) writes, \\([0-9]*\\) zero-copied$/\\1 \\2 \\3 \\4/p" "$log")
+  [ -n "$counts" ] || fail "$name: no counts from $example"
   set -- $counts
   reads=${1:-0} zero=${2:-0} writes=${3:-0} zwrites=${4:-0}
+  if [ "$reads" -eq 0 ]; then fail "$name: no reads counted"; fi
   # A read answered from a file never bounces, so where reads arrive zero-copied (ZeroCopy,
   # opted in) the bounce warning must be absent; zc4-data checks that it appears
   if [ "$mode" = ZeroCopy ] && [ "$zcw" = 1 ] && [ "$data" = 0 ] &&

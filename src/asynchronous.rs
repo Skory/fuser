@@ -5937,6 +5937,29 @@ mod tests {
         assert_eq!(read(i64::MAX as u64, 10), (libc::EINVAL, vec![]));
     }
 
+    /// A read of two pages or more answered from a file, which `ReplyData::read_from` splices
+    /// over `/dev/fuse`, gets the same bytes: whole, from an unaligned offset, and cut short
+    /// at the end of the file
+    #[test]
+    fn a_large_read_from_a_file_is_answered_with_its_bytes() {
+        let content: Vec<u8> = (0..3 * 4096 + 5).map(|i: u32| (i % 251) as u8).collect();
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&content).unwrap();
+        let (se, mut kernel) = event_loop(FromFile(Arc::new(file)));
+        let mut read = |offset: u64, size| {
+            let read_in = [0, offset, pair(size, 0), 0, 0];
+            dispatch(&se, raw_request(fuse_opcode::FUSE_READ, 2, &read_in));
+            reply(&mut kernel)
+        };
+
+        assert_eq!(read(0, 3 * 4096), (0, content[..3 * 4096].to_vec()));
+        assert_eq!(
+            read(1, 2 * 4096 + 3),
+            (0, content[1..2 * 4096 + 4].to_vec())
+        );
+        assert_eq!(read(4097, 3 * 4096), (0, content[4097..].to_vec()));
+    }
+
     /// A write, a flush and the two kinds of fsync reach their methods with what the kernel
     /// sent, and the kernel is answered with how much was written, that the rest was done,
     /// or why it was not

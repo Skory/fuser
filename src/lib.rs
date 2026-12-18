@@ -65,6 +65,7 @@ pub use crate::open_flags::OpenFlags;
 pub use crate::passthrough::BackingId;
 pub use crate::poll_events::PollEvents;
 pub use crate::rename_flags::RenameFlags;
+pub use crate::reply::Extent;
 pub use crate::reply::ReplyAttr;
 pub use crate::reply::ReplyBmap;
 pub use crate::reply::ReplyCreate;
@@ -570,6 +571,11 @@ impl KernelConfig {
 
     /// Set the maximum write size for a single request
     ///
+    /// With io_uring buffer pools (`Config::io_uring_bufpool`), this also caps READ requests:
+    /// the value is rounded down to whole pages and `max_pages` is capped at it, so reads are
+    /// at most `max_write` bytes whatever `max_readahead` is. Lowering it with pools makes
+    /// reads smaller too.
+    ///
     /// On success returns the previous value.
     /// # Errors
     /// If the argument is too small or too large, returns the nearest value which will succeed.
@@ -589,6 +595,9 @@ impl KernelConfig {
     }
 
     /// Set the maximum readahead size
+    ///
+    /// With io_uring buffer pools, READ requests stay at most `max_write` bytes even when this
+    /// is larger (see [`KernelConfig::set_max_write`]).
     ///
     /// On success returns the previous value.
     /// # Errors
