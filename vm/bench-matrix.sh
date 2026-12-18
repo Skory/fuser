@@ -34,6 +34,7 @@ cold_rows="read 1M direct x1,read 1M direct x4,read 1M buffered x1,read 128k dir
 cold_rows="$cold_rows,read 128k buffered x1,read 4k direct x1,randread"
 p9_rows="read 1M direct x1,read 1M direct x4,read 128k direct x1,read 4k direct x1"
 decisive_rows="read 1M direct,write 1M direct,read 1M buffered,randread,stat,pread 4k"
+async_rows="read 1M direct,write 1M direct,read 128k direct,write 128k direct"
 merge_rows="read 1M direct x1,write 1M direct x1,read 4k direct x1,randread,stat (lookup+getattr) x1,pread 4k x1"
 # E6c, the copying paths against libfuse: like for like on a pre-7.3 kernel (6.18, no pools:
 # /dev/fuse and per-entry io_uring) and on 7.3.9 (pools)
@@ -76,6 +77,8 @@ spec() {
     e6d-xfs-warm) fs=xfs args="--suite ${SUITE:-plan} --transports ${TRANSPORTS:-$e6d_arms} --backing-cache warm" ;;
     e6d-tmpfs) fs=tmpfs args="--suite ${SUITE:-plan} --transports ${TRANSPORTS:-$e6d_arms}" ;;
     e6d-p9-ext4) fs=ext4 args="--suite plan --transports ${TRANSPORTS:-$e6d_arms} --backing-direct --backing-cache cold" ;;
+    # E10: the async API's zero-copy against its bounce paths, sync zero-copy for reference
+    async-ext4-warm) fs=ext4 args="--suite plan --transports uring-zc,async-zc,async-bounce --backing-cache warm --time-based 5" ;;
     *) echo "bench-matrix: unknown run $1" >&2; exit 2 ;;
   esac
   case $1 in
@@ -86,6 +89,7 @@ spec() {
     cross-*-cold) args="$args --workloads \"read \"" ;;
     decisive-*) args="$args --workloads \"$decisive_rows\"" ;;
     merge-check-*) args="$args --workloads \"$merge_rows\"" ;;
+    async-*) args="$args --workloads \"$async_rows\"" ;;
   esac
 }
 

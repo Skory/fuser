@@ -6,13 +6,18 @@
 # overwrites, a hole), fio random reads and random writes with crc32c verification, 4 jobs,
 # buffered and O_DIRECT. As root the session must run ZeroCopy and serve every read and write
 # zero-copied, with read_from/write_to and with data()/the default write_zero_copy (the bounce
-# paths), over 1, 2 and 4 rings, with registered pools and with the writeback cache; as nobody
-# it must fall back to Bufpool with a warning and pass the same checks. Without the opt-in to
+# paths), over 1, 2 and 4 rings, with registered pools, with the writeback cache and with
+# FOPEN_DIRECT_IO on O_DIRECT opens (--direct-io); as nobody it must fall back to Bufpool with a
+# warning and pass the same checks, as must root on Bufpool and PerEntry queues, zero-copying
+# nothing. Without the opt-in to
 # zero-copied writes (--no-zero-copy-writes) reads stay zero-copied and every write is copied. Fails on any
 # difference and on a WARNING or BUG in dmesg. ZC_RUNS limits the runs (all by default).
+# ZC_EXAMPLE=async_zc_passthrough runs the same checks on the AsyncFilesystem example, which
+# counts zero-copied reads by RequestContext::is_zero_copy.
 set -u
 target=${TARGET:-/work/target/vm}
-zc=$target/debug/examples/zc_passthrough
+example=${ZC_EXAMPLE:-zc_passthrough}
+zc=$target/debug/examples/$example
 here=$(dirname "$0")
 work=/tmp/zc
 backing=$work/backing
@@ -88,6 +93,7 @@ run() {
   name=$1 user=$2 mode=$3; shift 3
   case " $* " in *" --bounce-writes "*) bounce=1 ;; *) bounce=0 ;; esac
   case " $* " in *" --no-zero-copy-writes "*) zcw=0 ;; *) zcw=1 ;; esac
+  case " $* " in *" --reply-data "*) data=1 ;; *) data=0 ;; esac
   echo "=== $name: $user, $*"
   : > "$log"; chmod a+w "$log"
   as_user "$user" env RUST_LOG=warn "$zc" --backing "$backing" "$@" "$mnt" >> "$log" 2>&1 &
@@ -113,13 +119,20 @@ run() {
   fio_write_verify "$user" 1M 0
   fio_write_verify "$user" 1M 1
   if [ "$user" = root ]; then umount "$mnt"; else as_user "$user" fusermount3 -u "$mnt"; fi
-  wait $pid || fail "$name: zc_passthrough exited $?"
+  wait $pid || fail "$name: $example exited $?"
   cat "$log"
   grep -q "io_uring mode $mode " "$log" || fail "$name: not in mode $mode"
-  counts=$(sed -n 's/^zc_passthrough: \([0-9]*\) reads, \([0-9]*\) zero-copied; \([0-9]*\) writes, \([0-9]*\) zero-copied$/\1 \2 \3 \4/p' "$log")
+  counts=$(sed -n "s/^$example: \\([0-9]*\\) reads, \\([0-9]*\\) zero-copied; \\([0-9]*\\) writes, \\([0-9]*\\) zero-copied$/\\1 \\2 \\3 \\4/p" "$log")
+  [ -n "$counts" ] || fail "$name: no counts from $example"
   set -- $counts
   reads=${1:-0} zero=${2:-0} writes=${3:-0} zwrites=${4:-0}
   if [ "$reads" -eq 0 ]; then fail "$name: no reads counted"; fi
+  # A read answered from a file never bounces, so where reads arrive zero-copied (ZeroCopy,
+  # opted in) the bounce warning must be absent; zc4-data checks that it appears
+  if [ "$mode" = ZeroCopy ] && [ "$zcw" = 1 ] && [ "$data" = 0 ] &&
+    grep -q "zero-copied read was answered with bytes" "$log"; then
+    fail "$name: a read answered from a file bounced"
+  fi
   # `writes` counts Filesystem::write calls: none when write_to takes every zero-copied write,
   # one per zero-copied write when they are bounced to it
   case $mode in
@@ -127,7 +140,7 @@ run() {
       if [ "$zcw" = 0 ]; then
         # Not opted in: writable opens lost the flag, so every write and the reads of files
         # open for writing were copied; read-only opens kept it
-        [ "$zero" -gt 0 ] && [ "$zero" -lt "$reads" ] ||
+        { [ "$zero" -gt 0 ] && [ "$zero" -lt "$reads" ]; } ||
           fail "$name: $zero of $reads reads zero-copied"
         [ "$zwrites" -eq 0 ] || fail "$name: $zwrites writes zero-copied without the opt-in"
         [ "$writes" -gt 0 ] || fail "$name: no writes"
@@ -173,6 +186,8 @@ if want zc4-data; then
 fi
 # A filesystem that does not opt in to zero-copied writes: reads zero-copied, writes copied
 want zc4-noopt && run zc4-noopt root ZeroCopy --zero-copy --no-zero-copy-writes --n-threads 4
+# O_DIRECT opens answered FOPEN_DIRECT_IO with parallel direct writes, as transport-bench runs
+want zc4-dio && run zc4-dio root ZeroCopy --zero-copy --direct-io --n-threads 4
 if want user; then
   run user nobody Bufpool --zero-copy --n-threads 4
   grep -q "zero-copy needs CAP_SYS_ADMIN" "$log" || fail "user: no CAP_SYS_ADMIN warning"
@@ -180,6 +195,7 @@ fi
 want user-data && run user-data nobody Bufpool --zero-copy --reply-data --bounce-writes \
   --n-threads 4
 want pool && run pool root Bufpool --io-uring --n-threads 4
+want entry && run entry root PerEntry --io-uring --no-io-uring-bufpool --n-threads 4
 
 if dmesg | grep -E 'WARNING:|BUG:|Oops|Kernel panic|Call Trace'; then
   fail "dmesg has a WARNING, BUG, Oops or panic"

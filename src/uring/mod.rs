@@ -23,6 +23,7 @@ use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use log::debug;
 use log::info;
@@ -404,6 +405,14 @@ impl RingSet {
     /// What the queues got, once `start` registered them.
     pub(crate) fn payloads(&self) -> Option<Payloads> {
         self.payloads
+    }
+
+    /// Has every ring release its payload buffers' pages once it waited `after` with nothing
+    /// to do (`Config::io_uring_idle_release`). Call before `start`.
+    pub(crate) fn release_idle_after(&self, after: Duration) {
+        for ring in &self.rings {
+            ring.release_idle_after(after);
+        }
     }
 
     /// How many rings serve the session.

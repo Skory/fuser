@@ -1,9 +1,9 @@
 #!/bin/sh
 # Guest side of `make vm_test`: the io_uring smoke test, the library tests of
-# `cargo test --features io-uring`, `fuser-tests linux-io-uring` and `simple`, spliced reads
-# over /dev/fuse (splice_check.sh), the zero-copy read checks (zc.sh), the read_from_extents
-# checks (extents.sh), and pjdfstest over
-# io_uring, all as root. Prints a PASS/FAIL line per step and fails if any step did.
+# `cargo test --features io-uring` and of the library with tokio too, `fuser-tests
+# linux-io-uring` and `simple`, spliced reads over /dev/fuse (splice_check.sh), the zero-copy
+# read checks (zc.sh), the read_from_extents checks (extents.sh), and pjdfstest over io_uring,
+# all as root. Prints a PASS/FAIL line per step and fails if any step did.
 set -u
 target=/work/target/vm
 export FUSER_TESTS_IN_DOCKER=true FUSER_TESTS_PREBUILT=$target
@@ -35,6 +35,10 @@ step "io_uring smoke" 120 /work/vm/guest/smoke.sh
 while read -r exe; do
   step "cargo test $(basename "$exe")" 300 "$exe" -q
 done < "$target/tests.list"
+# The library's tests with the tokio feature, where an async method starts on the ring thread
+while read -r exe; do
+  step "cargo test $(basename "$exe") (tokio)" 300 "$exe" -q
+done < "$target/tests-tokio.list"
 step "fuser-tests linux-io-uring" 600 "$target/release/fuser-tests" linux-io-uring
 step "fuser-tests simple" 120 "$target/release/fuser-tests" simple
 step "spliced reads over /dev/fuse" 180 /work/vm/guest/splice_check.sh
@@ -50,6 +54,8 @@ fi
 # Zero-copy reads and writes need the same kernel
 if [ "$pools" = Bufpool ]; then
   step "zero-copy reads and writes (zc_passthrough)" 900 /work/vm/guest/zc.sh
+  step "zero-copy reads and writes (async_zc_passthrough)" 900 \
+    env ZC_EXAMPLE=async_zc_passthrough /work/vm/guest/zc.sh
 fi
 # One reply read from several files, in every mode the kernel has
 step "read_from_extents (extents)" 120 /work/vm/guest/extents.sh
