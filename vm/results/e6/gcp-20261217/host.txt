@@ -1,0 +1,14 @@
+host: Linux 7.0.0-1021-gcp, 8 CPUs, AMD EPYC 9B45
+commit: 9430b2ae4baa7b9369c4810cda78fed205fe7ce7
+cpuset: 2,3,6,7 (4 CPUs, none sharing a core with CPUs 0-1 unless CPUSET was set), reps: 7
+memory: 32087 MiB
+topology (lscpu -e):
+CPU NODE SOCKET CORE L1d:L1i:L2:L3 ONLINE
+  0    0      0    0 0:0:0:0          yes
+  1    0      0    1 1:1:1:0          yes
+  2    0      0    2 2:2:2:0          yes
+  3    0      0    3 3:3:3:0          yes
+  4    0      0    0 0:0:0:0          yes
+  5    0      0    1 1:1:1:0          yes
+  6    0      0    2 2:2:2:0          yes
+  7    0      0    3 3:3:3:0          yes

@@ -1,0 +1,61 @@
+
+workload (rate)                                /dev/fuse           libfuse /dev/fuse            libfuse nosplice              io_uring entry            libfuse io_uring               /dev/fuse (B)          io_uring entry (B)
+read 4k direct x1                        36 (16-41) MB/s             29 (27-30) MB/s             30 (27-33) MB/s          122 (101-127) MB/s          128 (110-137) MB/s             35 (25-38) MB/s           120 (82-124) MB/s
+write 4k direct x1                       35 (17-38) MB/s             27 (25-28) MB/s              27 (9-30) MB/s           101 (78-112) MB/s          113 (103-119) MB/s             33 (30-36) MB/s           105 (99-107) MB/s
+read 128k direct x1                  981 (813-1137) MB/s          780 (748-816) MB/s          826 (616-842) MB/s       2152 (1743-2376) MB/s       2251 (1839-2581) MB/s         804 (278-1037) MB/s       2246 (1787-2334) MB/s
+read 128k buffered x1               2057 (213-2775) MB/s        2069 (377-2424) MB/s         2000 (67-2350) MB/s         2811 (61-3121) MB/s         2557 (63-3103) MB/s         2299 (45-2563) MB/s        2645 (239-3077) MB/s
+read 1M direct x1                  3890 (1192-5999) MB/s       3794 (2280-4278) MB/s        1670 (635-1884) MB/s       4751 (2497-5113) MB/s       5089 (2563-5592) MB/s        3094 (949-4037) MB/s       4067 (2065-4859) MB/s
+read 1M direct x4                12342 (7354-21054) MB/s     13422 (2804-15561) MB/s       2753 (1175-3196) MB/s     13766 (7895-19523) MB/s     17044 (8801-19523) MB/s     12202 (4730-14913) MB/s     14709 (7562-17318) MB/s
+read 1M buffered x1                2497 (1890-2796) MB/s        1775 (867-2251) MB/s       2156 (1292-2299) MB/s       2550 (1512-3016) MB/s       2698 (1536-3409) MB/s       2319 (1361-2789) MB/s       2077 (1639-3112) MB/s
+write 1M direct x1                 2594 (1380-4114) MB/s       2237 (1967-2811) MB/s       3254 (1375-3808) MB/s       3640 (2486-4689) MB/s       4146 (2344-4569) MB/s       2275 (1657-3398) MB/s       3905 (2632-4261) MB/s
+randread 4k direct QD1            8617 (7441-9151) ops/s      6625 (5750-7312) ops/s      7383 (6874-8153) ops/s   27932 (18405-30464) ops/s   30386 (27620-31907) ops/s      8152 (7553-9470) ops/s   25466 (23435-29765) ops/s
+stat (lookup+getattr) x1          4068 (2543-6021) ops/s      2255 (1709-2630) ops/s      2342 (1946-2590) ops/s   15207 (14141-16069) ops/s   13099 (12342-13286) ops/s      4134 (3494-5636) ops/s   15758 (13781-16948) ops/s
+median (min-max) of 5 runs
+
+workload (server CPU)                          /dev/fuse           libfuse /dev/fuse            libfuse nosplice              io_uring entry            libfuse io_uring               /dev/fuse (B)          io_uring entry (B)
+read 4k direct x1             13.473 (12.565-39.888) s/GiB  21.944 (21.508-23.229) s/GiB  20.142 (19.411-22.333) s/GiB   5.220 (5.050-6.310) s/GiB   4.830 (4.570-5.390) s/GiB  14.190 (13.283-22.953) s/GiB   5.290 (5.130-7.610) s/GiB
+write 4k direct x1            14.267 (13.431-31.517) s/GiB  23.795 (22.842-26.991) s/GiB  23.014 (20.201-66.949) s/GiB   6.560 (5.740-8.190) s/GiB   5.670 (5.340-6.070) s/GiB  14.199 (13.415-16.287) s/GiB   6.180 (6.020-6.610) s/GiB
+read 128k direct x1            0.580 (0.500-0.670) s/GiB   0.830 (0.820-0.910) s/GiB   0.800 (0.790-1.620) s/GiB   0.330 (0.300-0.400) s/GiB   0.300 (0.280-0.380) s/GiB   0.780 (0.580-3.050) s/GiB   0.330 (0.310-0.400) s/GiB
+read 128k buffered x1          0.250 (0.200-0.530) s/GiB   0.380 (0.310-0.860) s/GiB   0.440 (0.390-1.326) s/GiB   0.180 (0.150-0.490) s/GiB   0.170 (0.140-0.296) s/GiB   0.370 (0.300-1.728) s/GiB   0.180 (0.160-0.480) s/GiB
+read 1M direct x1              0.180 (0.120-0.770) s/GiB   0.210 (0.170-0.390) s/GiB   0.670 (0.590-2.130) s/GiB   0.170 (0.150-0.330) s/GiB   0.160 (0.140-0.320) s/GiB   0.220 (0.210-1.010) s/GiB   0.200 (0.170-0.390) s/GiB
+read 1M direct x4              0.190 (0.130-0.320) s/GiB   0.180 (0.160-1.080) s/GiB   0.950 (0.820-1.660) s/GiB   0.240 (0.170-0.350) s/GiB   0.200 (0.170-0.300) s/GiB   0.260 (0.200-0.500) s/GiB   0.240 (0.200-0.340) s/GiB
+read 1M buffered x1            0.250 (0.210-0.430) s/GiB   0.500 (0.370-1.580) s/GiB   0.470 (0.450-0.920) s/GiB   0.190 (0.170-0.320) s/GiB   0.170 (0.140-0.360) s/GiB   0.380 (0.330-0.740) s/GiB   0.200 (0.160-0.290) s/GiB
+write 1M direct x1             0.290 (0.190-0.600) s/GiB   0.330 (0.290-0.460) s/GiB   0.230 (0.200-0.590) s/GiB   0.210 (0.170-0.300) s/GiB   0.180 (0.160-0.320) s/GiB   0.320 (0.220-0.430) s/GiB   0.210 (0.170-0.280) s/GiB
+randread 4k direct QD1            53.8 (49.7-55.8) us/op      86.4 (82.6-99.6) us/op      79.0 (71.1-82.9) us/op      20.8 (19.1-30.1) us/op      18.8 (17.7-20.9) us/op      55.8 (49.1-61.2) us/op      22.7 (19.6-24.8) us/op
+stat (lookup+getattr) x1        105.2 (83.7-224.6) us/op   268.0 (237.6-431.7) us/op   261.8 (228.0-312.2) us/op      39.5 (36.2-42.0) us/op      48.4 (46.0-50.2) us/op    110.5 (88.4-126.5) us/op      37.9 (36.2-43.9) us/op
+median (min-max) of 5 runs
+
+workload (server RSS after)                    /dev/fuse           libfuse /dev/fuse            libfuse nosplice              io_uring entry            libfuse io_uring               /dev/fuse (B)          io_uring entry (B)
+read 4k direct x1                      5.3 (1.8-5.3) MiB           0.9 (0.9-0.9) MiB           5.9 (0.9-5.9) MiB          8.6 (2.1-10.1) MiB        33.1 (33.1-33.2) MiB           9.2 (1.7-9.2) MiB         10.1 (2.1-10.1) MiB
+write 4k direct x1                     5.3 (1.8-5.3) MiB           0.9 (0.9-0.9) MiB           5.9 (0.9-5.9) MiB          8.6 (2.1-10.1) MiB        33.1 (33.1-33.2) MiB           9.2 (1.7-9.2) MiB         10.1 (2.1-10.1) MiB
+read 128k direct x1                    5.3 (1.8-5.3) MiB           0.9 (0.9-0.9) MiB           5.9 (0.9-5.9) MiB          8.6 (2.5-10.1) MiB        33.1 (33.1-33.1) MiB           9.2 (2.2-9.2) MiB         10.1 (2.5-10.1) MiB
+read 128k buffered x1                  5.3 (1.8-5.3) MiB           0.9 (0.9-0.9) MiB           5.9 (0.9-5.9) MiB          8.6 (3.8-10.1) MiB        33.1 (33.1-33.1) MiB           9.2 (2.7-9.2) MiB         10.1 (4.1-10.1) MiB
+read 1M direct x1                      5.3 (1.8-5.3) MiB           0.9 (0.9-0.9) MiB           5.9 (0.9-5.9) MiB         10.1 (5.3-10.1) MiB        33.1 (33.1-33.1) MiB           9.2 (5.7-9.2) MiB         10.1 (5.6-10.1) MiB
+read 1M direct x4                      5.3 (1.8-5.3) MiB           0.9 (0.9-0.9) MiB           5.9 (0.9-5.9) MiB         10.1 (8.3-10.1) MiB        33.1 (33.1-33.1) MiB           9.2 (5.7-9.2) MiB         10.1 (7.9-10.1) MiB
+read 1M buffered x1                    5.3 (1.8-5.3) MiB           0.9 (0.9-0.9) MiB           5.9 (1.9-5.9) MiB         10.1 (8.6-10.1) MiB        33.1 (33.1-33.1) MiB           9.2 (5.7-9.2) MiB         10.1 (7.9-10.1) MiB
+write 1M direct x1                     5.3 (5.3-5.3) MiB           0.9 (0.9-0.9) MiB           5.9 (5.9-5.9) MiB         10.1 (8.6-10.1) MiB        33.1 (33.1-33.1) MiB           9.2 (9.2-9.2) MiB         10.1 (7.9-10.1) MiB
+randread 4k direct QD1                 5.3 (5.3-5.3) MiB           0.9 (0.9-0.9) MiB           5.9 (5.9-5.9) MiB         10.1 (8.6-10.1) MiB        33.1 (33.1-33.1) MiB           9.2 (9.2-9.2) MiB         10.1 (7.9-10.1) MiB
+stat (lookup+getattr) x1               5.3 (5.3-5.3) MiB           0.9 (0.9-0.9) MiB           5.9 (5.9-5.9) MiB         10.1 (8.6-10.1) MiB        33.1 (33.1-33.1) MiB           9.2 (9.2-9.2) MiB         10.1 (7.9-10.1) MiB
+median (min-max) of 5 runs
+
+workload (server anon RSS after)                   /dev/fuse           libfuse /dev/fuse            libfuse nosplice              io_uring entry            libfuse io_uring               /dev/fuse (B)          io_uring entry (B)
+read 4k direct x1                      4.4 (0.9-4.4) MiB           0.4 (0.4-0.4) MiB           5.4 (0.4-5.4) MiB           7.0 (0.5-8.5) MiB        32.5 (32.5-32.5) MiB           8.3 (0.9-8.3) MiB           8.5 (0.5-8.5) MiB
+write 4k direct x1                     4.4 (0.9-4.4) MiB           0.4 (0.4-0.4) MiB           5.4 (0.4-5.4) MiB           7.0 (0.5-8.5) MiB        32.5 (32.5-32.5) MiB           8.3 (0.9-8.3) MiB           8.5 (0.5-8.5) MiB
+read 128k direct x1                    4.4 (0.9-4.4) MiB           0.4 (0.4-0.4) MiB           5.4 (0.4-5.4) MiB           7.0 (0.9-8.5) MiB        32.5 (32.5-32.5) MiB           8.3 (1.4-8.3) MiB           8.5 (0.9-8.5) MiB
+read 128k buffered x1                  4.4 (0.9-4.4) MiB           0.4 (0.4-0.4) MiB           5.4 (0.4-5.4) MiB           7.0 (2.3-8.5) MiB        32.5 (32.5-32.5) MiB           8.3 (1.9-8.3) MiB           8.5 (2.5-8.5) MiB
+read 1M direct x1                      4.4 (0.9-4.4) MiB           0.4 (0.4-0.4) MiB           5.4 (0.4-5.4) MiB           8.5 (3.8-8.5) MiB        32.5 (32.5-32.5) MiB           8.3 (4.9-8.3) MiB           8.5 (4.0-8.5) MiB
+read 1M direct x4                      4.4 (0.9-4.4) MiB           0.4 (0.4-0.4) MiB           5.4 (0.4-5.4) MiB           8.5 (6.8-8.5) MiB        32.5 (32.5-32.5) MiB           8.3 (4.9-8.3) MiB           8.5 (6.3-8.5) MiB
+read 1M buffered x1                    4.4 (0.9-4.4) MiB           0.4 (0.4-0.4) MiB           5.4 (1.4-5.4) MiB           8.5 (7.0-8.5) MiB        32.5 (32.5-32.5) MiB           8.3 (4.9-8.3) MiB           8.5 (6.3-8.5) MiB
+write 1M direct x1                     4.4 (4.4-4.4) MiB           0.4 (0.4-0.4) MiB           5.4 (5.4-5.4) MiB           8.5 (7.0-8.5) MiB        32.5 (32.5-32.5) MiB           8.3 (8.3-8.3) MiB           8.5 (6.3-8.5) MiB
+randread 4k direct QD1                 4.4 (4.4-4.4) MiB           0.4 (0.4-0.4) MiB           5.4 (5.4-5.4) MiB           8.5 (7.0-8.5) MiB        32.5 (32.5-32.5) MiB           8.3 (8.3-8.3) MiB           8.5 (6.3-8.5) MiB
+stat (lookup+getattr) x1               4.4 (4.4-4.4) MiB           0.4 (0.4-0.4) MiB           5.4 (5.4-5.4) MiB           8.5 (7.0-8.5) MiB        32.5 (32.5-32.5) MiB           8.3 (8.3-8.3) MiB           8.5 (6.3-8.5) MiB
+median (min-max) of 5 runs
+
+load per repetition, mean (max) over its runs: guest busy % and steal % of all vCPUs during each run, guest load1 at each run's start; host busy % of all CPUs and 'other', host busy minus this VM's container
+ rep   seconds      guest busy     guest steal   guest load1    host load1       host busy      host other
+   1       982     14.8 (28.2)       1.2 (7.7)     0.9 (1.6)   29.4 (69.4)     47.6 (97.0)     44.4 (94.8)
+   2       460     19.3 (29.2)       0.1 (1.8)     1.3 (1.7)   22.5 (71.9)     20.0 (39.7)     16.1 (35.5)
+   3       829     16.1 (28.8)      1.3 (12.8)     1.0 (1.6)   23.9 (41.0)     40.2 (83.6)     36.6 (80.6)
+   4       940     15.2 (28.7)       1.4 (6.5)     1.1 (1.8)   27.8 (43.0)     42.7 (99.1)     39.4 (97.7)
+   5       532     18.6 (29.3)       0.2 (1.6)     1.2 (1.9)   20.1 (27.4)     26.8 (50.8)     23.1 (46.6)
+

@@ -34,6 +34,14 @@ Breaking changes:
   `InvalidInput`, instead of by `Session::run`
 
 New features:
+* Over `/dev/fuse` on Linux, `ReplyData::read_from()` of two pages or more splices the file
+  through a per-thread pipe to the device, as libfuse does, so the kernel copies the data once
+  instead of `pread` and `writev` copying it twice. Without `CAP_SYS_RESOURCE` the pipe grows
+  only to `/proc/sys/fs/pipe-max-size` (1 MiB by default), so replies of 1 MiB, which need
+  257 or 258 pipe pages, are read into a buffer as before, as are files that cannot be spliced
+* `ReplyData::read_from()` on a copied request no longer zeroes the reply buffer before
+  reading into it, on every transport: the zeroing pass was about a tenth of the server's CPU
+  time per 1 MiB read. `fill()` still hands its closure a zeroed buffer
 * Add `AsyncFilesystem::forget()` to the experimental async API. It is given single and batched
   forgets alike, as a slice of `Forget`
 * Add `AsyncFilesystem::open()`, `release()`, `opendir()` and `releasedir()` to the experimental
@@ -152,6 +160,40 @@ New features:
   the `extents` example. An empty range is skipped wherever its offset is, so a zero-copied
   `read_from(file, offset, 0)` with an offset past `i64::MAX` now gets an empty reply, as a copied
   one always did, instead of `EINVAL`
+* Add zero-copy to the async API. `ReadResponse::from_file(file, offset, len)` answers a read
+  from a file: on a zero-copied read the ring reads it straight into the reader's pages, as
+  `ReplyData::read_from` does, and elsewhere it is read into the reply. A filesystem that
+  returns true from the new `AsyncFilesystem::zero_copy_writes` gets zero-copied writes at the
+  new `AsyncFilesystem::write_zero_copy`, whose `ZeroCopyWriteData` responds with `write_to(file,
+  offset)` (a fixed write, no copy in userspace) or `copy_to_write()` (to `write`, the
+  default). Add the `async_zc_passthrough` example
+* An io_uring ring that has stayed idle for `Config::io_uring_idle_release` (10 s by default)
+  gives the pages of its payload buffers back to the system with `MADV_DONTNEED`, so that a
+  server's memory falls back after a burst of large requests; the next request faults them in
+  again. `None` keeps them. Rings whose buffers are registered with the kernel (registered
+  buffer pools, zero-copy queues) keep theirs. The examples take `--io-uring-idle-release-ms`
+* Add `RequestContext::is_zero_copy()` to the async API, the counterpart of
+  `ReplyData::is_zero_copy()`: true in `AsyncFilesystem::read` when the read is zero-copied, so
+  that a filesystem that holds bytes in memory can answer with them where they are copied anyway
+  and with `ReadResponse::from_file` where they need not be. `async_zc_passthrough` counts its
+  zero-copied reads with it
+* With the `tokio` feature, `AsyncAdapter` polls each method once on the session thread that
+  read its request, in the runtime's context, and hands it to the runtime only if it waits. A
+  method with nothing to wait for is answered without waking a runtime thread and the ring
+  thread after it: on io_uring zero-copy queues, 128 KiB reads of `async_zc_passthrough` run 2.7
+  times as fast and cost one context switch per request instead of four, as fast as the sync
+  `zc_passthrough`. Code before a method's first `.await` that is not ready now runs on the
+  session's thread, in the runtime's context but not in a task: blocking there holds that
+  thread, a method that blocks there until another request on the same thread is answered
+  deadlocks, and `tokio::task::id()` panics there (the request is answered `EIO`) while
+  `try_id()` returns `None`
+* The `zc_passthrough` and `async_zc_passthrough` examples take `--direct-io`, which answers
+  `O_DIRECT` opens with `FOPEN_DIRECT_IO | FOPEN_PARALLEL_DIRECT_WRITES`. Without it the kernel
+  sends one `O_DIRECT` write to a file at a time, so several writers of one file run no faster
+  than one
+* `async_zc_passthrough` takes `--yield-once`, which makes reads and writes wait once before they
+  answer, as a filesystem whose data arrives later does, and `--runtime-workers N`, which runs it
+  on a runtime of the program's own through `AsyncAdapter::with_runtime`
 
 Bug fixes:
 * Export the argument type of `Filesystem::batch_forget()`, so that it can be implemented outside

@@ -9,6 +9,7 @@
 use std::convert::AsRef;
 use std::ffi::OsStr;
 use std::io::IoSlice;
+use std::mem::MaybeUninit;
 use std::os::fd::AsFd;
 use std::os::fd::AsRawFd;
 use std::os::fd::BorrowedFd;
@@ -220,9 +221,11 @@ impl ReplySender {
     }
 
     /// Replies with `extents` read one after another, stopping at the first that comes back
-    /// short: by the ring straight into the reader's pages on a zero-copied request, else with
-    /// `pread` into the reply buffer as `fill` does. An extent that ends beyond `i64::MAX` is
-    /// answered `EINVAL`, as `pread(2)` would. Exactly one reply is sent.
+    /// short: by the ring straight into the reader's pages on a zero-copied request; over
+    /// `/dev/fuse`, one extent of two pages or more spliced to the device; else with `pread`
+    /// into the reply buffer, which is not zeroed first, as the pread reports exactly the bytes
+    /// it wrote. An extent that ends beyond `i64::MAX` is answered `EINVAL`, as `pread(2)` would.
+    /// Exactly one reply is sent.
     pub(crate) fn read_from(
         &self,
         unique: ll::RequestId,
@@ -237,8 +240,97 @@ impl ReplySender {
         if !extents.iter().all(Extent::in_range) {
             return ll::ResponseErrno(Errno::EINVAL).with_iovec(unique, |iov| self.send(iov));
         }
-        let len = extents.iter().map(|extent| extent.len as usize).sum();
-        self.fill(unique, len, |buf| pread_extents(&extents, buf))
+        let len: usize = extents.iter().map(|extent| extent.len as usize).sum();
+        #[cfg(all(feature = "io-uring", target_os = "linux"))]
+        if let ReplySender::Ring { commit, .. } = self {
+            // The pread reports exactly the bytes it wrote, so the entry's buffer is not
+            // zeroed first
+            let read = |buf: &mut [u8]| pread_extents(&extents, buf);
+            if commit.fill_stale(len, read)?.is_none() {
+                return Ok(());
+            }
+        }
+        // One extent is spliced over /dev/fuse from two pages on, as libfuse does: below that
+        // the two extra syscalls cost more than the copy they save
+        #[cfg(target_os = "linux")]
+        if let ([extent], Some(sender)) = (extents.as_slice(), self.device_sender()) {
+            if len >= 2 * page_size::get() {
+                let (fd, offset) = (extent.file.as_fd(), extent.offset);
+                match sender.send_spliced(unique.0, fd, offset, len)? {
+                    crate::channel::Spliced::Sent => return Ok(()),
+                    crate::channel::Spliced::Declined => {}
+                    crate::channel::Spliced::Partial(bytes) => {
+                        return self.pread_rest(unique, fd, offset, len, bytes);
+                    }
+                }
+            }
+        }
+        self.pread_reply(unique, &extents, len)
+    }
+
+    /// `read_from` after a splice that moved only `have`, the first bytes: the rest is read
+    /// after them, up to `len` in all, and the reply sent. Exactly one reply is sent.
+    #[cfg(target_os = "linux")]
+    fn pread_rest(
+        &self,
+        unique: ll::RequestId,
+        fd: BorrowedFd<'_>,
+        offset: u64,
+        len: usize,
+        mut have: Vec<u8>,
+    ) -> std::io::Result<()> {
+        let done = have.len();
+        have.reserve_exact(len - done);
+        let at = offset + done as u64;
+        let rest = pread_full_uninit(fd, &mut have.spare_capacity_mut()[..len - done], at);
+        match rest {
+            Ok(n) => {
+                // SAFETY: `pread_full_uninit` initialized the `n` bytes after the first `done`.
+                unsafe { have.set_len(done + n) };
+            }
+            // An error after some bytes ends the read with those, as `pread_full` does
+            Err(_) if done > 0 => {}
+            Err(errno) => {
+                return ll::ResponseErrno(errno).with_iovec(unique, |iov| self.send(iov));
+            }
+        }
+        ll::ResponseSlice(&have).with_iovec(unique, |iov| self.send(iov))
+    }
+
+    /// The `/dev/fuse` sender a reply goes out through, if this is one.
+    #[cfg(target_os = "linux")]
+    fn device_sender(&self) -> Option<&ChannelSender> {
+        match self {
+            ReplySender::Channel(sender) => Some(sender),
+            ReplySender::Tracked(requests) => Some(requests.sender()),
+            #[cfg(all(feature = "io-uring", target_os = "linux"))]
+            ReplySender::Ring { .. } => None,
+            #[cfg(test)]
+            ReplySender::Assert(_)
+            | ReplySender::Sync(_)
+            | ReplySender::Capture(_)
+            | ReplySender::Replies(_) => None,
+        }
+    }
+
+    /// `read_from` through a heap buffer: the extents are read into fresh capacity, not a
+    /// zeroed buffer, as only the bytes read are sent. Exactly one reply is sent.
+    fn pread_reply(
+        &self,
+        unique: ll::RequestId,
+        extents: &[Extent],
+        len: usize,
+    ) -> std::io::Result<()> {
+        let mut buf: Vec<u8> = Vec::with_capacity(len);
+        match pread_extents_uninit(extents, &mut buf.spare_capacity_mut()[..len]) {
+            Ok(n) if n <= MAX_PAYLOAD => {
+                // SAFETY: `pread_extents_uninit` initialized the first `n` bytes of the capacity.
+                unsafe { buf.set_len(n) };
+                ll::ResponseSlice(&buf).with_iovec(unique, |iov| self.send(iov))
+            }
+            Ok(_) => ll::ResponseErrno(Errno::EINVAL).with_iovec(unique, |iov| self.send(iov)),
+            Err(errno) => ll::ResponseErrno(errno).with_iovec(unique, |iov| self.send(iov)),
+        }
     }
 
     /// Records that a reply object was created for the request, so a transport that answers
@@ -253,19 +345,51 @@ impl ReplySender {
 
 /// Reads `buf.len()` bytes of `fd` from `offset`, fewer only at its end; an error after some
 /// bytes ends the read with those, as `pread(2)` would report them.
+#[cfg(all(feature = "io-uring", target_os = "linux"))]
 fn pread_full(fd: BorrowedFd<'_>, buf: &mut [u8], offset: u64) -> Result<usize, Errno> {
+    // SAFETY: `buf` is valid for writes of its whole length and borrowed exclusively.
+    unsafe { pread_full_raw(fd, buf.as_mut_ptr(), buf.len(), offset) }
+}
+
+/// `pread_full` into memory that need not be initialized; the first `n` bytes of `buf` are
+/// initialized when it returns `Ok(n)`.
+fn pread_full_uninit(
+    fd: BorrowedFd<'_>,
+    buf: &mut [MaybeUninit<u8>],
+    offset: u64,
+) -> Result<usize, Errno> {
+    // SAFETY: `buf` is valid for writes of its whole length and borrowed exclusively; pread
+    // only writes into it.
+    unsafe { pread_full_raw(fd, buf.as_mut_ptr().cast(), buf.len(), offset) }
+}
+
+/// # Safety
+///
+/// `buf` must be valid for writes of `len` bytes, and nothing else may access them during the
+/// call.
+unsafe fn pread_full_raw(
+    fd: BorrowedFd<'_>,
+    buf: *mut u8,
+    len: usize,
+    offset: u64,
+) -> Result<usize, Errno> {
     let mut done = 0;
-    while done < buf.len() {
+    while done < len {
         let at = offset
             .checked_add(done as u64)
             .and_then(|at| i64::try_from(at).ok())
             .ok_or(Errno::EINVAL)?;
-        match nix::sys::uio::pread(fd, &mut buf[done..], at) {
-            Ok(0) => break,
-            Ok(n) => done += n,
-            Err(nix::errno::Errno::EINTR) => {}
-            Err(_) if done > 0 => break,
-            Err(err) => return Err(Errno::from_i32(err as i32)),
+        // SAFETY: `done < len`, so `buf + done` and the `len - done` bytes after it are inside
+        // the caller's buffer, which nothing else accesses.
+        let res = unsafe { libc::pread(fd.as_raw_fd(), buf.add(done).cast(), len - done, at) };
+        match res {
+            0 => break,
+            n if n > 0 => done += n as usize,
+            _ => match nix::errno::Errno::last() {
+                nix::errno::Errno::EINTR => {}
+                _ if done > 0 => break,
+                err => return Err(Errno::from_i32(err as i32)),
+            },
         }
     }
     Ok(done)
@@ -274,11 +398,32 @@ fn pread_full(fd: BorrowedFd<'_>, buf: &mut [u8], offset: u64) -> Result<usize, 
 /// Reads `extents` one after another into `buf`, which holds them all. An extent that comes
 /// back short, or fails after earlier bytes, ends the read with the bytes before it, as one
 /// `pread` of their concatenation would.
+#[cfg(all(feature = "io-uring", target_os = "linux"))]
 fn pread_extents(extents: &[Extent], buf: &mut [u8]) -> Result<usize, Errno> {
     let mut at = 0;
     for extent in extents {
         let want = extent.len as usize;
         match pread_full(extent.file.as_fd(), &mut buf[at..at + want], extent.offset) {
+            Ok(n) => {
+                at += n;
+                if n < want {
+                    break;
+                }
+            }
+            Err(_) if at > 0 => break,
+            Err(errno) => return Err(errno),
+        }
+    }
+    Ok(at)
+}
+
+/// `pread_extents` into memory that need not be initialized; the first `n` bytes of `buf`
+/// are initialized when it returns `Ok(n)`.
+fn pread_extents_uninit(extents: &[Extent], buf: &mut [MaybeUninit<u8>]) -> Result<usize, Errno> {
+    let mut at = 0;
+    for extent in extents {
+        let want = extent.len as usize;
+        match pread_full_uninit(extent.file.as_fd(), &mut buf[at..at + want], extent.offset) {
             Ok(n) => {
                 at += n;
                 if n < want {
@@ -648,6 +793,16 @@ impl ReplyData {
     /// `OwnedFd` duplicate. The file must support `read_iter` (regular files of every common
     /// filesystem, pipes and sockets do).
     ///
+    /// Over `/dev/fuse` on Linux, a read of two pages or more is spliced: the file's pages go
+    /// through a pipe of the replying thread's to the device, so the kernel copies them once,
+    /// into the reader's request. Each thread that replies this way keeps that pipe, two
+    /// descriptors, for its lifetime, and grows it to the largest reply it spliced; pipe
+    /// pages count against `/proc/sys/fs/pipe-user-pages-soft` while a reply is in it. A
+    /// reply the pipe cannot grow to hold (past `/proc/sys/fs/pipe-max-size` without
+    /// `CAP_SYS_RESOURCE`: a 1 MiB reply needs 257 or 258 pages against the default limit of
+    /// 256), and a file that cannot be spliced, is read as below. A file that splices in short
+    /// chunks has the rest read after them; the reply is never shorter than the file allows.
+    ///
     /// On any other request the file is read with `pread(2)` into the reply buffer, as with
     /// [`fill`](Self::fill), on every transport.
     ///
@@ -677,7 +832,8 @@ impl ReplyData {
     /// file stored as chunks. On a zero-copied request the ring reads each extent straight into
     /// the reader's pages, at the offset where the extents before it end, and replies once the
     /// last read is done; on any other request the extents are read with `pread(2)` into the
-    /// reply buffer, on every transport.
+    /// reply buffer, on every transport, except that a single extent over `/dev/fuse` is
+    /// spliced as [`read_from`](Self::read_from) describes.
     ///
     /// The reply ends at the first extent that comes back short (its file ends early) or
     /// fails after earlier bytes, so it is always a contiguous prefix of the extents; an error
@@ -2500,6 +2656,16 @@ mod test {
         let bytes = rx.recv().unwrap();
         assert_eq!(&bytes[16..], b"3456789", "to the end of the file");
         assert_eq!(u32::from_ne_bytes(bytes[0..4].try_into().unwrap()), 16 + 7);
+    }
+
+    /// A file that cannot be read is answered with the read's error
+    #[test]
+    fn read_from_answers_the_read_error() {
+        let dir = std::fs::File::open(std::env::temp_dir()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reply: ReplyData = Reply::new(ll::RequestId(0xdeadbeef), ReplySender::Replies(tx));
+        reply.read_from(dir, 0, 16);
+        assert_eq!(rx.recv().unwrap(), errno_reply(libc::EISDIR));
     }
 
     /// A copied `read_from_extents` (every transport but a zero-copied read) is one pread of

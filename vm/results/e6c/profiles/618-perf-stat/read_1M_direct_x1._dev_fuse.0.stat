@@ -1,0 +1,11 @@
+# started on Thu Dec 17 10:19:58 2026
+
+889.27,msec,task-clock,889272527,100.00,0.299,CPUs utilized
+<not supported>,,cycles,0,100.00,,
+<not supported>,,instructions,0,100.00,,
+<not supported>,,cache-references,0,100.00,,
+<not supported>,,cache-misses,0,100.00,,
+1034,,page-faults,889272527,100.00,1.163,K/sec
+1041,,context-switches,889272527,100.00,1.171,K/sec
+35,,cpu-migrations,889272527,100.00,39.358,/sec
+3106,,raw_syscalls:sys_enter,889272527,100.00,3.493,K/sec

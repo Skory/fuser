@@ -1,0 +1,29 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 24K of event 'cpu-clock'
+# Event count (approx.): 6120250000
+#
+# Overhead  Command        
+# ........  ...............
+#
+    74.07%  swapper        
+     9.82%  fuser-ring-3   
+     8.66%  fuser-ring-1   
+     6.73%  fio            
+     0.41%  python3        
+     0.11%  awk            
+     0.06%  async_cost.sh  
+     0.04%  kworker/2:1-eve
+     0.04%  cat            
+     0.03%  sleep          
+     0.01%  perf           
+     0.01%  perf-exec      
+     0.00%  ksoftirqd/0    
+
+
+#
+# (Tip: To add Node.js USDT(User-Level Statically Defined Tracing): perf buildid-cache --add `which node`)
+#

@@ -33,6 +33,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
 use std::thread::ThreadId;
+use std::time::Duration;
 
 use io_uring::IoUring;
 use io_uring::cqueue;
@@ -244,10 +245,10 @@ impl RingIo {
         self.io.submitter().unregister_buffers()
     }
 
-    /// Submits the queue and waits for one CQE; `timed` bounds the wait to 10 ms.
-    fn submit_and_wait(&mut self, timed: bool) -> io::Result<usize> {
-        if timed {
-            let ts = types::Timespec::new().nsec(10_000_000);
+    /// Submits the queue and waits for one CQE, for at most `timeout` when given (`ETIME`).
+    fn submit_and_wait(&mut self, timeout: Option<Duration>) -> io::Result<usize> {
+        if let Some(timeout) = timeout {
+            let ts = types::Timespec::from(timeout);
             let args = types::SubmitArgs::new().timespec(&ts);
             self.io.submitter().submit_with_args(1, &args)
         } else {
@@ -315,6 +316,9 @@ pub(crate) struct Ring {
     pools_registered: AtomicBool,
     /// The ring's buffer table has an empty zero-copy slot per entry after the pools' slots.
     zero_copy_slots: AtomicBool,
+    /// How long the ring waits idle before it releases its payload buffers' pages
+    /// (`Config::io_uring_idle_release`); unset, it never does.
+    idle_release: OnceLock<Duration>,
     /// Set by the ring thread before its first REGISTER when its queues are zero-copy.
     zero_copy: OnceLock<ZeroCopyRing>,
     /// Queues this ring serves; slots `[0, queues)` of its buffer table are the pools'.
@@ -740,6 +744,16 @@ impl fmt::Debug for ZeroCopied {
 /// A stashed reply; `Debug` prints only its length because the bytes are file data.
 struct ReplyBytes(Vec<u8>);
 
+/// What a `fill` closure finds in its buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FillBuf {
+    /// Zeros, so bytes it reports but does not write go out as zeros (`ReplyData::fill`).
+    Zeroed,
+    /// Whatever the buffer held, perhaps an earlier reply: for a closure that writes every
+    /// byte it reports. Zeroing costs a pass over the buffer per reply, as much as the copy.
+    Stale,
+}
+
 impl fmt::Debug for ReplyBytes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} bytes", self.0.len())
@@ -1129,6 +1143,22 @@ impl RingCommit {
     where
         F: FnOnce(&mut [u8]) -> Result<usize, Errno>,
     {
+        self.fill_as(max_len, FillBuf::Zeroed, f)
+    }
+
+    /// `fill` handing `f` the buffer as it is, which may hold an earlier reply's bytes: only
+    /// for a closure that writes every byte it reports, as `read_from`'s `pread` does.
+    pub(crate) fn fill_stale<F>(&self, max_len: usize, f: F) -> io::Result<Option<F>>
+    where
+        F: FnOnce(&mut [u8]) -> Result<usize, Errno>,
+    {
+        self.fill_as(max_len, FillBuf::Stale, f)
+    }
+
+    fn fill_as<F>(&self, max_len: usize, init: FillBuf, f: F) -> io::Result<Option<F>>
+    where
+        F: FnOnce(&mut [u8]) -> Result<usize, Errno>,
+    {
         // A zero-copied READ's reply goes into the entry's bounce region, of the read's size
         let cap = self
             .zero_copy_read()
@@ -1154,8 +1184,8 @@ impl RingCommit {
                     .direct_fills
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 match self.zero_copy_read() {
-                    Some(zero_copy) => self.fill_bounce(zero_copy, max_len, f),
-                    None => self.fill_payload(max_len, f),
+                    Some(zero_copy) => self.fill_bounce(zero_copy, max_len, init, f),
+                    None => self.fill_payload(max_len, init, f),
                 }
                 Ok(None)
             }
@@ -1163,7 +1193,7 @@ impl RingCommit {
     }
 
     /// `fill` into the fetch's payload buffer. The entry is `Committing`.
-    fn fill_payload<F>(&self, max_len: usize, f: F)
+    fn fill_payload<F>(&self, max_len: usize, init: FillBuf, f: F)
     where
         F: FnOnce(&mut [u8]) -> Result<usize, Errno>,
     {
@@ -1176,7 +1206,7 @@ impl RingCommit {
         // SAFETY: `Committing` makes this thread the only writer, and a request slice can only
         // be live if the request had no payload, so it does not cover the payload buffer;
         // `max_len <= cap` keeps the slice inside it.
-        let res = unsafe { e.with_payload(self.payload, max_len, f) };
+        let res = unsafe { e.with_payload(self.payload, max_len, init, f) };
         std::mem::forget(guard);
         match self.checked(res, max_len) {
             Ok(n) => {
@@ -1192,7 +1222,7 @@ impl RingCommit {
 
     /// `fill` of a zero-copied READ: `f` writes into the entry's bounce region, and a fixed
     /// read takes what it wrote to the reader. The entry is `Committing`.
-    fn fill_bounce<F>(&self, zero_copy: ZeroCopyRead, max_len: usize, f: F)
+    fn fill_bounce<F>(&self, zero_copy: ZeroCopyRead, max_len: usize, init: FillBuf, f: F)
     where
         F: FnOnce(&mut [u8]) -> Result<usize, Errno>,
     {
@@ -1204,7 +1234,7 @@ impl RingCommit {
         // holds `max_len` bytes; nothing else references it.
         let res = unsafe {
             self.entry()
-                .with_payload(PayloadBuf::new(at, max_len), max_len, f)
+                .with_payload(PayloadBuf::new(at, max_len), max_len, init, f)
         };
         std::mem::forget(guard);
         match self.checked(res, max_len) {
@@ -1359,7 +1389,7 @@ impl RingEntry {
         }
     }
 
-    /// Runs `f` on the first `len` bytes of `payload`, zeroed.
+    /// Runs `f` on the first `len` bytes of `payload`, zeroed first unless `init` is `Stale`.
     ///
     /// # Safety
     ///
@@ -1369,13 +1399,17 @@ impl RingEntry {
         &self,
         payload: PayloadBuf,
         len: usize,
+        init: FillBuf,
         f: impl FnOnce(&mut [u8]) -> R,
     ) -> R {
-        // SAFETY: the first `len` bytes are inside the buffer and, by the caller's guarantee,
-        // aliased by nothing else while the slice is live.
+        // SAFETY: the first `len` bytes are inside the buffer, which is part of an anonymous
+        // mapping and so always initialized, and by the caller's guarantee aliased by nothing
+        // else while the slice is live.
         let buf = unsafe {
             let at = payload.ptr().as_ptr();
-            ptr::write_bytes(at, 0, len);
+            if init == FillBuf::Zeroed {
+                ptr::write_bytes(at, 0, len);
+            }
             slice::from_raw_parts_mut(at, len)
         };
         f(buf)
@@ -1562,6 +1596,7 @@ impl Ring {
             payloads: OnceLock::new(),
             pools_registered: AtomicBool::new(false),
             zero_copy_slots: AtomicBool::new(false),
+            idle_release: OnceLock::new(),
             zero_copy: OnceLock::new(),
             queues: qids.len(),
             mem: ManuallyDrop::new(mem),
@@ -2573,6 +2608,53 @@ impl Ring {
         }
     }
 
+    /// Releases the payload buffers' pages once the ring has waited `after` with nothing to
+    /// do; set before the ring serves.
+    pub(crate) fn release_idle_after(&self, after: Duration) {
+        let _ = self.idle_release.set(after);
+    }
+
+    /// The idle time after which `serve` releases the payload buffers' pages, `None` when
+    /// unset or the buffers are in the ring's buffer table: a registered buffer's pages are
+    /// pinned, and a release would only part the mapping from the pages the kernel writes.
+    fn idle_release(&self) -> Option<Duration> {
+        let registered = self.pools_registered.load(Ordering::Relaxed)
+            || self.zero_copy_slots.load(Ordering::Relaxed);
+        self.idle_release.get().copied().filter(|_| !registered)
+    }
+
+    /// Whether every entry waits in the kernel for a request: none is held by userspace, has
+    /// a reply or a fixed operation queued, or is in a fixed operation.
+    fn idle(&self) -> bool {
+        let live = self.live.lock();
+        live.outstanding == 0
+            && live.pending.is_empty()
+            && self
+                .entries
+                .iter()
+                .all(|e| matches!(*e.state.lock(), EntryState::InKernel { .. }))
+    }
+
+    /// Releases the payload buffers' pages after an idle wait of `serve` timed out, if the ring
+    /// is still idle; returns whether it released them.
+    fn release_if_idle(&self, io: &mut RingIo) -> bool {
+        // With DEFER_TASKRUN the kernel copies a request into a buffer only inside this
+        // thread's io_uring_enter, and posts its CQE there: an empty CQ now means no buffer
+        // holds an unread request until the next enter, and `idle` that userspace holds none.
+        // `idle` counts an entry whose COMMIT was pushed as in the kernel, but an enter can
+        // submit only part of the SQ (a request it cannot allocate) and return at once: an
+        // SQE still in the SQ is a reply in its buffer that the kernel has yet to read
+        if !(io.io.completion().is_empty() && io.io.submission().is_empty() && self.idle()) {
+            return false;
+        }
+        // SAFETY: as above, nothing reads or writes a payload buffer until this returns, and
+        // none holds a reply still to be sent (the SQ is empty); the pools are not registered (`idle_release` is unset for this ring otherwise)
+        if let Err(err) = unsafe { self.mem.release_payloads() } {
+            warn!("io_uring: ring {} madvise failed: {err}", self.index);
+        }
+        true
+    }
+
     /// Returns `Ok` on a clean drain with `live.exited` set, `Err` when the ring is unusable.
     ///
     /// The ring leaves once nothing is pending in the kernel and either the connection ended
@@ -2582,6 +2664,9 @@ impl Ring {
     /// behind them.
     fn serve(self: &Arc<Self>, io: &mut RingIo, handler: &mut dyn FetchHandler) -> io::Result<()> {
         let (mut wake_retried, mut wake_dead) = (false, false);
+        let idle_release = self.idle_release();
+        // Whether the payloads were released since the last CQE
+        let mut released = false;
         loop {
             self.flush_pending(io)?;
             {
@@ -2599,11 +2684,28 @@ impl Ring {
                 .exit_checks
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // Once the eventfd poll is dead foreign commits cannot wake this thread, so the
-            // wait is bounded and flush_pending runs on every pass
-            match io.submit_and_wait(wake_dead) {
+            // wait is bounded and flush_pending runs on every pass; the idle wait is then off
+            let idle_wait = idle_release.filter(|_| !wake_dead && !released && self.idle());
+            let timeout = if wake_dead {
+                Some(Duration::from_millis(10))
+            } else {
+                idle_wait
+            };
+            match io.submit_and_wait(timeout) {
+                // An enter that submitted SQEs returns their count even when its wait then
+                // timed out, so an idle wait that ends with an empty CQ timed out too
+                Ok(_) if idle_wait.is_some() && io.io.completion().is_empty() => {
+                    released = self.release_if_idle(io);
+                    continue;
+                }
                 Ok(_) => {}
                 Err(e) if e.raw_os_error() == Some(libc::EINTR) => continue,
-                Err(e) if wake_dead && e.raw_os_error() == Some(libc::ETIME) => continue,
+                Err(e) if timeout.is_some() && e.raw_os_error() == Some(libc::ETIME) => {
+                    if idle_wait.is_some() {
+                        released = self.release_if_idle(io);
+                    }
+                    continue;
+                }
                 // The SQ was not consumed; reap what the CQ holds so it can be retried, and
                 // give the kernel a moment since the CQ is usually empty on EAGAIN
                 Err(e) if matches!(e.raw_os_error(), Some(libc::EBUSY | libc::EAGAIN)) => {
@@ -2617,6 +2719,7 @@ impl Ring {
                 .completion()
                 .map(|c| (c.user_data(), c.result(), c.flags()))
                 .collect();
+            released &= cqes.is_empty();
             for (ud, res, flags) in cqes {
                 if ud == WAKE {
                     let failed = if res < 0 {
@@ -3259,6 +3362,28 @@ pub(crate) mod test {
         }
     }
 
+    /// As `zero_copy_queue_commit`, for a READ of `op_in` whose reader's `len` bytes of pages
+    /// the kernel registered: the fetch is zero-copied
+    pub(crate) fn zero_copied_read_commit(unique: u64, op_in: &[u8], len: u32) -> RingCommit {
+        RingCommit {
+            payload: PayloadBuf::NONE,
+            zero_copy: Some(ZeroCopied::Read(ZeroCopyRead { len })),
+            ..zero_copy_queue_commit(unique, fuse_opcode::FUSE_READ as u32, op_in)
+        }
+    }
+
+    /// Where the fixed operation queued on `commit`'s entry goes: `"File"` for the
+    /// filesystem's file, `"Bounce"` for the ring's bounce file
+    pub(crate) fn queued_op_file(commit: &RingCommit) -> &'static str {
+        match &*commit.entry().state.lock() {
+            EntryState::Io { op, .. } => match op.file {
+                OpFile::File(_) => "File",
+                OpFile::Bounce => "Bounce",
+            },
+            _ => panic!("no fixed operation is queued"),
+        }
+    }
+
     /// The first `len` bytes of the reply payload committed for `commit`
     pub(crate) fn reply_payload(commit: &RingCommit, len: usize) -> Vec<u8> {
         assert_eq!(
@@ -3298,6 +3423,129 @@ pub(crate) mod test {
     fn header_struct(e: &RingEntry) -> abi::fuse_uring_req_header {
         // SAFETY: test-owned entry with no command pending; the header is aligned.
         unsafe { e.header.0.cast().read() }
+    }
+
+    /// A ring whose every entry waits in the kernel releases its payload buffers' pages once
+    /// it waited `release_idle_after` with no CQE, and keeps them when the option is unset or
+    /// the buffers are registered. Connection-ended CQEs on both entries, 600 ms on, end the
+    /// ring. The first wait also submits those SQEs, so the kernel reports the submission and
+    /// not its timeout: a release that waited for an ETIME would come only at 700 ms.
+    #[test]
+    fn an_idle_ring_releases_its_payloads_only_when_asked_and_unregistered() {
+        for (case, after, registered, released) in [
+            ("asked", Some(Duration::from_millis(350)), false, true),
+            ("unset", None, false, false),
+            ("registered", Some(Duration::from_millis(350)), true, false),
+        ] {
+            let Some(mut io) = try_ring_io(16, 32) else {
+                return;
+            };
+            io.enable().unwrap();
+            if !nop_results_supported(&mut io) {
+                return;
+            }
+            let ring = fake_ring(2, true);
+            for idx in 0..2 {
+                set_in_kernel(&ring, idx, 0);
+                // SAFETY: test-owned buffer of `buf_size` bytes, no command pending on it.
+                unsafe {
+                    ring.mem
+                        .payload(idx)
+                        .as_ptr()
+                        .write_bytes(0xcd, ring.buf_size())
+                };
+            }
+            if let Some(after) = after {
+                ring.release_idle_after(after);
+            }
+            ring.pools_registered.store(registered, Ordering::Relaxed);
+            // 600 ms on, both entries see the connection end: an expired timeout keeps its
+            // link, and its own CQE names no entry
+            let ts = types::Timespec::new().nsec(600_000_000);
+            let wait: squeue::Entry128 = opcode::Timeout::new(&ts)
+                .build()
+                .user_data(user_data(u16::MAX, 0))
+                .flags(squeue::Flags::IO_LINK)
+                .into();
+            io.push_or_submit(&wait).unwrap();
+            let mut abort = sqe_bytes(nop_with_result(user_data(0, 0), -libc::ECONNABORTED));
+            abort[1] |= squeue::Flags::IO_LINK.bits();
+            io.push_or_submit(&sqe_from_bytes(abort)).unwrap();
+            io.push_or_submit(&nop_with_result(user_data(1, 1), -libc::ECONNABORTED))
+                .unwrap();
+            let mut handler = |_: RingCommit, _: SplitRequest<'_>| panic!("nothing was fetched");
+            ring.ring_thread.set(thread::current().id()).ok();
+            ring.serve(&mut io, &mut handler).unwrap();
+            // SAFETY: the ring has exited; nothing else touches entry 1's buffer.
+            let byte = unsafe { ring.mem.payload(1).as_ptr().read() };
+            assert_eq!(byte == 0, released, "{case}: payload byte {byte:#x}");
+        }
+    }
+
+    /// A ring with an entry held by userspace is not idle: it does not release its payloads,
+    /// and the held entry's bytes stay
+    #[test]
+    fn an_idle_ring_keeps_its_payloads_while_an_entry_is_out() {
+        let Some(mut io) = try_ring_io(16, 32) else {
+            return;
+        };
+        io.enable().unwrap();
+        let ring = fake_ring(2, true);
+        ring.release_idle_after(Duration::from_millis(1));
+        set_in_kernel(&ring, 0, 0);
+        for idx in 0..2 {
+            // SAFETY: test-owned buffer of `buf_size` bytes, no command pending on it.
+            unsafe {
+                ring.mem
+                    .payload(idx)
+                    .as_ptr()
+                    .write_bytes(0xcd, ring.buf_size())
+            };
+        }
+        let _held = fake_dispatched(&ring, 1, 5);
+        assert!(
+            !ring.release_if_idle(&mut io),
+            "released with an entry Dispatched"
+        );
+        // SAFETY: nothing else touches entry 1's buffer.
+        let byte = unsafe { ring.mem.payload(1).as_ptr().read() };
+        assert_eq!(byte, 0xcd);
+    }
+
+    /// A commit pushed but not yet submitted (its entry already counts as in the kernel) names
+    /// a reply in its payload buffer that the kernel has yet to read. `io_uring_enter` returns
+    /// a short count at once, with an empty CQ, when it cannot allocate a request: a ring
+    /// with SQEs still in its SQ does not release its payloads
+    #[test]
+    fn an_idle_ring_keeps_its_payloads_while_sqes_wait_to_be_submitted() {
+        let Some(mut io) = try_ring_io(16, 32) else {
+            return;
+        };
+        io.enable().unwrap();
+        let ring = fake_ring(2, true);
+        ring.release_idle_after(Duration::from_millis(1));
+        for idx in 0..2 {
+            set_in_kernel(&ring, idx, 0);
+            // SAFETY: test-owned buffer of `buf_size` bytes, no command pending on it.
+            unsafe {
+                ring.mem
+                    .payload(idx)
+                    .as_ptr()
+                    .write_bytes(0xcd, ring.buf_size())
+            };
+        }
+        // Stands for entry 1's COMMIT_AND_FETCH, pushed by flush_one and not yet submitted
+        let nop: squeue::Entry128 = opcode::Nop::new().build().user_data(user_data(1, 1)).into();
+        // SAFETY: a Nop names no buffers.
+        unsafe { io.io.submission().push(&nop) }.unwrap();
+        assert!(io.io.completion().is_empty());
+        let released = ring.release_if_idle(&mut io);
+        // SAFETY: nothing else touches entry 1's buffer.
+        let byte = unsafe { ring.mem.payload(1).as_ptr().read() };
+        assert!(
+            !released && byte == 0xcd,
+            "released {released} with an unsubmitted SQE; reply byte now {byte:#x}"
+        );
     }
 
     /// A `Nop` whose CQE carries `res` (`IORING_NOP_INJECT_RESULT`, Linux 6.10+): `nop_flags`
@@ -7020,6 +7268,30 @@ pub(crate) mod test {
         commit.fill(0, |buf| Ok(buf.len())).unwrap();
         assert_eq!(reply_fields(e), (16, 0, 43, 0));
         assert_eq!(ring.direct_fills(), 3);
+        *e.state.lock() = EntryState::Dead;
+        ring.live.lock().in_kernel = 0;
+    }
+
+    /// `read_from` on a copied request preads into the entry's own buffer, which may still
+    /// hold an earlier reply, and the reply carries exactly the bytes read
+    #[test]
+    fn read_from_sends_only_the_bytes_read() {
+        let ring = fake_ring(1, true);
+        ring.ring_thread.set(thread::current().id()).ok();
+        let e = &ring.entries[0];
+        poison_payload(e);
+        let mut file = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut file, b"0123456789").unwrap();
+        let sender = crate::reply::ReplySender::ring(fake_dispatched(&ring, 0, 60));
+        sender
+            .read_from(
+                crate::ll::RequestId(60),
+                vec![crate::reply::Extent::new(Arc::new(file), 4, 100)],
+            )
+            .unwrap();
+        assert_eq!(reply_fields(e), (16 + 6, 0, 60, 6));
+        assert_eq!(payload_bytes(e, 6), b"456789");
+        assert_eq!(ring.direct_fills(), 1, "read into the entry's own buffer");
         *e.state.lock() = EntryState::Dead;
         ring.live.lock().in_kernel = 0;
     }

@@ -1,0 +1,49 @@
+Lost 24507 events
+@entered[298]: 187052373627
+@entered[296]: 187052531964
+@entered[468]: 187052885114
+@left[298]: 187052368900
+@left[296]: 187052527789
+@left[468]: 187052883892
+@nr[298]: 275
+@nr[468]: 275
+@nr[296]: 275
+@out_at[298]: 187052383822
+@out_at[296]: 187052540337
+@out_at[468]: 187052890182
+@sys_n[server, 202]: 3
+@sys_n[server, 257]: 8
+@sys_n[server, 3]: 8
+@sys_n[server, 262]: 19
+@sys_n[server, 20]: 23
+@sys_n[server, 278]: 8192
+@sys_n[server, 0]: 8215
+@sys_n[server, 275]: 24596
+@sys_ns[server, 3]: 26140
+@sys_ns[server, 262]: 54161
+@sys_ns[server, 202]: 201653
+@sys_ns[server, 257]: 542623
+@sys_ns[server, 20]: 779822
+@sys_ns[server, 278]: 22176310
+@sys_ns[server, 0]: 22853069
+@sys_ns[server, 275]: 8199986085
+@sys_off_ns[server, 3]: 0
+@sys_off_ns[server, 20]: 0
+@sys_off_ns[server, 262]: 0
+@sys_off_ns[server, 0]: 0
+@sys_off_ns[server, 278]: 0
+@sys_off_ns[server, 202]: 157457
+@sys_off_ns[server, 257]: 411818
+@sys_off_ns[server, 275]: 7358848586
+@user_ns[server]: 113029828
+@wakeups[kworker/u16:5, 1]: 1
+@wakeups[fuse_worker, 1]: 1
+@wakeups[passthrough_hp, 0]: 2
+@wakeups[fio, 3]: 39
+@wakeups[fio, 2]: 74
+@wakeups[fio, 1]: 143
+@wakeups[fio, 0]: 156
+@wakeups[swapper/3, 3]: 946
+@wakeups[swapper/0, 0]: 1995
+@wakeups[swapper/1, 1]: 2312
+@wakeups[swapper/2, 2]: 2529

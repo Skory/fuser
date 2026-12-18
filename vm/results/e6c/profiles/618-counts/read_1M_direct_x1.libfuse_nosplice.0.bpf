@@ -1,0 +1,19 @@
+@alloc[posix_memalign]: 1024
+@alloc[calloc]: 1047
+@alloc[free]: 4165
+@alloc_bytes[calloc]: 167520
+@alloc_bytes[posix_memalign]: 1073741824
+@faults: 263195
+@iowq: 0
+@switches: 2243
+@syscalls[257]: 8
+@syscalls[3]: 8
+@syscalls[262]: 19
+@syscalls[9]: 1024
+@syscalls[11]: 1024
+@syscalls[17]: 1024
+@syscalls[20]: 1047
+@syscalls[0]: 1047
+@task_add: 0
+
+
