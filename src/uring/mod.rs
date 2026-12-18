@@ -248,10 +248,12 @@ impl RingSet {
         };
         let register_bufs = set.pool_bufs.filter(|_| pools.is_some_and(|p| p.register));
         if let Some(bufs) = register_bufs {
-            let pinned = PinBudget::of_this_process();
-            let buf_size = buf.next_multiple_of(page_size::get());
-            pinned
-                .check(usize::from(n_queues), bufs, buf_size)
+            // A buffer too large for an entry is refused when its memory is reserved
+            let buf_size = mem::payload_buf_size(buf)
+                .and_then(|b| u64::try_from(b).ok())
+                .unwrap_or(u64::MAX);
+            PinBudget::of_this_process()
+                .check(n_queues, bufs, buf_size)
                 .map_err(|why| NewError::Refused {
                     errno: libc::ENOMEM,
                     err: io::Error::new(io::ErrorKind::OutOfMemory, why),
@@ -481,28 +483,34 @@ struct PinBudget {
 
 impl PinBudget {
     fn of_this_process() -> Self {
-        let memlock =
-            match nix::sys::resource::getrlimit(nix::sys::resource::Resource::RLIMIT_MEMLOCK) {
-                Ok((soft, _))
-                    if soft != nix::sys::resource::RLIM_INFINITY && !has_cap_ipc_lock() =>
-                {
-                    Some(soft)
-                }
-                _ => None,
-            };
+        let soft = nix::sys::resource::getrlimit(nix::sys::resource::Resource::RLIMIT_MEMLOCK)
+            .ok()
+            .map(|(soft, _)| soft);
+        Self::from_parts(
+            soft,
+            &fs::read_to_string("/proc/self/status").unwrap_or_default(),
+            &fs::read_to_string("/proc/meminfo").unwrap_or_default(),
+        )
+    }
+
+    /// The budget of a process whose soft `RLIMIT_MEMLOCK` is `soft` (`None` when unknown),
+    /// with `status` and `meminfo` the text of its `/proc/self/status` and `/proc/meminfo`
+    fn from_parts(soft: Option<u64>, status: &str, meminfo: &str) -> Self {
+        let memlock = soft
+            .filter(|&soft| soft != nix::sys::resource::RLIM_INFINITY && !has_cap_ipc_lock(status));
         Self {
             memlock,
-            mem_total: mem_total(),
+            mem_total: mem_total(meminfo),
         }
     }
 
     /// Refuses `queues` pools of `bufs` buffers of `buf_size` bytes that exceed
     /// `RLIMIT_MEMLOCK` or half of physical memory, before any is pinned: the kernel would
     /// refuse the first with `ENOMEM` after pinning what fits, and pin the second.
-    fn check(self, queues: usize, bufs: u32, buf_size: usize) -> Result<(), String> {
-        let total = (queues as u64)
+    fn check(self, queues: u16, bufs: u32, buf_size: u64) -> Result<(), String> {
+        let total = u64::from(queues)
             .saturating_mul(u64::from(bufs))
-            .saturating_mul(buf_size as u64);
+            .saturating_mul(buf_size);
         let pools = format!(
             "registered buffer pools would pin {total} bytes ({queues} queues x {bufs} buffers \
              x {buf_size} bytes)"
@@ -524,22 +532,22 @@ impl PinBudget {
     }
 }
 
-/// Whether the effective capabilities hold `CAP_IPC_LOCK`, which exempts pins from
-/// `RLIMIT_MEMLOCK`; false when `/proc/self/status` cannot tell.
-fn has_cap_ipc_lock() -> bool {
+/// Whether the effective capabilities in `status`, the text of `/proc/self/status`, hold
+/// `CAP_IPC_LOCK`, which exempts pins from `RLIMIT_MEMLOCK`; false when it cannot tell. Only
+/// the capability in the initial user namespace exempts them, which `CapEff` does not show: in a
+/// user namespace the check is skipped and the kernel refuses past the limit, after pinning.
+fn has_cap_ipc_lock(status: &str) -> bool {
     const CAP_IPC_LOCK: u32 = 14;
-    fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|status| {
-            let hex = status.lines().find_map(|l| l.strip_prefix("CapEff:"))?;
-            u64::from_str_radix(hex.trim(), 16).ok()
-        })
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("CapEff:"))
+        .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())
         .is_some_and(|caps| caps & (1 << CAP_IPC_LOCK) != 0)
 }
 
-/// `MemTotal` of `/proc/meminfo`, in bytes.
-fn mem_total() -> Option<u64> {
-    let meminfo = fs::read_to_string("/proc/meminfo").ok()?;
+/// `MemTotal` of `meminfo`, the text of `/proc/meminfo`, in bytes. That is all of the
+/// machine's memory: a cgroup's `memory.max` is not taken into account.
+fn mem_total(meminfo: &str) -> Option<u64> {
     let kb = meminfo
         .lines()
         .find_map(|l| l.strip_prefix("MemTotal:"))?
@@ -676,7 +684,7 @@ mod test {
     /// memory, with the arithmetic and the limit named; allowed within both
     #[test]
     fn registered_pools_are_refused_past_the_pin_budget() {
-        const MIB: usize = 1 << 20;
+        const MIB: u64 = 1 << 20;
         const GIB: u64 = 1 << 30;
         let check = |memlock, mem_total| PinBudget { memlock, mem_total }.check(48, 8, 16 * MIB);
         let err = check(Some(8 << 20), Some(188 * GIB)).unwrap_err();
@@ -695,6 +703,76 @@ mod test {
         assert_eq!(check(None, None), Ok(()));
         assert!(check(Some(6 * GIB - 1), None).is_err());
         assert!(check(None, Some(12 * GIB - 1)).is_err());
+        // Exactly half of memory, or exactly the limit, still fits
+        assert_eq!(check(None, Some(12 * GIB)), Ok(()));
+        assert_eq!(check(Some(6 * GIB), None), Ok(()));
+    }
+
+    /// The budget reads the soft limit, which `CAP_IPC_LOCK` (bit 14 of `CapEff`) or
+    /// `RLIM_INFINITY` lifts, and `MemTotal`
+    #[test]
+    fn the_pin_budget_follows_the_limit_the_capability_and_memtotal() {
+        const MEMINFO: &str = "MemFree:  100 kB\nMemTotal:       197604248 kB\nBuffers: 1 kB\n";
+        const MEM: Option<u64> = Some(197_604_248 * 1024);
+        let status = |caps: &str| format!("Name:\tfuser\nCapPrm:\t{caps}\nCapEff:\t{caps}\n");
+        let budget = |soft, status: &str, meminfo| PinBudget::from_parts(soft, status, meminfo);
+        let limited = PinBudget {
+            memlock: Some(8 << 20),
+            mem_total: MEM,
+        };
+        assert_eq!(
+            budget(Some(8 << 20), &status("0000000000000000"), MEMINFO),
+            limited
+        );
+        // Every other capability, without CAP_IPC_LOCK
+        assert_eq!(
+            budget(Some(8 << 20), &status("000001ffffffbfff"), MEMINFO),
+            limited
+        );
+        let unlimited = PinBudget {
+            memlock: None,
+            mem_total: MEM,
+        };
+        assert_eq!(
+            budget(Some(8 << 20), &status("0000000000004000"), MEMINFO),
+            unlimited
+        );
+        assert_eq!(
+            budget(Some(8 << 20), &status("000001ffffffffff"), MEMINFO),
+            unlimited
+        );
+        let infinity = Some(nix::sys::resource::RLIM_INFINITY);
+        assert_eq!(
+            budget(infinity, &status("0000000000000000"), MEMINFO),
+            unlimited
+        );
+        assert_eq!(
+            budget(None, &status("0000000000000000"), MEMINFO),
+            unlimited
+        );
+        // Unreadable status is no capability; unreadable meminfo, no memory figure
+        assert_eq!(budget(Some(8 << 20), "", MEMINFO), limited);
+        assert_eq!(budget(Some(8 << 20), "CapEff:\tzz\n", MEMINFO), limited);
+        assert_eq!(
+            budget(Some(8 << 20), "", "MemTotal: 12 MB\n"),
+            PinBudget {
+                memlock: Some(8 << 20),
+                mem_total: None,
+            }
+        );
+    }
+
+    /// `of_this_process` is `from_parts` of this process's own limit and /proc files
+    #[test]
+    fn the_pin_budget_of_this_process_reads_this_process() {
+        let soft = nix::sys::resource::getrlimit(nix::sys::resource::Resource::RLIMIT_MEMLOCK)
+            .ok()
+            .map(|(soft, _)| soft);
+        let status = fs::read_to_string("/proc/self/status").unwrap();
+        let meminfo = fs::read_to_string("/proc/meminfo").unwrap();
+        let budget = PinBudget::of_this_process();
+        assert_eq!(budget, PinBudget::from_parts(soft, &status, &meminfo));
+        assert!(budget.mem_total.is_some_and(|mem| mem > 0), "{budget:?}");
     }
 
     /// The probe answers by filesystem: tmpfs and ext4 punt buffered writes, xfs and btrfs do

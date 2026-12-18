@@ -480,12 +480,14 @@ async fn memlock_refusal(exe: &Path, limit_kib: u32, extra: &[&str]) -> anyhow::
     if out.status.success() {
         bail!("simple started with registered pools beyond RLIMIT_MEMLOCK:\n{log}");
     }
-    let Some(refusal) = log
-        .lines()
-        .find(|line| line.contains(&format!("RLIMIT_MEMLOCK is {} bytes", limit_kib * 1024)))
-    else {
+    // The check before pinning says what the pools would pin; the kernel's refusal, which
+    // comes after pinning what fits, names the limit too but not that
+    let Some(refusal) = log.lines().find(|line| {
+        line.contains("registered buffer pools would pin")
+            && line.contains(&format!("RLIMIT_MEMLOCK is {} bytes", limit_kib * 1024))
+    }) else {
         bail!(
-            "the error does not name RLIMIT_MEMLOCK ({}):\n{log}",
+            "the error is not the refusal before pinning that names RLIMIT_MEMLOCK ({}):\n{log}",
             out.status
         );
     };

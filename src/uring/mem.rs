@@ -53,16 +53,20 @@ pub(crate) struct RingMemory {
 unsafe impl Send for RingMemory {}
 unsafe impl Sync for RingMemory {}
 
+/// The payload buffer an entry gets for `buf` bytes: `buf` rounded up to a page, which is also
+/// what a registered pool pins per buffer; `None` past `payload_sz: u32`
+pub(crate) fn payload_buf_size(buf: usize) -> Option<usize> {
+    buf.checked_next_multiple_of(page_size::get())
+        .filter(|buf| u32::try_from(*buf).is_ok())
+}
+
 impl RingMemory {
     /// Reserves address space for `queues` queues of `depth` entries with a payload buffer of
     /// `buf` bytes each. `buf` is rounded up to a page multiple and must fit `payload_sz: u32`.
     pub(crate) fn new(queues: usize, depth: usize, buf: usize) -> io::Result<Self> {
         let page = page_size::get();
         let overflow = || io::Error::other("ring buffer size overflows the address space");
-        let buf = buf
-            .checked_next_multiple_of(page)
-            .filter(|buf| u32::try_from(*buf).is_ok())
-            .ok_or_else(overflow)?;
+        let buf = payload_buf_size(buf).ok_or_else(overflow)?;
         let entries = queues.checked_mul(depth).ok_or_else(overflow)?;
         let payloads = entries
             .checked_mul(HEADER_STRIDE)
