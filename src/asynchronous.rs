@@ -1095,6 +1095,8 @@ mod executor {
     use std::panic::AssertUnwindSafe;
     use std::panic::catch_unwind;
     use std::panic::resume_unwind;
+    #[cfg(all(feature = "io-uring", target_os = "linux"))]
+    use std::pin::Pin;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;
@@ -1280,14 +1282,14 @@ mod executor {
         runtime: Handle,
         /// The runtime's [`Watch`]
         alive: Arc<AtomicBool>,
-        task: std::pin::Pin<Box<F>>,
+        task: Pin<Box<F>>,
     }
 
     #[cfg(all(feature = "io-uring", target_os = "linux"))]
     impl<F: Future<Output = ()> + Send> Future for OnRing<F> {
         type Output = ();
 
-        fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
             // As a runtime that shuts down drops its tasks: dropped, so its reply is EIO
             if !self.alive.load(Ordering::Acquire) {
                 return Poll::Ready(());
@@ -1299,8 +1301,8 @@ mod executor {
 
     #[cfg(all(feature = "io-uring", target_os = "linux"))]
     impl<F: Future<Output = ()> + Send + 'static> crate::uring::tasks::RingTask for OnRing<F> {
-        fn evict(self: std::pin::Pin<Box<Self>>) {
-            let Self { runtime, task, .. } = *std::pin::Pin::into_inner(self);
+        fn evict(self: Pin<Box<Self>>) {
+            let Self { runtime, task, .. } = *Pin::into_inner(self);
             runtime.spawn(task);
         }
     }

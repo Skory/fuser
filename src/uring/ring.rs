@@ -287,7 +287,7 @@ pub(crate) struct Ring {
     live: Mutex<Live>,
     /// Ids of the ring thread's tasks that were woken since it last polled them
     /// (`uring::tasks`). Pushed by any thread; taken by the ring thread at the top of a pass
-    woken: Mutex<Vec<u64>>,
+    woken: Mutex<Vec<tasks::TaskId>>,
     entries: Box<[RingEntry]>,
     /// Set by the ring thread before its first REGISTER.
     payloads: OnceLock<Payloads>,
@@ -2493,7 +2493,7 @@ impl Ring {
     /// writes the eventfd: a later one finds the list as an earlier foreign wake left it, whose
     /// write is still to be drained, or as the ring thread filled it, which checks the list
     /// before it waits.
-    pub(super) fn wake_task(&self, id: u64) {
+    pub(super) fn wake_task(&self, id: tasks::TaskId) {
         let first = {
             let mut woken = self.woken.lock();
             woken.push(id);
@@ -2511,7 +2511,7 @@ impl Ring {
     }
 
     /// The ids queued by `wake_task` since the last call
-    pub(super) fn take_woken(&self) -> Vec<u64> {
+    pub(super) fn take_woken(&self) -> Vec<tasks::TaskId> {
         std::mem::take(&mut *self.woken.lock())
     }
 
@@ -7372,6 +7372,16 @@ pub(crate) mod test {
     struct TestTask {
         future: Pin<Box<dyn Future<Output = ()> + Send>>,
         evicted: Option<mpsc::Sender<Pin<Box<dyn Future<Output = ()> + Send>>>>,
+        /// Counts the task out once the ring lets go of it, whatever its future did
+        _dropped: Option<DropCount>,
+    }
+
+    struct DropCount(Arc<AtomicUsize>);
+
+    impl Drop for DropCount {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     impl Future for TestTask {
@@ -7449,11 +7459,12 @@ pub(crate) mod test {
     }
 
     /// Serves a fake ring whose handler runs the next of `methods` as a ring task for each
-    /// fetch, evicted to `evicted`
+    /// fetch, evicted to `evicted`, and counted in `dropped` once dropped
     fn task_ring(
         entries: u16,
         methods: Vec<Method>,
         evicted: Option<mpsc::Sender<Pin<Box<dyn Future<Output = ()> + Send>>>>,
+        dropped: Option<Arc<AtomicUsize>>,
     ) -> Option<ServedFetches> {
         let mut methods = methods.into_iter();
         let handler = move |commit: RingCommit, _: SplitRequest<'_>| {
@@ -7463,6 +7474,7 @@ pub(crate) mod test {
             let task = TestTask {
                 future: method(commit),
                 evicted: evicted.clone(),
+                _dropped: dropped.clone().map(DropCount),
             };
             assert!(
                 tasks::spawn(Box::pin(task)).is_ok(),
@@ -7526,7 +7538,7 @@ pub(crate) mod test {
                 reply_ok(&commit);
             })
         })];
-        let Some(served) = task_ring(1, methods, None) else {
+        let Some(served) = task_ring(1, methods, None, None) else {
             return;
         };
         served.fetch(0, 11, fuse_opcode::FUSE_GETATTR, &[0; 16]);
@@ -7564,7 +7576,7 @@ pub(crate) mod test {
                 reply_ok(&commit);
             })
         })];
-        let Some(served) = task_ring(1, methods, None) else {
+        let Some(served) = task_ring(1, methods, None, None) else {
             return;
         };
         served.fetch(0, 12, fuse_opcode::FUSE_GETATTR, &[0; 16]);
@@ -7604,7 +7616,7 @@ pub(crate) mod test {
                 move |_commit| Box::pin(wait)
             }),
         ];
-        let Some(served) = task_ring(3, methods, None) else {
+        let Some(served) = task_ring(3, methods, None, None) else {
             return;
         };
         for (idx, parked) in [&busy, &twice, &once].into_iter().enumerate() {
@@ -7643,7 +7655,7 @@ pub(crate) mod test {
         let wait = parked.wait();
         let methods: Vec<Method> = vec![Box::new(move |_commit| Box::pin(wait))];
         let (evicted, was_evicted) = mpsc::channel();
-        let Some(served) = task_ring(1, methods, Some(evicted)) else {
+        let Some(served) = task_ring(1, methods, Some(evicted), None) else {
             return;
         };
         served.fetch(0, 30, fuse_opcode::FUSE_GETATTR, &[0; 16]);
@@ -7656,38 +7668,96 @@ pub(crate) mod test {
         assert_eq!(task.as_mut().poll(&mut cx), Poll::Ready(()));
     }
 
-    /// A task that panics is dropped, and the ring thread goes on with the others
+    /// A task that panics is dropped, which drops what it holds, as its request's reply: the
+    /// ring keeps no task whose future panicked, and goes on with the others
     #[test]
     fn a_task_that_panics_is_dropped_and_its_ring_goes_on() {
-        struct Dropped(mpsc::Sender<()>);
-        impl Drop for Dropped {
-            fn drop(&mut self) {
-                let _ = self.0.send(());
-            }
-        }
-        let (dropped, was_dropped) = mpsc::channel();
+        let dropped = Arc::new(AtomicUsize::new(0));
         let parked = Parked::default();
         let wait = parked.wait();
         let methods: Vec<Method> = vec![
             Box::new(move |_commit| {
                 Box::pin(async move {
-                    let _dropped = Dropped(dropped);
                     wait.await;
                     panic!("a ring task panics");
                 })
             }),
             Box::new(|commit| Box::pin(async move { reply_ok(&commit) })),
         ];
-        let Some(served) = task_ring(2, methods, None) else {
+        let Some(served) = task_ring(2, methods, None, Some(Arc::clone(&dropped))) else {
             return;
         };
         served.fetch(0, 40, fuse_opcode::FUSE_GETATTR, &[0; 16]);
         parked.polled(1);
         parked.done.store(true, Ordering::SeqCst);
         parked.wake();
-        was_dropped.recv_timeout(Duration::from_secs(5)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while dropped.load(Ordering::SeqCst) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the task that panicked is still held"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
         served.fetch(1, 41, fuse_opcode::FUSE_GETATTR, &[0; 16]);
         assert_eq!(served.replied(Duration::from_secs(5)), Some((1, 0)));
         served.finish();
+    }
+
+    /// Wakes itself on every poll, and commits its reply when it is evicted
+    struct CommitsOnEvict(Option<RingCommit>);
+
+    impl Future for CommitsOnEvict {
+        type Output = ();
+
+        fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<()> {
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }
+
+    impl tasks::RingTask for CommitsOnEvict {
+        fn evict(self: Pin<Box<Self>>) {
+            let commit = Pin::into_inner(self).0.take().unwrap();
+            reply_ok(&commit);
+        }
+    }
+
+    /// A ring that fails has exited by the time it hands its tasks on: a reply that a task
+    /// commits as it is evicted is dropped, and is not queued for a ring thread that is gone
+    #[test]
+    fn a_ring_that_fails_has_exited_before_it_evicts_its_tasks() {
+        let Some(mut probe) = try_ring_io(8, 16) else {
+            return;
+        };
+        probe.enable().unwrap();
+        if !nop_results_supported(&mut probe) {
+            return;
+        }
+        let Some(mut io) = try_ring_io(16, 32) else {
+            return;
+        };
+        // The first submit that does not wait fails: the one after a pass that left the task
+        // woken, as it wakes itself
+        io.hooks.fail_submit = Some(libc::EIO);
+        let handler = |commit: RingCommit, _: SplitRequest<'_>| {
+            commit.reply_created();
+            let task = CommitsOnEvict(Some(commit));
+            assert!(tasks::spawn(Box::pin(task)).is_ok());
+        };
+        let ring = fake_ring(1, true);
+        let served = ServedFetches(Served::start_with(io, ring, true, Box::new(handler)));
+        served.fetch(0, 50, fuse_opcode::FUSE_GETATTR, &[0; 16]);
+        let Served { ring, thread, .. } = served.0;
+        let (outcome, _io) = thread.join().unwrap();
+        assert_eq!(errno_of(&outcome.unwrap_err()), Some(libc::EIO));
+        let live = ring.live.lock();
+        assert!(live.exited);
+        assert!(
+            live.pending.is_empty(),
+            "the evicted task's reply was queued"
+        );
+        drop(live);
+        assert_eq!(state_name(&ring.entries[0]), "Dead");
     }
 }

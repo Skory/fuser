@@ -4621,16 +4621,32 @@ pub(crate) mod uring_test {
 
     impl Drop for Mounted {
         /// Only a failed test gets here with the directory still held: end the connection so
-        /// no client stays blocked in the mount, detach it and leave the directory behind
+        /// no client stays blocked in the mount, and detach it. The directory goes too, unless
+        /// the mount could not be detached
         fn drop(&mut self) {
             if let Some(tmp) = self.tmp.take() {
                 if let Some(abort) = super::test::fusectl_abort_path(&self.mountpoint) {
                     let _ = std::fs::write(abort, b"1");
                 }
-                let _ = nix::mount::umount2(&self.mountpoint, nix::mount::MntFlags::MNT_DETACH);
-                std::mem::forget(tmp);
+                if !detach(&self.mountpoint) {
+                    std::mem::forget(tmp);
+                }
             }
         }
+    }
+
+    /// Detaches the mount at `mountpoint` lazily: with `umount2`, or where that needs root,
+    /// as it does for a mount that `fusermount3` made, with `fusermount3 -u -z`
+    fn detach(mountpoint: &Path) -> bool {
+        nix::mount::umount2(mountpoint, nix::mount::MntFlags::MNT_DETACH).is_ok()
+            || ["fusermount3", "fusermount"].iter().any(|bin| {
+                std::process::Command::new(bin)
+                    .args(["-u", "-z"])
+                    .arg(mountpoint)
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .is_ok_and(|status| status.success())
+            })
     }
 
     impl Mounted {
@@ -5427,7 +5443,8 @@ pub(crate) mod uring_test {
 
     /// With `Resume::RingThread`, a method whose request came over a ring goes on on that
     /// ring's thread once it has waited, here for a tokio timer that a runtime thread drives.
-    /// With `Resume::Runtime`, it goes on on a thread of the runtime
+    /// With `Resume::Runtime`, and with an adapter never given a `Resume`, it goes on on a
+    /// thread of the runtime
     #[cfg(feature = "tokio")]
     #[test]
     fn a_method_that_waits_goes_on_where_its_adapter_resumes_it() {
@@ -5454,9 +5471,13 @@ pub(crate) mod uring_test {
             }
         }
 
-        for resume in [Resume::RingThread, Resume::Runtime] {
+        for resume in [Some(Resume::RingThread), Some(Resume::Runtime), None] {
             let (went_on, thread) = mpsc::channel();
-            let fs = AsyncAdapter::new(Sleeper(went_on)).resume_on(resume);
+            let fs = AsyncAdapter::new(Sleeper(went_on));
+            let fs = match resume {
+                Some(resume) => fs.resume_on(resume),
+                None => fs,
+            };
             let se = unconnected_event_loop(fs);
             let handler = move |commit: RingCommit, request: SplitRequest<'_>| {
                 se.handle_fetch(commit, request);
@@ -5471,7 +5492,7 @@ pub(crate) mod uring_test {
                 "{resume:?}"
             );
             let on_ring = thread.recv().unwrap() == served.ring_thread();
-            assert_eq!(on_ring, resume == Resume::RingThread, "{resume:?}");
+            assert_eq!(on_ring, resume == Some(Resume::RingThread), "{resume:?}");
             served.finish();
         }
     }
