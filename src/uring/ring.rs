@@ -2923,7 +2923,7 @@ pub(crate) mod test {
     use crate::ll::fuse_abi::fuse_opcode;
     use crate::uring::fetch::test::fetch_header;
     use crate::uring::mem::test::UNMAP_CHECK;
-    use crate::uring::mem::test::is_mapped;
+    use crate::uring::mem::test::Watched;
 
     /// Test-only observation and fault injection on the io_uring.
     #[derive(Default)]
@@ -3692,7 +3692,7 @@ pub(crate) mod test {
         let Some(ring) = big_ring(2, true) else {
             return;
         };
-        let base = ring.mem.header(0).as_ptr() as usize;
+        let mapping = Watched::new(&ring.mem);
         let started = start(&ring, io);
         started.registered();
         started
@@ -3715,9 +3715,9 @@ pub(crate) mod test {
             assert_eq!(state_name(e), "Dead");
         }
         assert!(ring.ring_thread.get().is_some());
-        assert!(is_mapped(base));
+        assert!(mapping.is_mapped());
         drop(ring);
-        assert!(!is_mapped(base));
+        assert!(!mapping.is_mapped());
     }
 
     #[test]
@@ -3727,7 +3727,7 @@ pub(crate) mod test {
         let Some(ring) = big_ring(2, true) else {
             return;
         };
-        let base = ring.mem.header(0).as_ptr() as usize;
+        let mapping = Watched::new(&ring.mem);
         let started = start(&ring, io);
         drop(started.go);
         started.thread.join().unwrap().unwrap();
@@ -3737,7 +3737,7 @@ pub(crate) mod test {
         );
         assert_eq!(ring.live.lock().in_kernel, 0);
         drop(ring);
-        assert!(!is_mapped(base));
+        assert!(!mapping.is_mapped());
     }
 
     #[test]
@@ -3749,7 +3749,7 @@ pub(crate) mod test {
         let Some(ring) = big_ring(2, true) else {
             return;
         };
-        let base = ring.mem.header(0).as_ptr() as usize;
+        let mapping = Watched::new(&ring.mem);
         io.hooks.fail_enable = Some(libc::EBADFD);
         let started = start(&ring, io);
         started.go.send(Setup::Use(Payloads::PerEntry)).unwrap();
@@ -3765,7 +3765,7 @@ pub(crate) mod test {
             assert_eq!(state_name(e), "Dead", "register_all never ran");
         }
         drop(ring);
-        assert!(!is_mapped(base));
+        assert!(!mapping.is_mapped());
     }
 
     /// The commands stay counted, so the mapping is leaked on purpose
@@ -3773,14 +3773,14 @@ pub(crate) mod test {
     fn dropped_from_fd_session_abandons_the_ring() {
         let Some(io) = try_ring_io(8, 16) else { return };
         let ring = fake_ring(2, false);
-        let base = ring.mem.header(0).as_ptr() as usize;
+        let mapping = Watched::new(&ring.mem);
         let started = start(&ring, io);
         started.registered();
         drop(started.handler_tx);
         started.thread.join().unwrap().unwrap();
         assert_eq!(ring.live.lock().in_kernel, 2);
         drop(ring);
-        assert!(is_mapped(base), "leaked on purpose");
+        assert!(mapping.is_mapped(), "leaked on purpose");
     }
 
     /// The commands stay counted, so the mapping is leaked on purpose
@@ -3788,7 +3788,7 @@ pub(crate) mod test {
     fn failed_start_abandons_a_registered_ring() {
         let Some(io) = try_ring_io(8, 16) else { return };
         let ring = fake_ring(2, true);
-        let base = ring.mem.header(0).as_ptr() as usize;
+        let mapping = Watched::new(&ring.mem);
         let started = start(&ring, io);
         started.registered();
         ring.abandon();
@@ -3797,7 +3797,7 @@ pub(crate) mod test {
         assert!(!ring.live.lock().exited, "serve never ran");
         assert_eq!(ring.live.lock().in_kernel, 2);
         drop(ring);
-        assert!(is_mapped(base), "leaked on purpose");
+        assert!(mapping.is_mapped(), "leaked on purpose");
     }
 
     /// A `Session::new` session dropped before `run` serves EIO until the connection ends
@@ -6876,18 +6876,18 @@ pub(crate) mod test {
         let Some(ring) = big_ring(2, true) else {
             return;
         };
-        let base = ring.mem.header(0).as_ptr() as usize;
+        let mapping = Watched::new(&ring.mem);
         ring.live.lock().in_kernel = 1;
         drop(ring);
-        assert!(is_mapped(base), "leaked while pending");
+        assert!(mapping.is_mapped(), "leaked while pending");
 
         let Some(ring) = big_ring(2, true) else {
             return;
         };
-        let base = ring.mem.header(0).as_ptr() as usize;
-        assert!(is_mapped(base));
+        let mapping = Watched::new(&ring.mem);
+        assert!(mapping.is_mapped());
         drop(ring);
-        assert!(!is_mapped(base));
+        assert!(!mapping.is_mapped());
     }
 
     #[test]
