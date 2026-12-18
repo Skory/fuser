@@ -1,0 +1,9 @@
+rep	workload	transport	rate	unit	server_cpu	cpu_unit	start_unix_ms	end_unix_ms	guest_load1	guest_busy_pct	guest_steal_pct	host_load1	host_busy_pct	host_other_pct	server_rss_kb	server_anon_kb	server_cpu_live
+1	read 4k direct x1	io_uring entry	21.2	MB/s	46.0109	s/GiB	1797558882974	1797558899607	0.81	21.3	0.09	33.36	15.5	13.1	2260	560	46.0276
+1	read 4k direct x1	libfuse io_uring	36.2	MB/s	25.3734	s/GiB	1797558904801	1797558922302	1.08	19.7	0.08	41.49	16.9	14.8	33984	33264	25.3720
+1	read 128k direct x1	libfuse io_uring	848.8	MB/s	1.0900	s/GiB	1797558927145	1797558931420	1.22	12.7	0.50	46.20	18.2	16.4	33904	33264	1.0876
+1	read 128k direct x1	io_uring entry	568.1	MB/s	1.7200	s/GiB	1797558936766	1797558941526	1.10	13.7	0.16	47.69	11.6	10.0	2632	932	1.7189
+2	read 4k direct x1	libfuse io_uring	35.9	MB/s	25.4147	s/GiB	1797558946426	1797558964752	1.17	20.0	0.12	45.15	23.6	21.4	33908	33268	25.4159
+2	read 4k direct x1	io_uring entry	21.9	MB/s	44.8400	s/GiB	1797558969382	1797558986946	1.31	20.3	0.06	34.58	9.0	6.9	2632	932	44.8406
+2	read 128k direct x1	io_uring entry	584.5	MB/s	1.6800	s/GiB	1797558991542	1797558996499	1.45	14.5	0.05	27.58	5.4	3.6	2632	932	1.6807
+2	read 128k direct x1	libfuse io_uring	976.1	MB/s	0.9400	s/GiB	1797559001138	1797559004720	1.46	12.7	0.12	24.52	5.3	3.6	33908	33268	0.9446

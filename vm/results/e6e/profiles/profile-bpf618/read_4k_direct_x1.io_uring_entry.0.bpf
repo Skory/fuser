@@ -1,0 +1,11 @@
+@alloc[malloc]: 117262
+@alloc[free]: 118050
+@alloc_bytes[malloc]: 7973816
+@faults: 103
+@iowq: 0
+@switches: 59070
+@syscalls[17]: 59024
+@syscalls[426]: 59034
+@task_add: 0
+
+

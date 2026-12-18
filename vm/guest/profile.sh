@@ -17,6 +17,9 @@
 #           PROFILE_FIO=1 the same for the reader, fio (LABEL.lat)
 #   fuse    bpftrace of the kernel's FUSE_READs during the run: count, reply sizes, send-to-reply
 #           times, most in flight at once (LABEL.fuse)
+#   kfunc   bpftrace counts of the guest's calls to the kernel functions PROFILE_KFUNCS names
+#           (bpftrace kprobe wildcards, comma separated, as in "*pin_user_pages*,fuse_uring_*"),
+#           and of FUSE_READs, so they read as calls per READ (LABEL.kfunc)
 set -eu
 phase=$1 label=$2 pid=$3
 out=${PROFILE_OUT:-/var/out/profile}
@@ -94,6 +97,18 @@ start_fuse() {
   kill -0 "$(cat "$state")" || { echo "profile.sh: bpftrace failed" >&2; exit 1; }
 }
 
+# kfunc mode: how often the kernel calls PROFILE_KFUNCS during the run, against its FUSE_READs
+start_kfunc() {
+  probes=$(echo "${PROFILE_KFUNCS:?kfunc mode needs PROFILE_KFUNCS}" | sed 's/[^,]*/kprobe:&/g')
+  bpftrace -q -o "$out/$label.kfunc" -e "
+    $probes { @calls[func] = count(); }
+    tracepoint:fuse:fuse_request_send /args.opcode == 15/ { @reads = count(); }
+  " &
+  echo $! > "$state"
+  sleep 3
+  kill -0 "$(cat "$state")" || { echo "profile.sh: bpftrace failed" >&2; exit 1; }
+}
+
 case $phase.$mode in
   start.stat)
     perf stat -x, -o "$out/$label.stat" -p "$pid" \
@@ -117,6 +132,7 @@ case $phase.$mode in
   start.bpf) start_bpf ;;
   start.lat) start_lat ;;
   start.fuse) start_fuse ;;
+  start.kfunc) start_kfunc ;;
   stop.record)
     p=$(cat "$state")
     kill $(cat /proc/$p/task/*/children)
