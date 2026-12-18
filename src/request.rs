@@ -697,7 +697,7 @@ impl<'a> RequestWithSender<'a> {
                     o.offset,
                     x.len(),
                     x.flags(),
-                    self.reply(),
+                    self.reply::<ReplyWrite>().with_count(x.count()),
                 );
             }
             ll::Operation::SyncFs(_x) => {

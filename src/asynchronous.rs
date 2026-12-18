@@ -1031,14 +1031,6 @@ fn seek_whence(_whence: i32) -> Option<Whence> {
     None
 }
 
-/// The longest copy that one `copy_file_range` request is passed on for. The reply holds the
-/// number of bytes copied in 32 bits, and an older kernel may ask for more than that. Newer
-/// kernels cut the length to this themselves: the largest multiple of the page size that the
-/// reply can hold
-fn max_copy_len() -> u64 {
-    u64::from(u32::MAX) & !(page_size::get() as u64 - 1)
-}
-
 /// Answers a request with the entry that its method found or made
 fn reply_entry(reply: ReplyEntry, entry: Result<EntryResponse>) {
     match entry {
@@ -2456,17 +2448,13 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
         reply: ReplyWrite,
     ) {
         let (context, request) = self.interruptible(req);
-        // No more is copied than the reply can report. The caller asks again for the rest
-        let len = len.min(max_copy_len());
         let inner = self.inner.clone();
         self.spawn(async move {
             let copy = inner.copy_file_range(
                 &context, ino_in, fh_in, offset_in, ino_out, fh_out, offset_out, len, flags,
             );
             match request.run(copy).await {
-                // More than `len` is a mistake of the filesystem, which the kernel answers
-                // with `EIO`. It is not to wrap around into a count that looks valid
-                Ok(copied) => reply.written(u32::try_from(copied).unwrap_or(u32::MAX)),
+                Ok(copied) => reply.copied(copied),
                 Err(e) => reply.error(e),
             }
         });
@@ -3638,9 +3626,10 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
     /// that were copied. That may be fewer than `len`, for example when the source ends
     /// first: the caller then asks again for the rest.
     ///
-    /// `len` is never more than about 4 GiB, which is the most that the reply to the kernel
-    /// can report. fuser cuts a longer request down to that, so that no more is copied than
-    /// the caller is told of.
+    /// `len` may be more than 4 GiB from a kernel with FUSE 7.45 or later, whose reply holds
+    /// the count in 64 bits. An older kernel's reply holds 32 bits, and fuser cuts its request
+    /// down to the most that fits, about 4 GiB, so that no more is copied than the caller is
+    /// told of.
     ///
     /// The default answers `ENOSYS`. The kernel then stops asking, and copies by reading
     /// from one file and writing to the other.
@@ -7238,6 +7227,12 @@ mod tests {
         raw_request(fuse_opcode::FUSE_COPY_FILE_RANGE, ino.0, &copy_in)
     }
 
+    /// `copy_request` as the kernel sends it from 7.45 on, whose reply holds 64 bits
+    fn copy_64_request(ino: INodeNo, offset: u64, len: u64) -> AlignedRequest {
+        let copy_in = [FILE_HANDLE.0, offset, 8, DIR_HANDLE.0, 8192, len, 0];
+        raw_request(fuse_opcode::FUSE_COPY_FILE_RANGE_64, ino.0, &copy_in)
+    }
+
     /// An fallocate, an lseek of each kind and a copy reach their methods with what the
     /// kernel sent, and the kernel is answered with what was found or copied, or why not
     #[test]
@@ -7305,6 +7300,28 @@ mod tests {
         assert_eq!(reply(&mut kernel), (0, 2_u64.to_ne_bytes().to_vec()));
     }
 
+    /// A 64-bit copy is asked for whole, and its count goes back in 64 bits
+    #[test]
+    fn a_64_bit_copy_is_asked_for_and_answered_whole() {
+        let (sender, ranged) = mpsc::channel();
+        let (se, mut kernel) = event_loop(Ranger(sender));
+        let ino = INodeNo(6);
+        let mut copied = |offset: u64, len: u64| {
+            dispatch(&se, copy_64_request(ino, offset, len));
+            let asked = match ranged.recv_timeout(Duration::from_secs(10)).unwrap() {
+                Ranged::Copy(_, _, len, _) => len,
+                other => panic!("not a copy: {other:?}"),
+            };
+            let (error, copied) = reply(&mut kernel);
+            let copied = u64::from_ne_bytes(copied.try_into().unwrap());
+            (asked, error, copied)
+        };
+        assert_eq!(copied(0, 1 << 33), (1 << 33, 0, 1 << 33));
+        assert_eq!(copied(0, 4096), (4096, 0, 4096));
+        // The kernel answers a count of more than it asked for with EIO itself
+        assert_eq!(copied(MISCOUNTED, 4096), (4096, 0, (1 << 32) + 1));
+    }
+
     /// An offset that is too large for the kernel is an error. A copy is not asked for
     /// beyond what the reply can report, so that no more is copied than the kernel is told
     #[test]
@@ -7319,7 +7336,9 @@ mod tests {
                 other => panic!("not a copy: {other:?}"),
             };
             let (error, written) = reply(&mut kernel);
-            let written = u32::from_ne_bytes(written[0..4].try_into().unwrap());
+            let written = written
+                .get(0..4)
+                .map(|w| u32::from_ne_bytes(w.try_into().unwrap()));
             (asked, error, written)
         };
         // The most that a reply can hold, in whole pages
@@ -7327,13 +7346,14 @@ mod tests {
         assert_eq!(most as usize % page_size::get(), 0);
 
         // As a kernel that does not cut the length itself may ask
-        assert_eq!(copied(0, 1 << 33), (u64::from(most), 0, most));
-        assert_eq!(copied(0, u64::from(u32::MAX)), (u64::from(most), 0, most));
+        assert_eq!(copied(0, 1 << 33), (u64::from(most), 0, Some(most)));
+        let all = u64::from(u32::MAX);
+        assert_eq!(copied(0, all), (u64::from(most), 0, Some(most)));
         // What fits is asked for as it is
-        assert_eq!(copied(0, u64::from(most)), (u64::from(most), 0, most));
-        assert_eq!(copied(0, 4096), (4096, 0, 4096));
-        // A count of more than was asked for does not wrap around
-        assert_eq!(copied(MISCOUNTED, 4096), (4096, 0, u32::MAX));
+        assert_eq!(copied(0, u64::from(most)), (u64::from(most), 0, Some(most)));
+        assert_eq!(copied(0, 4096), (4096, 0, Some(4096)));
+        // A count of more than the reply holds is not cut into one that looks valid
+        assert_eq!(copied(MISCOUNTED, 4096), (4096, libc::EIO, None));
 
         dispatch(&se, lseek_request(ino, i64::MAX, libc::SEEK_DATA));
         assert_eq!(reply(&mut kernel), (libc::EOVERFLOW, vec![]));
@@ -7355,6 +7375,7 @@ mod tests {
         let lseek = lseek_request(ino, 0, libc::SEEK_DATA);
         assert_eq!(answer(lseek), not_implemented);
         assert_eq!(answer(copy_request(ino, 0, 1, 0)), not_implemented);
+        assert_eq!(answer(copy_64_request(ino, 0, 1)), not_implemented);
     }
 
     /// `init` is given what the kernel offers, and what it asks for is what the kernel is

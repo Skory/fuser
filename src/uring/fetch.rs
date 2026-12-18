@@ -316,6 +316,7 @@ fn has_out_args(opcode: u32) -> bool {
             | FUSE_READDIRPLUS
             | FUSE_LSEEK
             | FUSE_COPY_FILE_RANGE
+            | FUSE_COPY_FILE_RANGE_64
             | FUSE_TMPFILE
             | FUSE_STATX)
     )
@@ -472,6 +473,7 @@ pub(crate) mod test {
             FUSE_READDIRPLUS,
             FUSE_LSEEK,
             FUSE_COPY_FILE_RANGE,
+            FUSE_COPY_FILE_RANGE_64,
             FUSE_TMPFILE,
             FUSE_STATX,
         ];
@@ -513,8 +515,8 @@ pub(crate) mod test {
             .filter(|op| *op != fuse_opcode::CUSE_INIT as u32)
             .count();
         assert_eq!(known, with_len + without_len);
-        // COPY_FILE_RANGE_64 (53), which fuser does not negotiate, and garbage
-        for op in [0, 53, 4097, u32::MAX] {
+        // Opcodes fuser does not know
+        for op in [0, 54, 4097, u32::MAX] {
             assert!(!has_out_args(op), "{op}");
         }
     }
