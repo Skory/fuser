@@ -93,7 +93,7 @@ the host, 40 runs:
 - Built by `vm/kernel/build-debug.sh` in the VM image at `-j 16` (3.3 GB tree, about 6 minutes).
 - The bzImage is pinned by `vm/kernel/7.3.9-debug.sha256`; the full config is
   `vm/kernel/7.3.9-debug.config`.
-- The bzImage (28 MB) is kept out of git, in the build host's `vm/.cache/7.3.9-debug/`, which
+- The bzImage (30 MB since XFS was added) is kept out of git, in the build host's `vm/.cache/7.3.9-debug/`, which
   `vm.sh` boots from.
 
 The guest's dmesg showed lockdep on. The pinned config has `KASAN`, `KASAN_GENERIC`,
