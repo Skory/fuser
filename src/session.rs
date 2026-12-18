@@ -5242,9 +5242,10 @@ pub(crate) mod uring_test {
         }
     }
 
-    /// An `AsyncFilesystem` answers ring requests from files as a `Filesystem` does: a READ
-    /// answered with `ReadResponse::from_file` queues the fixed read into the reader's pages
-    /// when zero-copied, and carries the file's bytes in the reply when copied; a zero-copied
+    /// An `AsyncFilesystem` answers ring requests from files as a `Filesystem` does: a READ,
+    /// which `RequestContext::is_zero_copy` tells apart, answered with
+    /// `ReadResponse::from_file` queues the fixed read into the reader's pages when
+    /// zero-copied, and carries the file's bytes in the reply when copied; a zero-copied
     /// WRITE answered with `ZeroCopyWriteData::write_to` queues the fixed write, an error
     /// commits at once, and the default `write_zero_copy` queues the bounce for `write`
     #[test]
@@ -5271,6 +5272,8 @@ pub(crate) mod uring_test {
         struct Files {
             file: Arc<File>,
             refuse_writes: bool,
+            /// Whether each read was zero-copied, as its context says
+            zero_copy: std::sync::mpsc::Sender<bool>,
         }
         impl AsyncFilesystem for Files {
             fn zero_copy_writes(&self) -> bool {
@@ -5278,7 +5281,7 @@ pub(crate) mod uring_test {
             }
             async fn read(
                 &self,
-                _: &RequestContext,
+                context: &RequestContext,
                 _: INodeNo,
                 _: FileHandle,
                 offset: u64,
@@ -5286,6 +5289,7 @@ pub(crate) mod uring_test {
                 _: crate::OpenFlags,
                 _: Option<crate::LockOwner>,
             ) -> crate::asynchronous::Result<ReadResponse> {
+                self.zero_copy.send(context.is_zero_copy()).unwrap();
                 Ok(ReadResponse::from_file(
                     Arc::clone(&self.file),
                     offset,
@@ -5312,12 +5316,15 @@ pub(crate) mod uring_test {
         struct Defaults;
         impl AsyncFilesystem for Defaults {}
 
+        let (zero_copy, read_zero_copied) = std::sync::mpsc::channel();
+        let read_zero_copied = || read_zero_copied.recv_timeout(Duration::from_secs(10));
         let files = |refuse_writes| {
             let mut file = tempfile::tempfile().unwrap();
             file.write_all(CONTENT).unwrap();
             let fs = AsyncAdapter::new(Files {
                 file: Arc::new(file),
                 refuse_writes,
+                zero_copy: zero_copy.clone(),
             });
             assert!(
                 fs.zero_copy_writes(),
@@ -5325,7 +5332,8 @@ pub(crate) mod uring_test {
             );
             unconnected_event_loop(fs)
         };
-        // With tokio the method runs as a task, and answers after `handle_fetch` returns
+        // With tokio a method that waits runs on as a task, and answers after `handle_fetch`
+        // returns
         fn answered(commit: &RingCommit) -> &'static str {
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
@@ -5367,6 +5375,7 @@ pub(crate) mod uring_test {
             "IoQueued",
             "zero-copied read"
         );
+        assert_eq!(read_zero_copied(), Ok(true));
         assert_eq!(queued_op_file(&commit), "File");
         release(&commit);
 
@@ -5377,6 +5386,7 @@ pub(crate) mod uring_test {
             "Pending",
             "copied read"
         );
+        assert_eq!(read_zero_copied(), Ok(false));
         assert_eq!(reply_payload(&commit, CONTENT.len() - 4), CONTENT[4..]);
         release(&commit);
 

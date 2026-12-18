@@ -43,7 +43,8 @@
 //!
 //! How the adapter runs the methods depends on the `tokio` feature of fuser.
 //!
-//! With the feature, each method runs as a task of a tokio runtime.
+//! With the feature, each method runs as a task of a tokio runtime, which it starts on the
+//! session thread that read its request and leaves at its first `.await` that is not ready.
 //!
 //! Without the feature, fuser does not depend on tokio, and each method runs on the session
 //! thread that read its request.
@@ -188,6 +189,8 @@ pub struct RequestContext {
     interrupt: Arc<Interrupt>,
     /// The device of the session, in the methods that may register a backing file with it
     channel: Option<ChannelSender>,
+    /// The request is a zero-copied read
+    zero_copy: bool,
 }
 
 impl RequestContext {
@@ -199,6 +202,7 @@ impl RequestContext {
             request_id,
             interrupt: Arc::default(),
             channel: None,
+            zero_copy: false,
         }
     }
 
@@ -222,6 +226,41 @@ impl RequestContext {
     /// The unique ID of the request
     pub fn request_id(&self) -> RequestId {
         self.request_id
+    }
+
+    /// Whether the request is a [read](AsyncFilesystem::read) that is zero-copied: the
+    /// reader's pages wait in the session's ring ([`Config::io_uring_zero_copy`], a file
+    /// opened with `FOPEN_IO_URING_ZERO_COPY`). [`ReadResponse::from_file`] then reads the file
+    /// straight into them, while [`ReadResponse::new`] copies its bytes in through a bounce
+    /// file, which is slower than a read that is not zero-copied. Elsewhere both copy the
+    /// bytes into the reply, as on `/dev/fuse` and on rings without zero-copy queues. False
+    /// for every other request, as for a read that is not zero-copied.
+    ///
+    /// A filesystem that holds some files' bytes in memory, such as in a cache of its own,
+    /// can answer from memory where the bytes are copied anyway and from the file where
+    /// they need not be:
+    ///
+    /// ```
+    /// # use std::fs::File;
+    /// # use std::sync::Arc;
+    /// # use fuser::asynchronous::{ReadResponse, RequestContext};
+    /// fn respond(
+    ///     context: &RequestContext,
+    ///     cached: Option<Arc<[u8]>>,
+    ///     file: Arc<File>,
+    ///     offset: u64,
+    ///     size: u32,
+    /// ) -> ReadResponse {
+    ///     match cached {
+    ///         Some(bytes) if !context.is_zero_copy() => ReadResponse::new(bytes),
+    ///         _ => ReadResponse::from_file(file, offset, size),
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// [`Config::io_uring_zero_copy`]: crate::Config
+    pub fn is_zero_copy(&self) -> bool {
+        self.zero_copy
     }
 
     /// Register an open file with the kernel as a backing file, so that a file of this
@@ -1052,13 +1091,21 @@ fn reply_xattr(reply: ReplyXattr, size: u32, data: &[u8]) {
 #[cfg(feature = "tokio")]
 mod executor {
     use std::io;
+    use std::panic::AssertUnwindSafe;
+    use std::panic::catch_unwind;
     use std::panic::resume_unwind;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    use std::task::Context;
+    use std::task::Poll;
+    use std::task::Waker;
     use std::thread;
 
     use tokio::runtime::Handle;
     use tokio::runtime::Runtime;
     use tokio::sync::RwLock;
+    use tokio::sync::oneshot;
 
     use crate::Errno;
 
@@ -1072,6 +1119,44 @@ mod executor {
         /// Held for reading by each task that runs a method, and for writing by `finish`,
         /// which waits for them all that way
         running: Arc<RwLock<()>>,
+        /// Whether the runtime still runs
+        watch: Watch,
+    }
+
+    /// Tells whether a runtime still runs, which tokio has no call for: a task of the runtime
+    /// holds an [`Alive`] until the watch is dropped, and a runtime that shuts down drops its
+    /// tasks
+    #[derive(Debug)]
+    struct Watch {
+        alive: Arc<AtomicBool>,
+        /// Ends the task once dropped
+        _stop: oneshot::Sender<()>,
+    }
+
+    impl Watch {
+        fn new(runtime: &Handle) -> Self {
+            let alive = Arc::new(AtomicBool::new(true));
+            let (stop, stopped) = oneshot::channel();
+            let held = Alive(alive.clone());
+            runtime.spawn(async move {
+                let _held = held;
+                let _ = stopped.await;
+            });
+            Self { alive, _stop: stop }
+        }
+
+        fn alive(&self) -> bool {
+            self.alive.load(Ordering::Acquire)
+        }
+    }
+
+    /// Clears its flag when dropped
+    struct Alive(Arc<AtomicBool>);
+
+    impl Drop for Alive {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
     }
 
     impl Executor {
@@ -1088,6 +1173,7 @@ mod executor {
                 .build()
                 .unwrap();
             Self {
+                watch: Watch::new(runtime.handle()),
                 runtime: runtime.handle().clone(),
                 owned_runtime: Some(runtime),
                 running: Arc::default(),
@@ -1097,22 +1183,40 @@ mod executor {
         /// On `runtime`, which is the caller's
         pub(super) fn on(runtime: Handle) -> Self {
             Self {
+                watch: Watch::new(&runtime),
                 runtime,
                 owned_runtime: None,
                 running: Arc::default(),
             }
         }
 
-        /// Runs `method` in a task that `finish` waits for
+        /// Runs `method` in a task that `finish` waits for. The task is polled once on this
+        /// thread, in the runtime's context, and is handed to the runtime only if it waits:
+        /// a method with nothing to wait for answers without a wake of a runtime thread and
+        /// of the ring thread after it. A runtime that has shut down runs nothing, as
+        /// `Handle::spawn` would not
         pub(super) fn spawn(&self, method: impl Future<Output = ()> + Send + 'static) {
             // Taken before the handler returns: `finish` follows the handlers, but not the
             // tasks they start. Never refused, as only `finish` holds it for writing, and no
             // handler runs once that is called
             let running = self.running.clone().try_read_owned();
-            self.runtime.spawn(async move {
+            let mut task = Box::pin(async move {
                 let _running = running;
                 method.await;
             });
+            if self.watch.alive() {
+                let _in_runtime = self.runtime.enter();
+                // The runtime polls the task again as soon as it is spawned, with a waker of
+                // its own, so no wake meant for this poll is lost
+                let mut cx = Context::from_waker(Waker::noop());
+                match catch_unwind(AssertUnwindSafe(|| task.as_mut().poll(&mut cx))) {
+                    Ok(Poll::Pending) => {}
+                    Ok(Poll::Ready(())) => return,
+                    // As a task that panics in the runtime: dropped, so its reply is EIO
+                    Err(_) => return,
+                }
+            }
+            self.runtime.spawn(task);
         }
 
         /// Runs `future` in the runtime and waits for it. Where this thread is in a runtime
@@ -1277,6 +1381,23 @@ use executor::Executor;
 /// Each method runs as a task of a tokio runtime. A method that waits holds up no other
 /// request, however many threads the session has. When the session ends, the methods that
 /// still run are dropped: see [`AsyncFilesystem::destroy`].
+///
+/// A method starts on the session thread that read its request, in the runtime's context,
+/// and moves to the runtime's threads at the first `.await` that is not ready. A method that
+/// has nothing to wait for is thus answered without waking a thread of the runtime, and the
+/// session's thread after it.
+///
+/// What a method does before it first waits runs on the session's thread, as the methods of
+/// a [`Filesystem`] do:
+///
+/// - Blocking there holds the session's thread, and the requests behind it on that thread
+///   wait. Work that takes long belongs after an `.await`, such as of `spawn_blocking`.
+/// - A method that blocks there until another request is answered deadlocks if that request
+///   is behind it on the same thread. Wait for it with an `.await` instead.
+/// - It runs in the runtime's context but not in a task: timers, sockets and `tokio::spawn`
+///   work, but `tokio::task::id()` panics, which answers the request with `EIO`, and
+///   `tokio::task::try_id()` returns `None`. They work after the first `.await` that is not
+///   ready.
 ///
 /// [`new()`](Self::new) starts a runtime for the filesystem alone. Use it in a program that
 /// has no other async code.
@@ -1735,7 +1856,8 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
         lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        let (context, request) = self.interruptible(req);
+        let (mut context, request) = self.interruptible(req);
+        context.zero_copy = reply.is_zero_copy();
         let inner = self.inner.clone();
         self.spawn(async move {
             let read = inner.read(&context, ino, fh, offset, size, flags, lock_owner);
@@ -5775,7 +5897,7 @@ mod tests {
     impl AsyncFilesystem for FromFile {
         async fn read(
             &self,
-            _: &RequestContext,
+            context: &RequestContext,
             _: INodeNo,
             _: FileHandle,
             offset: u64,
@@ -5783,6 +5905,7 @@ mod tests {
             _: OpenFlags,
             _: Option<LockOwner>,
         ) -> Result<ReadResponse> {
+            assert!(!context.is_zero_copy(), "a read over /dev/fuse is copied");
             Ok(ReadResponse::from_file(
                 Arc::clone(&self.0),
                 offset,
@@ -5791,8 +5914,9 @@ mod tests {
         }
     }
 
-    /// Over `/dev/fuse` a read answered from a file gets the file's bytes from the offset,
-    /// no more than were asked for, and `EINVAL` for a range no file can have
+    /// Over `/dev/fuse` a read, which is never zero-copied, answered from a file gets the
+    /// file's bytes from the offset, no more than were asked for, and `EINVAL` for a range no
+    /// file can have
     #[test]
     fn a_read_from_a_file_is_answered_with_its_bytes() {
         let mut file = tempfile::tempfile().unwrap();
@@ -7247,6 +7371,168 @@ mod tests {
         dispatch(&se, getattr_request(INodeNo::ROOT));
         assert_eq!(reply(&mut kernel), (libc::EIO, vec![]));
         assert!(threads.try_recv().is_err());
+    }
+
+    /// Sends the thread that runs its `getattr`, and for any inode but the root, waits once
+    /// and sends the thread that it goes on on
+    #[cfg(feature = "tokio")]
+    struct ThreadMover(mpsc::Sender<thread::ThreadId>);
+
+    #[cfg(feature = "tokio")]
+    impl AsyncFilesystem for ThreadMover {
+        async fn getattr(
+            &self,
+            _: &RequestContext,
+            ino: INodeNo,
+            _: Option<FileHandle>,
+        ) -> Result<AttrResponse> {
+            self.0.send(thread::current().id()).unwrap();
+            if ino != INodeNo::ROOT {
+                tokio::task::yield_now().await;
+                self.0.send(thread::current().id()).unwrap();
+            }
+            Err(Errno::ENOENT)
+        }
+    }
+
+    /// With tokio, a method starts on the thread that passes its request on, and goes on on a
+    /// thread of the runtime once it waits: one with nothing to wait for has answered by the
+    /// time that thread goes on
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn a_method_runs_on_the_thread_that_asks_for_it_until_it_waits() {
+        let this_thread = Ok(thread::current().id());
+        let (sender, threads) = mpsc::channel();
+        let (se, mut kernel) = event_loop(ThreadMover(sender));
+
+        dispatch(&se, getattr_request(INodeNo::ROOT));
+        assert_eq!(threads.try_recv(), this_thread);
+        assert_eq!(reply(&mut kernel), (libc::ENOENT, vec![]));
+
+        dispatch(&se, getattr_request(INodeNo(2)));
+        assert_eq!(threads.try_recv(), this_thread);
+        assert_eq!(reply(&mut kernel), (libc::ENOENT, vec![]));
+        let went_on = threads.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_ne!(Ok(went_on), this_thread);
+    }
+
+    /// The threads of the runtime of `a_method_that_is_ready_at_once_never_reaches_the_runtime`
+    #[cfg(feature = "tokio")]
+    const READY_ONLY: &str = "ready-only-runtime";
+
+    /// How many threads named `READY_ONLY` have panicked, as a panic hook counts them: tokio
+    /// catches the panic of a task, so only the hook sees it
+    #[cfg(feature = "tokio")]
+    fn ready_only_panics() -> &'static AtomicUsize {
+        static PANICS: AtomicUsize = AtomicUsize::new(0);
+        static HOOKED: OnceLock<()> = OnceLock::new();
+        HOOKED.get_or_init(|| {
+            let previous = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                if thread::current().name() == Some(READY_ONLY) {
+                    PANICS.fetch_add(1, Ordering::SeqCst);
+                }
+                previous(info);
+            }));
+        });
+        &PANICS
+    }
+
+    /// With tokio, a method with nothing to wait for runs once, on the thread that passes its
+    /// request on, and its task never reaches the runtime, whose threads neither run it nor
+    /// panic polling it again
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn a_method_that_is_ready_at_once_never_reaches_the_runtime() {
+        const REQUESTS: usize = 16;
+        let panics = ready_only_panics();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name(READY_ONLY)
+            .build()
+            .unwrap();
+        let (sender, threads) = mpsc::channel();
+        let adapter = AsyncAdapter::with_runtime(ThreadMover(sender), runtime.handle().clone());
+        let (se, mut kernel) = event_loop_with(adapter);
+        for _ in 0..REQUESTS {
+            dispatch(&se, getattr_request(INodeNo::ROOT));
+            assert_eq!(reply(&mut kernel), (libc::ENOENT, vec![]));
+        }
+        // The runtime's one thread takes the tasks spawned from outside it in order, so this
+        // one runs after any that the requests handed to it
+        runtime.block_on(async { tokio::spawn(async {}).await.unwrap() });
+        let ran_on: Vec<_> = threads.try_iter().collect();
+        assert_eq!(ran_on, vec![thread::current().id(); REQUESTS]);
+        assert_eq!(
+            panics.load(Ordering::SeqCst),
+            0,
+            "a runtime thread panicked"
+        );
+    }
+
+    /// Answers a `getattr` of the root with whether it ran in a task, and of any other inode
+    /// with the id of its task
+    #[cfg(feature = "tokio")]
+    struct TaskTeller;
+
+    #[cfg(feature = "tokio")]
+    impl AsyncFilesystem for TaskTeller {
+        async fn getattr(
+            &self,
+            _: &RequestContext,
+            ino: INodeNo,
+            _: Option<FileHandle>,
+        ) -> Result<AttrResponse> {
+            if ino == INodeNo::ROOT {
+                return match tokio::task::try_id() {
+                    Some(_) => Err(Errno::EEXIST),
+                    None => Err(Errno::ENOENT),
+                };
+            }
+            let _ = tokio::task::id();
+            Err(Errno::ENOENT)
+        }
+    }
+
+    /// With tokio, a method before its first wait is in no task, as the docs of
+    /// `AsyncAdapter` say: `try_id` finds none, and `id` panics, which answers `EIO`
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn a_method_is_in_no_task_before_it_waits() {
+        let (se, mut kernel) = event_loop(TaskTeller);
+        dispatch(&se, getattr_request(INodeNo::ROOT));
+        assert_eq!(reply(&mut kernel), (libc::ENOENT, vec![]));
+        dispatch(&se, getattr_request(INodeNo(2)));
+        assert_eq!(reply(&mut kernel), (libc::EIO, vec![]));
+    }
+
+    /// Panics in its `getattr` of the root
+    #[cfg(feature = "tokio")]
+    struct Panicker;
+
+    #[cfg(feature = "tokio")]
+    impl AsyncFilesystem for Panicker {
+        async fn getattr(
+            &self,
+            _: &RequestContext,
+            ino: INodeNo,
+            _: Option<FileHandle>,
+        ) -> Result<AttrResponse> {
+            assert_ne!(ino, INodeNo::ROOT, "a getattr of the root panics");
+            Err(Errno::ENOENT)
+        }
+    }
+
+    /// With tokio, a method that panics is answered with `EIO`, as is a task of the runtime
+    /// that panics, and the session goes on
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn a_method_that_panics_is_answered_eio() {
+        let (se, mut kernel) = event_loop(Panicker);
+        dispatch(&se, getattr_request(INodeNo::ROOT));
+        assert_eq!(reply(&mut kernel), (libc::EIO, vec![]));
+        dispatch(&se, getattr_request(INodeNo(2)));
+        assert_eq!(reply(&mut kernel), (libc::ENOENT, vec![]));
     }
 
     /// Sends on the thread that runs each of its `init`, its `getattr` and its `destroy`

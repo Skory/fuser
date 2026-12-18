@@ -20,8 +20,9 @@ vm/vm.sh /work/vm/guest/probe.sh   # one command in a guest, as root
 | `vm.sh` | boots a guest and runs one command in it as root |
 | `build.sh` | builds the guest's binaries in the image, as the calling user, into `target/vm` |
 | `host-load.sh` | samples host load once a second while a guest runs, for `transport-bench --host-load` |
-| `guest/test.sh` | `make vm_test`: smoke, lib tests, `fuser-tests linux-io-uring` and `simple`, `zc.sh` (7.3+), pjdfstest over io_uring, `dmesg` check |
+| `guest/test.sh` | `make vm_test`: smoke, lib tests (and the library's with tokio), `fuser-tests linux-io-uring` and `simple`, `zc.sh` (7.3+), pjdfstest over io_uring, `dmesg` check |
 | `guest/zc.sh`, `guest/zc_check.py` | zero-copy reads through `zc_passthrough`: every reader's bytes against the backing files, fio crc32c random reads, as root (ZeroCopy over 1, 2 and 4 rings, `read_from` and `data()`) and as nobody (Bufpool); `ZC_RUNS` picks runs, `ZC_EXAMPLE=async_zc_passthrough` runs the same checks on the `AsyncFilesystem` example (`ReadResponse::from_file`, `ZeroCopyWriteData::write_to`) |
+| `guest/async_cost.sh` | one request through the async API against the sync one, like for like: `bench_fs`, `zc_passthrough` and `async_zc_passthrough` arms over one ext4 file (`BENCH_DISK`), each run's fio rate and latency and the server's context switches and CPU per request, `ARM@TAG` for a build of another commit, `PERF` for `perf stat` and `perf record` passes; `vm/results/e11/README.md` |
 | `guest/zc_negative.sh` | the negative control: fio and `zc_check.py` must fail on one corrupted backing byte |
 | `guest/zc_write_check.py` | writes through the mount (buffered, O_DIRECT aligned and skewed, mmap, unaligned overwrites, a hole) and checks the backing files and an uncached read back; `zc.sh` runs it |
 | `guest/xfstests.sh`, `guest/xfs_classify.py` | fuse-xfstests' generic quick group on `zc_passthrough` in one mode (`XFS_MODE=zc` or `pool`), with `xfstests.sh`'s exclusions; a pass/fail/notrun/excluded list per test in `/var/out/xfstests-$XFS_MODE.tsv`, and the mounts' io_uring modes and read/write counters from `/var/out/xfstests-$XFS_MODE-mounts.log` |

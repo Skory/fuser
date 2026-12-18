@@ -1,0 +1,36 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 49K of event 'cpu-clock'
+# Event count (approx.): 12258000000
+#
+# Overhead  Command        
+# ........  ...............
+#
+    79.24%  swapper        
+     5.38%  fio            
+     3.65%  tokio-rt-worker
+     3.34%  fuser-ring-0   
+     2.14%  iou-wrk-266    
+     1.84%  iou-wrk-269    
+     1.61%  fuser-ring-3   
+     1.26%  fuser-ring-1   
+     1.04%  iou-wrk-267    
+     0.21%  python3        
+     0.07%  awk            
+     0.06%  fuser-ring-2   
+     0.06%  iou-wrk-268    
+     0.03%  async_cost.sh  
+     0.03%  perf           
+     0.02%  cat            
+     0.02%  kworker/2:1-eve
+     0.01%  sleep          
+     0.00%  kworker/0:1H-kb
+     0.00%  rcu_preempt    
+
+
+#
+# (Tip: To separate samples by time use perf report --sort time,overhead,sym)
+#

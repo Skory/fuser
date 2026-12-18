@@ -1,0 +1,70 @@
+kernel=7.3.9-070309-generic cpus=4 possible=0-3
+enable_uring=Y io_uring_disabled=0
+uid=0 memlock=8192 mem=5028508 kB
+[2026-12-17T23:36:24Z DEBUG fuser::session] io_uring: mode ZeroCopy, Pool { nr_bufs: 8, registered: false, zero_copy: true }
+[2026-12-17T23:36:24Z DEBUG fuser::session] io_uring: mode ZeroCopy, Pool { nr_bufs: 8, registered: false, zero_copy: true }
+[2026-12-17T23:36:24Z DEBUG fuser::session] io_uring: mode ZeroCopy, Pool { nr_bufs: 8, registered: false, zero_copy: true }
+1	sync-dio	read:128k:1	8699	331905	14.9	1.0	1.0	11.0	0
+1	async-dio@base	read:128k:1	3124	119208	41.5	1.0	4.0	36.5	0
+1	async-dio	read:128k:1	5350	204127	24.2	1.0	1.0	17.3	0
+1	sync-dio	read:128k:4	19344	738081	26.7	1.0	1.0	18.9	0
+1	async-dio@base	read:128k:4	8107	309326	64.1	1.01	2.61	40.0	0
+1	async-dio	read:128k:4	14214	542313	36.3	1.0	1.0	25.5	0
+1	sync-dio	write:128k:1	2929	111718	39.5	1.0	4.0	31.2	0
+1	async-dio@base	write:128k:1	2216	84548	54.4	1.0	7.0	50.5	0
+1	async-dio	write:128k:1	3385	129136	34.4	1.0	4.0	27.7	0
+1	sync-dio	write:128k:4	7528	287244	68.0	1.0	3.77	58.9	0
+1	async-dio@base	write:128k:4	5291	201857	96.7	1.01	5.91	67.2	0
+1	async-dio	write:128k:4	7397	282218	69.2	1.0	3.87	61.1	0
+2	async-dio@base	read:128k:1	2720	103765	47.7	1.0	4.0	41.8	0
+2	async-dio	read:128k:1	7719	294521	16.8	1.0	1.0	12.2	0
+2	sync-dio	read:128k:1	7308	278825	17.7	1.0	1.0	12.7	0
+2	async-dio@base	read:128k:4	8412	320974	61.8	1.01	2.59	38.4	0
+2	async-dio	read:128k:4	16767	639727	30.8	1.0	1.0	21.8	0
+2	sync-dio	read:128k:4	16559	631793	31.2	1.0	1.0	21.7	0
+2	async-dio@base	write:128k:1	2265	86405	53.1	1.0	7.0	49.5	0
+2	async-dio	write:128k:1	3514	134060	33.2	1.0	4.0	27.0	0
+2	sync-dio	write:128k:1	3597	137235	32.3	1.0	4.0	26.0	0
+2	async-dio@base	write:128k:4	5676	216553	90.1	1.01	5.92	62.4	0
+2	async-dio	write:128k:4	7100	270904	72.0	1.0	3.87	63.3	0
+2	sync-dio	write:128k:4	7493	285899	68.3	1.0	3.75	60.2	0
+3	async-dio	read:128k:1	7716	294385	16.8	1.0	1.0	12.2	0
+3	sync-dio	read:128k:1	8030	306302	16.1	1.0	1.0	11.6	0
+3	async-dio@base	read:128k:1	2872	109563	45.2	1.0	4.0	39.9	0
+3	async-dio	read:128k:4	16857	643311	30.6	1.0	1.0	21.6	0
+3	sync-dio	read:128k:4	17022	649484	30.3	1.0	1.0	21.2	0
+3	async-dio@base	read:128k:4	9189	350608	56.5	1.01	2.63	35.5	0
+3	async-dio	write:128k:1	3534	134828	33.0	1.0	4.0	26.7	0
+3	sync-dio	write:128k:1	3560	135832	32.5	1.0	4.0	26.2	0
+3	async-dio@base	write:128k:1	2268	86519	53.1	1.0	7.0	49.4	0
+3	async-dio	write:128k:4	7552	288143	67.8	1.0	3.84	59.7	0
+3	sync-dio	write:128k:4	6950	265178	73.6	1.0	3.72	64.1	0
+3	async-dio@base	write:128k:4	5927	226127	86.1	1.01	5.92	59.7	0
+4	sync-dio	read:128k:1	8074	308043	16.0	1.0	1.0	11.6	0
+4	async-dio@base	read:128k:1	2856	108959	45.4	1.0	4.0	40.0	0
+4	async-dio	read:128k:1	7574	288970	17.1	1.0	1.0	12.4	0
+4	sync-dio	read:128k:4	17055	650711	30.3	1.0	1.0	21.1	0
+4	async-dio@base	read:128k:4	9280	354058	56.0	1.01	2.58	35.0	0
+4	async-dio	read:128k:4	16522	630385	31.3	1.0	1.0	22.0	0
+4	sync-dio	write:128k:1	3560	135817	32.7	1.0	4.0	26.4	0
+4	async-dio@base	write:128k:1	2331	88957	51.6	1.0	7.0	48.1	0
+4	async-dio	write:128k:1	3519	134273	33.2	1.0	4.0	27.0	0
+4	sync-dio	write:128k:4	7658	292200	66.8	1.0	3.71	58.9	0
+4	async-dio@base	write:128k:4	5378	205180	95.1	1.01	5.9	66.0	0
+4	async-dio	write:128k:4	7580	289200	67.5	1.0	3.86	59.7	0
+5	async-dio@base	read:128k:1	2830	107978	45.8	1.0	4.0	40.3	0
+5	async-dio	read:128k:1	7692	293425	16.8	1.0	1.0	12.2	0
+5	sync-dio	read:128k:1	7971	304145	16.2	1.0	1.0	11.7	0
+5	async-dio@base	read:128k:4	9556	364596	54.4	1.01	2.6	34.1	0
+5	async-dio	read:128k:4	16908	645129	30.5	1.0	1.0	21.6	0
+5	sync-dio	read:128k:4	17361	662417	29.7	1.0	1.0	20.7	0
+5	async-dio@base	write:128k:1	2360	90027	51.1	1.0	7.0	47.5	0
+5	async-dio	write:128k:1	3540	135076	32.9	1.0	4.0	26.7	0
+5	sync-dio	write:128k:1	3594	137118	32.2	1.0	4.0	26.0	0
+5	async-dio@base	write:128k:4	5819	222036	87.9	1.01	5.91	60.7	0
+5	async-dio	write:128k:4	7061	269399	72.4	1.0	3.87	63.7	0
+5	sync-dio	write:128k:4	7526	287134	68.0	1.0	3.71	60.3	0
+zc_passthrough: 4861706 reads, 4861706 zero-copied; 0 writes, 2075375 zero-copied
+async_zc_passthrough: 2249035 reads; 0 writes, 1508209 zero-copied
+async_zc_passthrough: 4476293 reads; 0 writes, 2067237 zero-copied
+dmesg clean
