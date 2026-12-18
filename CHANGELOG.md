@@ -224,6 +224,9 @@ Bug fixes:
 * Android: `XattrFlags` and `FallocateFlags` have their named flags, as on Linux
 * A WRITE whose size disagrees with the data that follows it is refused as malformed instead of
   panicking
+* A mount through fusermount receives the `/dev/fuse` descriptor close-on-exec on Linux, Android
+  and the BSDs. A process that another thread of the program started while fusermount ran used
+  to inherit the device, and kept the connection open
 
 ## 0.20.0 - 2026-12-13
 
