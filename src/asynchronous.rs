@@ -107,6 +107,7 @@ use crate::PollNotifier;
 use crate::RenameFlags;
 use crate::ReplyAttr;
 use crate::ReplyBmap;
+use crate::ReplyCopy;
 use crate::ReplyCreate;
 use crate::ReplyData;
 use crate::ReplyDirectory;
@@ -2445,7 +2446,7 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
         offset_out: u64,
         len: u64,
         flags: CopyFileRangeFlags,
-        reply: ReplyWrite,
+        reply: ReplyCopy,
     ) {
         let (context, request) = self.interruptible(req);
         let inner = self.inner.clone();

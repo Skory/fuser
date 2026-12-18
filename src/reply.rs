@@ -1131,48 +1131,20 @@ impl ReplyOpen {
 #[derive(Debug)]
 pub struct ReplyWrite {
     reply: ReplyRaw,
-    count: WriteCount,
 }
 
 impl Reply for ReplyWrite {
     fn new(unique: ll::RequestId, sender: ReplySender) -> ReplyWrite {
         ReplyWrite {
             reply: Reply::new(unique, sender),
-            count: WriteCount::U32,
         }
     }
 }
 
 impl ReplyWrite {
-    /// This reply, for a request whose count goes back in `count`
-    pub(crate) fn with_count(mut self, count: WriteCount) -> Self {
-        self.count = count;
-        self
-    }
-
     /// Reply to a request with the number of bytes written
     pub fn written(self, size: u32) {
-        self.copied(u64::from(size));
-    }
-
-    /// Reply to a request with the number of bytes written or copied, which for
-    /// [`Filesystem::copy_file_range`](crate::Filesystem::copy_file_range) may be more than
-    /// fits in 32 bits.
-    ///
-    /// A request whose reply holds the count in 32 bits never asks for more than that, so a
-    /// larger count is a mistake of the filesystem: it is logged and answered with `EIO`
-    /// rather than cut short, as the kernel would answer a count larger than it asked for.
-    pub fn copied(self, count: u64) {
-        match self.count {
-            WriteCount::U64 => self.reply.send_ll(&ll::ResponseStruct::new_copy(count)),
-            WriteCount::U32 => match u32::try_from(count) {
-                Ok(count) => self.reply.send_ll(&ll::ResponseStruct::new_write(count)),
-                Err(_) => {
-                    error!("ReplyWrite: count {count} does not fit the 32-bit reply");
-                    self.reply.error(Errno::EIO);
-                }
-            },
-        }
+        self.reply.send_ll(&ll::ResponseStruct::new_write(size));
     }
 
     /// The reply's sender, taken out so that this reply sends nothing: the ring answers a
@@ -1811,6 +1783,55 @@ impl ReplyXattr {
     }
 }
 
+/// The reply to [`Filesystem::copy_file_range`](crate::Filesystem::copy_file_range): the
+/// number of bytes copied, as 64 bits, or an error.
+#[derive(Debug)]
+pub struct ReplyCopy {
+    reply: ReplyRaw,
+    count: WriteCount,
+}
+
+impl Reply for ReplyCopy {
+    fn new(unique: ll::RequestId, sender: ReplySender) -> ReplyCopy {
+        ReplyCopy {
+            reply: Reply::new(unique, sender),
+            count: WriteCount::U32,
+        }
+    }
+}
+
+impl ReplyCopy {
+    /// This reply, for a request whose count goes back in `count`
+    pub(crate) fn with_count(mut self, count: WriteCount) -> Self {
+        self.count = count;
+        self
+    }
+
+    /// Reply with the number of bytes copied.
+    ///
+    /// A kernel with FUSE 7.45 or later takes the count in 64 bits. An older kernel takes it
+    /// in 32 bits and never asks for more than that, so a larger count is a mistake of the
+    /// filesystem: it is logged and answered with `EIO` rather than cut short, as the kernel
+    /// would answer a count larger than it asked for.
+    pub fn copied(self, count: u64) {
+        match self.count {
+            WriteCount::U64 => self.reply.send_ll(&ll::ResponseStruct::new_copy(count)),
+            WriteCount::U32 => match u32::try_from(count) {
+                Ok(count) => self.reply.send_ll(&ll::ResponseStruct::new_write(count)),
+                Err(_) => {
+                    error!("ReplyCopy: count {count} does not fit the 32-bit reply");
+                    self.reply.error(Errno::EIO);
+                }
+            },
+        }
+    }
+
+    /// Reply to a request with the given error code
+    pub fn error(self, err: Errno) {
+        self.reply.error(err);
+    }
+}
+
 ///
 /// Lseek Reply
 ///
@@ -2168,30 +2189,23 @@ mod test {
         reply.written(0x1122);
     }
 
-    /// A reply whose count is 64 bits carries it whole, from either method
+    /// A reply whose count is 64 bits carries it whole
     #[test]
     fn reply_copied_64() {
-        let reply = |expected: Vec<u8>| -> ReplyWrite {
-            let sender = ReplySender::Assert(AssertSender { expected });
-            let reply: ReplyWrite = Reply::new(ll::RequestId(0xdeadbeef), sender);
-            reply.with_count(WriteCount::U64)
-        };
-        reply(vec![
-            0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
-            0x00, 0x00, 0x44, 0x33, 0x22, 0x11, 0x05, 0x00, 0x00, 0x00,
-        ])
-        .copied(0x5_1122_3344);
-        reply(vec![
-            0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
-            0x00, 0x00, 0x22, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        ])
-        .written(0x1122);
+        let sender = ReplySender::Assert(AssertSender {
+            expected: vec![
+                0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
+                0x00, 0x00, 0x44, 0x33, 0x22, 0x11, 0x05, 0x00, 0x00, 0x00,
+            ],
+        });
+        let reply: ReplyCopy = Reply::new(ll::RequestId(0xdeadbeef), sender);
+        reply.with_count(WriteCount::U64).copied(0x5_1122_3344);
     }
 
     /// A count that a 32-bit reply cannot hold is answered with `EIO`, not cut short
     #[test]
     fn reply_copied_32() {
-        let reply = |expected: Vec<u8>| -> ReplyWrite {
+        let reply = |expected: Vec<u8>| -> ReplyCopy {
             let sender = ReplySender::Assert(AssertSender { expected });
             Reply::new(ll::RequestId(0xdeadbeef), sender)
         };
