@@ -50,6 +50,8 @@ fi
 # Zero-copy reads and writes need the same kernel
 if [ "$pools" = Bufpool ]; then
   step "zero-copy reads and writes (zc_passthrough)" 900 /work/vm/guest/zc.sh
+  step "zero-copy reads and writes (async_zc_passthrough)" 900 \
+    env ZC_EXAMPLE=async_zc_passthrough /work/vm/guest/zc.sh
 fi
 # One reply read from several files, in every mode the kernel has
 step "read_from_extents (extents)" 120 /work/vm/guest/extents.sh
