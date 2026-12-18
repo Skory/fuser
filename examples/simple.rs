@@ -51,6 +51,7 @@ use fuser::OpenFlags;
 use fuser::Owner;
 use fuser::RenameFlags;
 use fuser::ReplyAttr;
+use fuser::ReplyCopy;
 use fuser::ReplyCreate;
 use fuser::ReplyData;
 use fuser::ReplyDirectory;
@@ -2815,7 +2816,7 @@ fn reply_written(reply: ReplyWrite, result: Result<u32, Errno>) {
 }
 
 /// Replies to a `copy_file_range()` with the count, which may be more than 32 bits hold
-fn reply_copied(reply: ReplyWrite, result: Result<u64, Errno>) {
+fn reply_copied(reply: ReplyCopy, result: Result<u64, Errno>) {
     match result {
         Ok(copied) => reply.copied(copied),
         Err(error) => reply.error(error),
@@ -3214,7 +3215,7 @@ impl Filesystem for SyncSimpleFS {
         dest_offset: u64,
         size: u64,
         _flags: fuser::CopyFileRangeFlags,
-        reply: ReplyWrite,
+        reply: ReplyCopy,
     ) {
         reply_copied(
             reply,

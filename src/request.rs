@@ -30,6 +30,7 @@ use crate::ll::flags::init_flags::InitFlags;
 use crate::ll::fuse_abi::fuse_in_header;
 use crate::ll::request::RequestError;
 use crate::reply::Reply;
+use crate::reply::ReplyCopy;
 use crate::reply::ReplyDirectory;
 use crate::reply::ReplyDirectoryPlus;
 use crate::reply::ReplyRaw;
@@ -697,7 +698,7 @@ impl<'a> RequestWithSender<'a> {
                     o.offset,
                     x.len(),
                     x.flags(),
-                    self.reply::<ReplyWrite>().with_count(x.count()),
+                    self.reply::<ReplyCopy>().with_count(x.count()),
                 );
             }
             ll::Operation::SyncFs(_x) => {
