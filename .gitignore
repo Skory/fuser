@@ -5,3 +5,4 @@ logs/
 docker-cargo-caches/
 /vm/out/
 /vm/.cache/
+__pycache__/

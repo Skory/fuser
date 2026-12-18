@@ -15,7 +15,12 @@
 #   VM_CACHE  host directory caching the downloaded kernels (vm/.cache)
 #   VM_NAME   container name (fuser-vm-<pid>)
 #   HOST_LOAD host file to sample the host's load into while the guest runs (vm/host-load.sh)
+#   DISKS     disk images under the repository, space-separated, attached in order as virtio-blk
+#             disks /dev/vda, /dev/vdb, ... with the host page cache bypassed (cache=none), so
+#             a guest that drops its caches reads them from the host's device
 #   IMAGE     fuser-uring-vm
+# A prebuilt kernel's debs must match vm/kernels.sha256 (Ubuntu's published checksums); one
+# not listed there runs with a warning.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 kernel=${KERNEL:-v7.3.9}
@@ -39,11 +44,24 @@ if [ -n "${HOST_LOAD:-}" ]; then
   sampler=$!
 fi
 
+disks=
+for disk in ${DISKS:-}; do
+  [ -f "$root/$disk" ] || { echo "vm.sh: no disk image $disk under $root" >&2; exit 2; }
+  disks="$disks $disk"
+done
+
 rc=0
-docker run --rm --name "$name" -e CPUS="${CPUS:-4}" -e MEM="${MEM:-4G}" \
+docker run --rm --name "$name" -e CPUS="${CPUS:-4}" -e MEM="${MEM:-4G}" -e DISKS="$disks" \
   -e HOST_IDS="$(id -u):$(id -g)" --device /dev/kvm ${cpuset:+--cpuset-cpus "$cpuset"} \
   -v "$cache:/root/.cache/virtme-ng" -v "$root:/work" "${IMAGE:-fuser-uring-vm}" sh -c '
     kernel=$1; shift
+    # Everything the guest or the boot wrote as root goes back to the caller, also when the
+    # container is stopped: docker stop signals this shell, which runs vng in the background
+    # so the trap can run at once
+    give_back() {
+      chown -R "$HOST_IDS" /root/.cache/virtme-ng /work/vm/out 2>/dev/null || true
+    }
+    trap "give_back; [ -n \"\${vng:-}\" ] && kill \$vng 2>/dev/null; exit 143" TERM INT
     case $kernel in
       v*) # vng 1.35 looks for modules under lib/, the Ubuntu debs unpack them under usr/lib/
           d=/root/.cache/virtme-ng/$kernel/amd64
@@ -51,13 +69,28 @@ docker run --rm --name "$name" -e CPUS="${CPUS:-4}" -e MEM="${MEM:-4G}" \
             echo "downloading kernel $kernel" >&2
             vng -r "$kernel" -- true >/dev/null 2>&1 || true
           fi
-          [ -e "$d/lib" ] || ln -s usr/lib "$d/lib"
-          chown -R "$HOST_IDS" /root/.cache/virtme-ng ;;
+          sums=$(grep " $kernel/" /work/vm/kernels.sha256 || true)
+          if [ -z "$sums" ]; then
+            echo "vm.sh: kernel $kernel is not pinned in vm/kernels.sha256" >&2
+          elif ! (cd /root/.cache/virtme-ng && echo "$sums" | sha256sum -c --quiet); then
+            echo "vm.sh: kernel $kernel does not match vm/kernels.sha256" >&2
+            give_back; exit 3
+          fi
+          [ -e "$d/lib" ] || ln -s usr/lib "$d/lib" ;;
     esac
+    qemu=
+    for disk in $DISKS; do
+      n=$((${n:-0} + 1))
+      qemu="$qemu -drive file=/work/$disk,if=none,id=d$n,format=raw,cache=none,aio=native"
+      qemu="$qemu -device virtio-blk-pci,drive=d$n,serial=bench$n"
+    done
     vng -r "$kernel" --cpus "$CPUS" --memory "$MEM" --user root \
-      --rwdir=/var/out=/work/vm/out --append fuse.enable_uring=1 -- "$@"
+      --rwdir=/var/out=/work/vm/out --append fuse.enable_uring=1 \
+      ${qemu:+--qemu-opts "$qemu"} -- "$@" &
+    vng=$!
+    wait $vng
     rc=$?
-    chown -R "$HOST_IDS" /work/vm/out
+    give_back
     exit $rc
   ' sh "$kernel" "$@" || rc=$?
 

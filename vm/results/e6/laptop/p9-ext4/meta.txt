@@ -1,0 +1,11 @@
+run: p9-ext4
+date: 2026-12-17T12:42:22Z
+commit: ec09c3544e2ea807cf5d9601f6dff972a5f10ed3 (dirty)
+image: sha256:2c4f8137b85aea6772717e1f349f2394fc01d653db4ff8d37ad55aa1484981e7
+layers: sha256:58628677031469611169d826b0a63318985648605b9b9a0a852a4dd3ef4c8302
+kernel: v7.3.9 (2 debs pinned)
+host: Linux 7.2.15-1-omarchy, 16 CPUs, 12th Gen Intel(R) Core(TM) i7-1260P
+cpuset: 0-7, guest: 4 vCPUs, 5G
+backing: ext4 on vm/out/bench-disk.img (virtio-blk, cache=none)
+guest command: env BENCH_DISK=/dev/vda BENCH_FS=ext4 /work/vm/guest/bench.sh --n-threads 4 --max-write 1048576 --reps 5 --suite plan --transports uring-entry,uring,uring-zc --backing-direct --backing-cache cold --time-based 5 --workloads "read 1M direct x1,read 1M direct x4,read 128k direct x1,read 4k direct x1"
+exit: 0

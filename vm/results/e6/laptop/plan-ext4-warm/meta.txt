@@ -1,0 +1,10 @@
+run: plan-ext4-warm
+date: 2026-12-17T08:29:54Z
+commit: e150e36d5156873454891fafdb0ebb0d862faf68
+image: sha256:4e34e0106c0eae782cf85eccc67f09bea26a74be0aaa8d6256915baa8b4d33ad
+kernel: v7.3.9 (2 debs pinned)
+host: Linux 7.2.15-1-omarchy, 16 CPUs, 12th Gen Intel(R) Core(TM) i7-1260P
+cpuset: 0-7, guest: 4 vCPUs, 5G
+backing: ext4 on vm/out/bench-disk.img (virtio-blk, cache=none)
+guest command: env BENCH_DISK=/dev/vda BENCH_FS=ext4 /work/vm/guest/bench.sh --n-threads 4 --max-write 1048576 --reps 5 --suite plan --transports dev,uring-entry,uring,uring-reg,uring-zc,libfuse-bufpool --backing-cache warm
+exit: 0

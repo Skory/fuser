@@ -37,7 +37,7 @@ serde = { version = "1.0.229", features = ["std", "derive"], optional = true }
 smallvec = "1.16.6"
 tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "sync"], optional = true }
 zerocopy = { version = "0.8.64", features = ["derive"] }
-nix = { version = "0.32.0", features = ["fs", "user", "poll", "socket", "uio", "mount", "process", "ioctl"] }
+nix = { version = "0.32.0", features = ["fs", "user", "poll", "socket", "uio", "mount", "process", "ioctl", "zerocopy"] }
 
 # The io-uring crate does not compile on macOS, which builds with --all-features
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -95,6 +95,9 @@ name = "passthrough"
 [[example]]
 name = "zc_passthrough"
 required-features = ["io-uring"]
+
+[[example]]
+name = "extents"
 
 [[example]]
 name = "passthrough_fork"
