@@ -4,6 +4,8 @@
 //! writing the entry's buffers under the entry state machine, queueing the entry in
 //! `Live::pending` and waking the ring thread through an eventfd. Lock order is an entry's
 //! `state`, then `live`; neither is held while buffers are written or the io_uring is used.
+//! The ring thread also runs the futures of methods that waited (`uring::tasks`), which are
+//! woken the same way.
 //!
 //! On a zero-copy queue the kernel puts a reader's pages in the entry's slot of the ring's
 //! fixed-buffer table instead of lending a buffer. A reply then reaches them only through a
@@ -31,6 +33,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
 use std::thread::ThreadId;
+use std::time::Duration;
 
 use io_uring::IoUring;
 use io_uring::cqueue;
@@ -66,6 +69,7 @@ use crate::uring::mem::FLAGS_OFFSET;
 use crate::uring::mem::HEADER_SZ;
 use crate::uring::mem::PAYLOAD_SZ_OFFSET;
 use crate::uring::mem::RingMemory;
+use crate::uring::tasks;
 
 /// `user_data` of the eventfd poll. Entry `user_data` is `qid << 32 | idx`, so it never gets here.
 pub(crate) const WAKE: u64 = u64::MAX;
@@ -237,10 +241,10 @@ impl RingIo {
         self.io.submitter().unregister_buffers()
     }
 
-    /// Submits the queue and waits for one CQE; `timed` bounds the wait to 10 ms.
-    fn submit_and_wait(&mut self, timed: bool) -> io::Result<usize> {
-        if timed {
-            let ts = types::Timespec::new().nsec(10_000_000);
+    /// Submits the queue and waits for one CQE, for at most `timeout` when given (`ETIME`).
+    fn submit_and_wait(&mut self, timeout: Option<Duration>) -> io::Result<usize> {
+        if let Some(timeout) = timeout {
+            let ts = types::Timespec::from(timeout);
             let args = types::SubmitArgs::new().timespec(&ts);
             self.io.submitter().submit_with_args(1, &args)
         } else {
@@ -281,6 +285,9 @@ pub(crate) struct Ring {
     ring_thread: OnceLock<ThreadId>,
     wake: EventFd,
     live: Mutex<Live>,
+    /// Ids of the ring thread's tasks that were woken since it last polled them
+    /// (`uring::tasks`). Pushed by any thread; taken by the ring thread at the top of a pass
+    woken: Mutex<Vec<u64>>,
     entries: Box<[RingEntry]>,
     /// Set by the ring thread before its first REGISTER.
     payloads: OnceLock<Payloads>,
@@ -289,6 +296,9 @@ pub(crate) struct Ring {
     pools_registered: AtomicBool,
     /// The ring's buffer table has an empty zero-copy slot per entry after the pools' slots.
     zero_copy_slots: AtomicBool,
+    /// How long the ring waits idle before it releases its payload buffers' pages
+    /// (`Config::io_uring_idle_release`); unset, it never does.
+    idle_release: OnceLock<Duration>,
     /// Set by the ring thread before its first REGISTER when its queues are zero-copy.
     zero_copy: OnceLock<ZeroCopyRing>,
     /// Queues this ring serves; slots `[0, queues)` of its buffer table are the pools'.
@@ -1532,6 +1542,7 @@ impl Ring {
             device,
             ring_thread: OnceLock::new(),
             wake,
+            woken: Mutex::default(),
             live: Mutex::new(Live {
                 in_kernel: 0,
                 outstanding: 0,
@@ -1546,6 +1557,7 @@ impl Ring {
             payloads: OnceLock::new(),
             pools_registered: AtomicBool::new(false),
             zero_copy_slots: AtomicBool::new(false),
+            idle_release: OnceLock::new(),
             zero_copy: OnceLock::new(),
             queues: qids.len(),
             mem: ManuallyDrop::new(mem),
@@ -1915,9 +1927,6 @@ impl Ring {
         debug!("io_uring: ring {} serving", self.index);
         let outcome = self.serve(&mut io, &mut *handler);
         let mut live = self.live.lock();
-        if outcome.is_err() {
-            live.exited = true;
-        }
         debug!(
             "io_uring: ring {} exited, in_kernel={} outstanding={}",
             self.index, live.in_kernel, live.outstanding
@@ -2480,6 +2489,79 @@ impl Ring {
         }
     }
 
+    /// Queues task `id` for the ring thread to poll. Only the wake that finds the list empty
+    /// writes the eventfd: a later one finds the list as an earlier foreign wake left it, whose
+    /// write is still to be drained, or as the ring thread filled it, which checks the list
+    /// before it waits.
+    pub(super) fn wake_task(&self, id: u64) {
+        let first = {
+            let mut woken = self.woken.lock();
+            woken.push(id);
+            woken.len() == 1
+        };
+        if first && self.ring_thread.get() != Some(&thread::current().id()) {
+            #[cfg(test)]
+            self.hooks
+                .task_wake_writes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Err(err) = self.wake.write(1) {
+                error!("io_uring: eventfd write failed: {err}");
+            }
+        }
+    }
+
+    /// The ids queued by `wake_task` since the last call
+    pub(super) fn take_woken(&self) -> Vec<u64> {
+        std::mem::take(&mut *self.woken.lock())
+    }
+
+    /// Releases the payload buffers' pages once the ring has waited `after` with nothing to
+    /// do; set before the ring serves.
+    pub(crate) fn release_idle_after(&self, after: Duration) {
+        let _ = self.idle_release.set(after);
+    }
+
+    /// The idle time after which `serve` releases the payload buffers' pages, `None` when
+    /// unset or the buffers are in the ring's buffer table: a registered buffer's pages are
+    /// pinned, and a release would only part the mapping from the pages the kernel writes.
+    fn idle_release(&self) -> Option<Duration> {
+        let registered = self.pools_registered.load(Ordering::Relaxed)
+            || self.zero_copy_slots.load(Ordering::Relaxed);
+        self.idle_release.get().copied().filter(|_| !registered)
+    }
+
+    /// Whether every entry waits in the kernel for a request: none is held by userspace, has
+    /// a reply or a fixed operation queued, or is in a fixed operation.
+    fn idle(&self) -> bool {
+        let live = self.live.lock();
+        live.outstanding == 0
+            && live.pending.is_empty()
+            && self
+                .entries
+                .iter()
+                .all(|e| matches!(*e.state.lock(), EntryState::InKernel { .. }))
+    }
+
+    /// Releases the payload buffers' pages after an idle wait of `serve` timed out, if the ring
+    /// is still idle; returns whether it released them.
+    fn release_if_idle(&self, io: &mut RingIo) -> bool {
+        // With DEFER_TASKRUN the kernel copies a request into a buffer only inside this
+        // thread's io_uring_enter, and posts its CQE there: an empty CQ now means no buffer
+        // holds an unread request until the next enter, and `idle` that userspace holds none.
+        // `idle` counts an entry whose COMMIT was pushed as in the kernel, but an enter can
+        // submit only part of the SQ (a request it cannot allocate) and return at once: an
+        // SQE still in the SQ is a reply in its buffer that the kernel has yet to read
+        if !(io.io.completion().is_empty() && io.io.submission().is_empty() && self.idle()) {
+            return false;
+        }
+        // SAFETY: as above, nothing reads or writes a payload buffer until this returns, and
+        // none holds a reply still to be sent (the SQ is empty); the pools are not registered (`idle_release` is unset for this ring otherwise)
+        if let Err(err) = unsafe { self.mem.release_payloads() } {
+            warn!("io_uring: ring {} madvise failed: {err}", self.index);
+        }
+        true
+    }
+
     /// Returns `Ok` on a clean drain with `live.exited` set, `Err` when the ring is unusable.
     ///
     /// The ring leaves once nothing is pending in the kernel and either the connection ended
@@ -2487,9 +2569,29 @@ impl Ring {
     /// anyway), or a fatal error was recorded and no fetched request is still held, since
     /// leaving earlier would drop the replies of those requests and hang the applications
     /// behind them.
+    ///
+    /// The thread runs the ring's tasks meanwhile (`uring::tasks`), and evicts those left once
+    /// it leaves, after the ring has exited.
     fn serve(self: &Arc<Self>, io: &mut RingIo, handler: &mut dyn FetchHandler) -> io::Result<()> {
+        let _serving = tasks::Serving::new(self);
+        let outcome = self.serve_passes(io, handler);
+        if outcome.is_err() {
+            self.live.lock().exited = true;
+        }
+        outcome
+    }
+
+    fn serve_passes(
+        self: &Arc<Self>,
+        io: &mut RingIo,
+        handler: &mut dyn FetchHandler,
+    ) -> io::Result<()> {
         let (mut wake_retried, mut wake_dead) = (false, false);
+        let idle_release = self.idle_release();
+        // Whether the payloads were released since the last CQE
+        let mut released = false;
         loop {
+            tasks::run_woken(self);
             self.flush_pending(io)?;
             {
                 let mut live = self.live.lock();
@@ -2505,12 +2607,37 @@ impl Ring {
             self.hooks
                 .exit_checks
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // A task woken since `run_woken` is polled in the next pass, which must not wait
+            let woken = !self.woken.lock().is_empty();
             // Once the eventfd poll is dead foreign commits cannot wake this thread, so the
-            // wait is bounded and flush_pending runs on every pass
-            match io.submit_and_wait(wake_dead) {
+            // wait is bounded and flush_pending runs on every pass; the idle wait is then off
+            let idle_wait =
+                idle_release.filter(|_| !woken && !wake_dead && !released && self.idle());
+            let timeout = if wake_dead {
+                Some(Duration::from_millis(10))
+            } else {
+                idle_wait
+            };
+            let entered = if woken {
+                io.submit()
+            } else {
+                io.submit_and_wait(timeout)
+            };
+            match entered {
+                // An enter that submitted SQEs returns their count even when its wait then
+                // timed out, so an idle wait that ends with an empty CQ timed out too
+                Ok(_) if idle_wait.is_some() && io.io.completion().is_empty() => {
+                    released = self.release_if_idle(io);
+                    continue;
+                }
                 Ok(_) => {}
                 Err(e) if e.raw_os_error() == Some(libc::EINTR) => continue,
-                Err(e) if wake_dead && e.raw_os_error() == Some(libc::ETIME) => continue,
+                Err(e) if timeout.is_some() && e.raw_os_error() == Some(libc::ETIME) => {
+                    if idle_wait.is_some() {
+                        released = self.release_if_idle(io);
+                    }
+                    continue;
+                }
                 // The SQ was not consumed; reap what the CQ holds so it can be retried, and
                 // give the kernel a moment since the CQ is usually empty on EAGAIN
                 Err(e) if matches!(e.raw_os_error(), Some(libc::EBUSY | libc::EAGAIN)) => {
@@ -2524,6 +2651,7 @@ impl Ring {
                 .completion()
                 .map(|c| (c.user_data(), c.result(), c.flags()))
                 .collect();
+            released &= cqes.is_empty();
             for (ud, res, flags) in cqes {
                 if ud == WAKE {
                     let failed = if res < 0 {
@@ -2782,9 +2910,11 @@ impl Drop for Ring {
 #[cfg(test)]
 pub(crate) mod test {
     use std::fs::File;
+    use std::pin::Pin;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
     use std::sync::mpsc::Sender;
+    use std::task::Poll;
     use std::time::Duration;
     use std::time::Instant;
 
@@ -2861,6 +2991,8 @@ pub(crate) mod test {
         pub(super) events: Mutex<Vec<(u32, Event)>>,
         /// Every fixed-read SQE pushed, as bytes.
         pub(super) op_sqes: Mutex<Vec<[u8; 128]>>,
+        /// Eventfd writes of `wake_task`.
+        pub(crate) task_wake_writes: AtomicUsize,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3154,6 +3286,28 @@ pub(crate) mod test {
         }
     }
 
+    /// As `zero_copy_queue_commit`, for a READ of `op_in` whose reader's `len` bytes of pages
+    /// the kernel registered: the fetch is zero-copied
+    pub(crate) fn zero_copied_read_commit(unique: u64, op_in: &[u8], len: u32) -> RingCommit {
+        RingCommit {
+            payload: PayloadBuf::NONE,
+            zero_copy: Some(ZeroCopied::Read(ZeroCopyRead { len })),
+            ..zero_copy_queue_commit(unique, fuse_opcode::FUSE_READ as u32, op_in)
+        }
+    }
+
+    /// Where the fixed operation queued on `commit`'s entry goes: `"File"` for the
+    /// filesystem's file, `"Bounce"` for the ring's bounce file
+    pub(crate) fn queued_op_file(commit: &RingCommit) -> &'static str {
+        match &*commit.entry().state.lock() {
+            EntryState::Io { op, .. } => match op.file {
+                OpFile::File(_) => "File",
+                OpFile::Bounce => "Bounce",
+            },
+            _ => panic!("no fixed operation is queued"),
+        }
+    }
+
     /// The first `len` bytes of the reply payload committed for `commit`
     pub(crate) fn reply_payload(commit: &RingCommit, len: usize) -> Vec<u8> {
         assert_eq!(
@@ -3193,6 +3347,129 @@ pub(crate) mod test {
     fn header_struct(e: &RingEntry) -> abi::fuse_uring_req_header {
         // SAFETY: test-owned entry with no command pending; the header is aligned.
         unsafe { e.header.0.cast().read() }
+    }
+
+    /// A ring whose every entry waits in the kernel releases its payload buffers' pages once
+    /// it waited `release_idle_after` with no CQE, and keeps them when the option is unset or
+    /// the buffers are registered. Connection-ended CQEs on both entries, 600 ms on, end the
+    /// ring. The first wait also submits those SQEs, so the kernel reports the submission and
+    /// not its timeout: a release that waited for an ETIME would come only at 700 ms.
+    #[test]
+    fn an_idle_ring_releases_its_payloads_only_when_asked_and_unregistered() {
+        for (case, after, registered, released) in [
+            ("asked", Some(Duration::from_millis(350)), false, true),
+            ("unset", None, false, false),
+            ("registered", Some(Duration::from_millis(350)), true, false),
+        ] {
+            let Some(mut io) = try_ring_io(16, 32) else {
+                return;
+            };
+            io.enable().unwrap();
+            if !nop_results_supported(&mut io) {
+                return;
+            }
+            let ring = fake_ring(2, true);
+            for idx in 0..2 {
+                set_in_kernel(&ring, idx, 0);
+                // SAFETY: test-owned buffer of `buf_size` bytes, no command pending on it.
+                unsafe {
+                    ring.mem
+                        .payload(idx)
+                        .as_ptr()
+                        .write_bytes(0xcd, ring.buf_size())
+                };
+            }
+            if let Some(after) = after {
+                ring.release_idle_after(after);
+            }
+            ring.pools_registered.store(registered, Ordering::Relaxed);
+            // 600 ms on, both entries see the connection end: an expired timeout keeps its
+            // link, and its own CQE names no entry
+            let ts = types::Timespec::new().nsec(600_000_000);
+            let wait: squeue::Entry128 = opcode::Timeout::new(&ts)
+                .build()
+                .user_data(user_data(u16::MAX, 0))
+                .flags(squeue::Flags::IO_LINK)
+                .into();
+            io.push_or_submit(&wait).unwrap();
+            let mut abort = sqe_bytes(nop_with_result(user_data(0, 0), -libc::ECONNABORTED));
+            abort[1] |= squeue::Flags::IO_LINK.bits();
+            io.push_or_submit(&sqe_from_bytes(abort)).unwrap();
+            io.push_or_submit(&nop_with_result(user_data(1, 1), -libc::ECONNABORTED))
+                .unwrap();
+            let mut handler = |_: RingCommit, _: SplitRequest<'_>| panic!("nothing was fetched");
+            ring.ring_thread.set(thread::current().id()).ok();
+            ring.serve(&mut io, &mut handler).unwrap();
+            // SAFETY: the ring has exited; nothing else touches entry 1's buffer.
+            let byte = unsafe { ring.mem.payload(1).as_ptr().read() };
+            assert_eq!(byte == 0, released, "{case}: payload byte {byte:#x}");
+        }
+    }
+
+    /// A ring with an entry held by userspace is not idle: it does not release its payloads,
+    /// and the held entry's bytes stay
+    #[test]
+    fn an_idle_ring_keeps_its_payloads_while_an_entry_is_out() {
+        let Some(mut io) = try_ring_io(16, 32) else {
+            return;
+        };
+        io.enable().unwrap();
+        let ring = fake_ring(2, true);
+        ring.release_idle_after(Duration::from_millis(1));
+        set_in_kernel(&ring, 0, 0);
+        for idx in 0..2 {
+            // SAFETY: test-owned buffer of `buf_size` bytes, no command pending on it.
+            unsafe {
+                ring.mem
+                    .payload(idx)
+                    .as_ptr()
+                    .write_bytes(0xcd, ring.buf_size())
+            };
+        }
+        let _held = fake_dispatched(&ring, 1, 5);
+        assert!(
+            !ring.release_if_idle(&mut io),
+            "released with an entry Dispatched"
+        );
+        // SAFETY: nothing else touches entry 1's buffer.
+        let byte = unsafe { ring.mem.payload(1).as_ptr().read() };
+        assert_eq!(byte, 0xcd);
+    }
+
+    /// A commit pushed but not yet submitted (its entry already counts as in the kernel) names
+    /// a reply in its payload buffer that the kernel has yet to read. `io_uring_enter` returns
+    /// a short count at once, with an empty CQ, when it cannot allocate a request: a ring
+    /// with SQEs still in its SQ does not release its payloads
+    #[test]
+    fn an_idle_ring_keeps_its_payloads_while_sqes_wait_to_be_submitted() {
+        let Some(mut io) = try_ring_io(16, 32) else {
+            return;
+        };
+        io.enable().unwrap();
+        let ring = fake_ring(2, true);
+        ring.release_idle_after(Duration::from_millis(1));
+        for idx in 0..2 {
+            set_in_kernel(&ring, idx, 0);
+            // SAFETY: test-owned buffer of `buf_size` bytes, no command pending on it.
+            unsafe {
+                ring.mem
+                    .payload(idx)
+                    .as_ptr()
+                    .write_bytes(0xcd, ring.buf_size())
+            };
+        }
+        // Stands for entry 1's COMMIT_AND_FETCH, pushed by flush_one and not yet submitted
+        let nop: squeue::Entry128 = opcode::Nop::new().build().user_data(user_data(1, 1)).into();
+        // SAFETY: a Nop names no buffers.
+        unsafe { io.io.submission().push(&nop) }.unwrap();
+        assert!(io.io.completion().is_empty());
+        let released = ring.release_if_idle(&mut io);
+        // SAFETY: nothing else touches entry 1's buffer.
+        let byte = unsafe { ring.mem.payload(1).as_ptr().read() };
+        assert!(
+            !released && byte == 0xcd,
+            "released {released} with an unsubmitted SQE; reply byte now {byte:#x}"
+        );
     }
 
     /// A `Nop` whose CQE carries `res` (`IORING_NOP_INJECT_RESULT`, Linux 6.10+): `nop_flags`
@@ -7114,5 +7391,328 @@ pub(crate) mod test {
             format!("{:?}", EntryState::InKernel { last: 0 }),
             "InKernel { last: 0 }"
         );
+    }
+
+    /// A ring task of these tests: `future`, sent to `evicted`, if any, once evicted
+    struct TestTask {
+        future: Pin<Box<dyn Future<Output = ()> + Send>>,
+        evicted: Option<mpsc::Sender<Pin<Box<dyn Future<Output = ()> + Send>>>>,
+    }
+
+    impl Future for TestTask {
+        type Output = ();
+
+        fn poll(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<()> {
+            self.future.as_mut().poll(cx)
+        }
+    }
+
+    impl tasks::RingTask for TestTask {
+        fn evict(self: Pin<Box<Self>>) {
+            let this = *Pin::into_inner(self);
+            if let Some(evicted) = this.evicted {
+                evicted.send(this.future).unwrap();
+            }
+        }
+    }
+
+    /// What a test runs for one fetch, as a ring task given the fetch's commit
+    type Method = Box<dyn FnOnce(RingCommit) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
+
+    /// A fake ring served on its own thread, whose fetches a test makes up: for tests of what
+    /// runs on a ring thread
+    pub(crate) struct ServedFetches(Served);
+
+    impl ServedFetches {
+        /// A ring of `entries` entries whose fetches go to `handler`. `None` where io_uring, or
+        /// `IORING_NOP_INJECT_RESULT` that the fetches are made up with, is missing
+        pub(crate) fn start(entries: u16, handler: Box<dyn FetchHandler>) -> Option<Self> {
+            let mut probe = try_ring_io(8, 16)?;
+            probe.enable().unwrap();
+            if !nop_results_supported(&mut probe) {
+                return None;
+            }
+            let io = try_ring_io(16, 32)?;
+            let ring = fake_ring(entries, true);
+            Some(Self(Served::start_with(io, ring, true, handler)))
+        }
+
+        /// Entry `idx` fetches request `unique`, as the kernel would fill it in
+        pub(crate) fn fetch(&self, idx: usize, unique: u64, opcode: fuse_opcode, op_in: &[u8]) {
+            let ring = &self.0.ring;
+            let e = &ring.entries[idx];
+            fake_fetch(e, unique, opcode, op_in, &[]);
+            set_in_kernel(ring, idx, 0);
+            let fetched = nop_with_result(user_data(e.qid, e.idx), 0);
+            ring.hooks.inject.lock().push(fetched);
+            self.0.wake();
+        }
+
+        /// The next reply that the ring pushes: its entry and its error, `None` if none comes
+        /// within `within`
+        pub(crate) fn replied(&self, within: Duration) -> Option<(u32, i32)> {
+            let idx = self.0.flushed.recv_timeout(within).ok()?;
+            let header = header_bytes(&self.0.ring.entries[idx as usize]);
+            Some((idx, u32_at(&header, 4) as i32))
+        }
+
+        pub(crate) fn ring_thread(&self) -> ThreadId {
+            *self.0.ring.ring_thread.get().unwrap()
+        }
+
+        /// Eventfd writes that wakes of the ring's tasks have made
+        pub(crate) fn task_wake_writes(&self) -> usize {
+            self.0.ring.hooks.task_wake_writes.load(Ordering::SeqCst)
+        }
+
+        /// Ends the ring as a session that ends does, also while requests are unanswered
+        pub(crate) fn finish(self) {
+            self.0.ring.shutdown();
+            let (outcome, _io) = self.0.finish();
+            outcome.unwrap();
+        }
+    }
+
+    /// Serves a fake ring whose handler runs the next of `methods` as a ring task for each
+    /// fetch, evicted to `evicted`
+    fn task_ring(
+        entries: u16,
+        methods: Vec<Method>,
+        evicted: Option<mpsc::Sender<Pin<Box<dyn Future<Output = ()> + Send>>>>,
+    ) -> Option<ServedFetches> {
+        let mut methods = methods.into_iter();
+        let handler = move |commit: RingCommit, _: SplitRequest<'_>| {
+            let method = methods.next().expect("a method for each fetch");
+            // As a reply object does, which the method answers through
+            commit.reply_created();
+            let task = TestTask {
+                future: method(commit),
+                evicted: evicted.clone(),
+            };
+            assert!(
+                tasks::spawn(Box::pin(task)).is_ok(),
+                "a handler runs on a ring thread"
+            );
+        };
+        ServedFetches::start(entries, Box::new(handler))
+    }
+
+    fn reply_ok(commit: &RingCommit) {
+        let header = ok_header(commit.commit_id);
+        commit.commit(&[IoSlice::new(header.as_bytes())]).unwrap();
+    }
+
+    /// A future that each poll counts and keeps the waker of, ready once `done`
+    #[derive(Clone, Default)]
+    struct Parked {
+        polls: Arc<AtomicUsize>,
+        waker: Arc<Mutex<Option<std::task::Waker>>>,
+        done: Arc<AtomicBool>,
+    }
+
+    impl Parked {
+        fn wait(&self) -> impl Future<Output = ()> + Send + 'static {
+            let parked = self.clone();
+            std::future::poll_fn(move |cx| {
+                parked.polls.fetch_add(1, Ordering::SeqCst);
+                *parked.waker.lock() = Some(cx.waker().clone());
+                if parked.done.load(Ordering::SeqCst) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+        }
+
+        fn wake(&self) {
+            self.waker.lock().as_ref().unwrap().wake_by_ref();
+        }
+
+        fn polled(&self, n: usize) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while self.polls.load(Ordering::SeqCst) < n {
+                assert!(Instant::now() < deadline, "never polled {n} times");
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    /// A task woken from another thread is polled again on its ring thread, which the wake
+    /// reaches through the eventfd, written once
+    #[test]
+    fn a_task_woken_from_another_thread_goes_on_on_its_ring_thread() {
+        let parked = Parked::default();
+        let (ran_on, went_on) = mpsc::channel();
+        let wait = parked.wait();
+        let methods: Vec<Method> = vec![Box::new(move |commit| {
+            Box::pin(async move {
+                wait.await;
+                ran_on.send(thread::current().id()).unwrap();
+                reply_ok(&commit);
+            })
+        })];
+        let Some(served) = task_ring(1, methods, None) else {
+            return;
+        };
+        served.fetch(0, 11, fuse_opcode::FUSE_GETATTR, &[0; 16]);
+        parked.polled(1);
+        assert_eq!(served.replied(Duration::from_millis(50)), None, "it waits");
+
+        parked.done.store(true, Ordering::SeqCst);
+        let parked_ = parked.clone();
+        thread::spawn(move || parked_.wake()).join().unwrap();
+        assert_eq!(served.replied(Duration::from_secs(5)), Some((0, 0)));
+        assert_eq!(went_on.try_recv(), Ok(served.ring_thread()));
+        assert_eq!(served.task_wake_writes(), 1);
+        // A wake after the task ended finds nothing to poll
+        parked.wake();
+        served.finish();
+        assert_eq!(parked.polls.load(Ordering::SeqCst), 2);
+    }
+
+    /// A task that wakes itself while polled is polled again in the ring's next pass, which
+    /// does not wait for a CQE, and no eventfd write is made for it
+    #[test]
+    fn a_task_woken_on_its_ring_thread_goes_on_without_the_eventfd() {
+        let methods: Vec<Method> = vec![Box::new(|commit| {
+            Box::pin(async move {
+                let mut yielded = false;
+                std::future::poll_fn(|cx| {
+                    if yielded {
+                        return Poll::Ready(());
+                    }
+                    yielded = true;
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                })
+                .await;
+                reply_ok(&commit);
+            })
+        })];
+        let Some(served) = task_ring(1, methods, None) else {
+            return;
+        };
+        served.fetch(0, 12, fuse_opcode::FUSE_GETATTR, &[0; 16]);
+        assert_eq!(served.replied(Duration::from_secs(5)), Some((0, 0)));
+        assert_eq!(served.task_wake_writes(), 0);
+        served.finish();
+    }
+
+    /// Wakes from other threads while the ring thread is busy: the first writes the eventfd and
+    /// the rest do not, and a task woken twice before it is polled is polled once
+    #[test]
+    fn wakes_that_find_tasks_queued_write_no_eventfd_and_poll_once() {
+        let [busy, twice, once] = [(); 3].map(|()| Parked::default());
+        let (inside, is_inside) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let busy_wait = busy.wait();
+        let methods: Vec<Method> = vec![
+            Box::new(move |_commit| {
+                Box::pin(async move {
+                    busy_wait.await;
+                    // Its second poll holds the ring thread until the test lets it go
+                    std::future::poll_fn(move |_| {
+                        inside.send(()).unwrap();
+                        released.recv().unwrap();
+                        Poll::Ready(())
+                    })
+                    .await;
+                    std::future::pending::<()>().await;
+                })
+            }),
+            Box::new({
+                let wait = twice.wait();
+                move |_commit| Box::pin(wait)
+            }),
+            Box::new({
+                let wait = once.wait();
+                move |_commit| Box::pin(wait)
+            }),
+        ];
+        let Some(served) = task_ring(3, methods, None) else {
+            return;
+        };
+        for (idx, parked) in [&busy, &twice, &once].into_iter().enumerate() {
+            served.fetch(idx, 20 + idx as u64, fuse_opcode::FUSE_GETATTR, &[0; 16]);
+            parked.polled(1);
+        }
+        busy.done.store(true, Ordering::SeqCst);
+        busy.wake();
+        is_inside.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(served.task_wake_writes(), 1);
+
+        twice.wake();
+        twice.wake();
+        once.wake();
+        release.send(()).unwrap();
+        twice.polled(2);
+        once.polled(2);
+        assert_eq!(
+            served.task_wake_writes(),
+            2,
+            "one write for the three wakes"
+        );
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            twice.polls.load(Ordering::SeqCst),
+            2,
+            "woken twice, polled once"
+        );
+        served.finish();
+    }
+
+    /// The tasks that a ring thread still has when it stops serving are evicted, not dropped
+    #[test]
+    fn tasks_left_when_the_ring_stops_are_evicted() {
+        let parked = Parked::default();
+        let wait = parked.wait();
+        let methods: Vec<Method> = vec![Box::new(move |_commit| Box::pin(wait))];
+        let (evicted, was_evicted) = mpsc::channel();
+        let Some(served) = task_ring(1, methods, Some(evicted)) else {
+            return;
+        };
+        served.fetch(0, 30, fuse_opcode::FUSE_GETATTR, &[0; 16]);
+        parked.polled(1);
+        served.finish();
+        let mut task = was_evicted.try_recv().expect("evicted");
+        // It goes on wherever it is polled next
+        parked.done.store(true, Ordering::SeqCst);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert_eq!(task.as_mut().poll(&mut cx), Poll::Ready(()));
+    }
+
+    /// A task that panics is dropped, and the ring thread goes on with the others
+    #[test]
+    fn a_task_that_panics_is_dropped_and_its_ring_goes_on() {
+        struct Dropped(mpsc::Sender<()>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        let (dropped, was_dropped) = mpsc::channel();
+        let parked = Parked::default();
+        let wait = parked.wait();
+        let methods: Vec<Method> = vec![
+            Box::new(move |_commit| {
+                Box::pin(async move {
+                    let _dropped = Dropped(dropped);
+                    wait.await;
+                    panic!("a ring task panics");
+                })
+            }),
+            Box::new(|commit| Box::pin(async move { reply_ok(&commit) })),
+        ];
+        let Some(served) = task_ring(2, methods, None) else {
+            return;
+        };
+        served.fetch(0, 40, fuse_opcode::FUSE_GETATTR, &[0; 16]);
+        parked.polled(1);
+        parked.done.store(true, Ordering::SeqCst);
+        parked.wake();
+        was_dropped.recv_timeout(Duration::from_secs(5)).unwrap();
+        served.fetch(1, 41, fuse_opcode::FUSE_GETATTR, &[0; 16]);
+        assert_eq!(served.replied(Duration::from_secs(5)), Some((1, 0)));
+        served.finish();
     }
 }

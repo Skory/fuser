@@ -112,6 +112,25 @@ impl RingMemory {
         self.len
     }
 
+    /// Gives the pages of every payload buffer back (`MADV_DONTNEED`): a buffer reads as
+    /// zeros afterwards, and is faulted in again when next written.
+    ///
+    /// # Safety
+    ///
+    /// Until this returns, nothing may read or write a payload buffer, the kernel included,
+    /// and no byte in one may still be wanted. No payload buffer may be registered as an
+    /// io_uring fixed buffer: its pinned pages would stay with the kernel, which would go on
+    /// writing them while the mapping reads fresh ones.
+    pub(crate) unsafe fn release_payloads(&self) -> io::Result<()> {
+        // SAFETY: [payloads, len) is the payload area of the mapping made in `new`; the
+        // caller guarantees that no one uses it meanwhile.
+        unsafe {
+            let area = self.base.add(self.payloads).cast();
+            nix::sys::mman::madvise(area, self.len - self.payloads, MmapAdvise::MADV_DONTNEED)?;
+        }
+        Ok(())
+    }
+
     /// Entry `e`'s header.
     pub(crate) fn header(&self, e: usize) -> NonNull<u8> {
         assert!(e < self.entries, "entry {e} of {}", self.entries);
@@ -262,6 +281,34 @@ pub(crate) mod test {
             assert_eq!(own - block, e % depth * buf, "entry {e}");
             assert!(own + buf <= mem.header(0).as_ptr() as usize + mem.len());
         }
+    }
+
+    /// Released payloads read as zeros and take writes again; the headers keep their bytes
+    #[test]
+    fn released_payloads_read_as_zeros_and_headers_stay() {
+        let mem = RingMemory::new(1, 2, 4096).unwrap();
+        let fill = |ptr: NonNull<u8>, len: usize, byte: u8| {
+            // SAFETY: `ptr` is a header or a payload of `mem`, at least `len` bytes, and this
+            // test is its only user.
+            unsafe { ptr.as_ptr().write_bytes(byte, len) }
+        };
+        let read = |ptr: NonNull<u8>, len: usize| -> Vec<u8> {
+            // SAFETY: as in `fill`.
+            unsafe { std::slice::from_raw_parts(ptr.as_ptr(), len) }.to_vec()
+        };
+        for e in 0..2 {
+            fill(mem.header(e), HEADER_SZ, 0xab);
+            fill(mem.payload(e), mem.buf_size(), 0xcd);
+        }
+
+        // SAFETY: nothing else uses the mapping, and nothing is registered with a kernel.
+        unsafe { mem.release_payloads() }.unwrap();
+        for e in 0..2 {
+            assert!(read(mem.payload(e), mem.buf_size()).iter().all(|&b| b == 0));
+            assert!(read(mem.header(e), HEADER_SZ).iter().all(|&b| b == 0xab));
+        }
+        fill(mem.payload(1), 16, 0x11);
+        assert_eq!(read(mem.payload(1), 16), [0x11; 16]);
     }
 
     #[test]

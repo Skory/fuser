@@ -43,7 +43,9 @@
 //!
 //! How the adapter runs the methods depends on the `tokio` feature of fuser.
 //!
-//! With the feature, each method runs as a task of a tokio runtime.
+//! With the feature, each method runs as a task of a tokio runtime, which it starts on the
+//! session thread that read its request and leaves at its first `.await` that is not ready.
+//! `Resume::RingThread` keeps a method that came over io_uring on its ring's thread instead.
 //!
 //! Without the feature, fuser does not depend on tokio, and each method runs on the session
 //! thread that read its request.
@@ -128,6 +130,7 @@ use crate::TimeOrNow;
 use crate::Whence;
 use crate::WriteFlags;
 use crate::XattrFlags;
+use crate::ZeroCopyWrite;
 use crate::channel::ChannelSender;
 use crate::ll::ResponseData;
 use crate::ll::reply;
@@ -187,6 +190,8 @@ pub struct RequestContext {
     interrupt: Arc<Interrupt>,
     /// The device of the session, in the methods that may register a backing file with it
     channel: Option<ChannelSender>,
+    /// The request is a zero-copied read
+    zero_copy: bool,
 }
 
 impl RequestContext {
@@ -198,6 +203,7 @@ impl RequestContext {
             request_id,
             interrupt: Arc::default(),
             channel: None,
+            zero_copy: false,
         }
     }
 
@@ -221,6 +227,41 @@ impl RequestContext {
     /// The unique ID of the request
     pub fn request_id(&self) -> RequestId {
         self.request_id
+    }
+
+    /// Whether the request is a [read](AsyncFilesystem::read) that is zero-copied: the
+    /// reader's pages wait in the session's ring ([`Config::io_uring_zero_copy`], a file
+    /// opened with `FOPEN_IO_URING_ZERO_COPY`). [`ReadResponse::from_file`] then reads the file
+    /// straight into them, while [`ReadResponse::new`] copies its bytes in through a bounce
+    /// file, which is slower than a read that is not zero-copied. Elsewhere both copy the
+    /// bytes into the reply, as on `/dev/fuse` and on rings without zero-copy queues. False
+    /// for every other request, as for a read that is not zero-copied.
+    ///
+    /// A filesystem that holds some files' bytes in memory, such as in a cache of its own,
+    /// can answer from memory where the bytes are copied anyway and from the file where
+    /// they need not be:
+    ///
+    /// ```
+    /// # use std::fs::File;
+    /// # use std::sync::Arc;
+    /// # use fuser::asynchronous::{ReadResponse, RequestContext};
+    /// fn respond(
+    ///     context: &RequestContext,
+    ///     cached: Option<Arc<[u8]>>,
+    ///     file: Arc<File>,
+    ///     offset: u64,
+    ///     size: u32,
+    /// ) -> ReadResponse {
+    ///     match cached {
+    ///         Some(bytes) if !context.is_zero_copy() => ReadResponse::new(bytes),
+    ///         _ => ReadResponse::from_file(file, offset, size),
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// [`Config::io_uring_zero_copy`]: crate::Config
+    pub fn is_zero_copy(&self) -> bool {
+        self.zero_copy
     }
 
     /// Register an open file with the kernel as a backing file, so that a file of this
@@ -571,7 +612,19 @@ impl OpenResponse {
 
 /// Response from [`AsyncFilesystem::read`]
 pub struct ReadResponse {
-    data: Box<dyn AsRef<[u8]> + Send>,
+    source: ReadSource,
+}
+
+/// Where the bytes of a [`ReadResponse`] are
+enum ReadSource {
+    /// In memory
+    Bytes(Box<dyn AsRef<[u8]> + Send>),
+    /// `len` bytes of `file` from `offset`, which the reply reads
+    File {
+        file: Box<dyn AsFd + Send>,
+        offset: u64,
+        len: u32,
+    },
 }
 
 impl ReadResponse {
@@ -586,21 +639,66 @@ impl ReadResponse {
     /// from the start of `data`.
     pub fn new(data: impl AsRef<[u8]> + Send + 'static) -> Self {
         Self {
-            data: Box::new(data),
+            source: ReadSource::Bytes(Box::new(data)),
         }
     }
 
-    fn data(&self) -> &[u8] {
-        // Of what is in the box, not of the box
-        (*self.data).as_ref()
+    /// The bytes are up to `len` of `file` from `offset`, fewer only where the file ends;
+    /// the read fails with the error of a read of `file` that returned nothing. They are
+    /// read when the kernel is answered, as [`ReplyData::read_from`] reads them, and never
+    /// pass through the filesystem's memory.
+    ///
+    /// On a zero-copied read ([`Config::io_uring_zero_copy`](crate::Config), a file opened
+    /// with `FOPEN_IO_URING_ZERO_COPY`) the session's ring reads `file` straight into the
+    /// reader's pages, and answers once that read is done. Elsewhere `file` is read with
+    /// `pread(2)` into the reply, on the thread that answers, so the bytes are the same on
+    /// every transport. Answering with [`new`](Self::new) on a zero-copied read copies the
+    /// bytes through a bounce file instead, which is slower than a read that is not
+    /// zero-copied.
+    ///
+    /// `file` is kept open until the bytes are read, which is why it is taken by value: an
+    /// `Arc<File>` or an `OwnedFd` will do. `len` may be more than the read asked for, such
+    /// as the length of the file, and is cut to the read's size. An `offset + len` beyond
+    /// `i64::MAX` is answered `EINVAL`.
+    pub fn from_file(file: impl AsFd + Send + 'static, offset: u64, len: u32) -> Self {
+        Self {
+            source: ReadSource::File {
+                file: Box::new(file),
+                offset,
+                len,
+            },
+        }
+    }
+
+    /// Answers a read of `size` bytes with this response
+    fn reply(self, reply: ReplyData, size: u32) {
+        match self.source {
+            ReadSource::Bytes(data) => {
+                // Of what is in the box, not of the box
+                let data = (*data).as_ref();
+                // The kernel refuses a reply that holds more than it asked for
+                reply.data(&data[..data.len().min(size as usize)]);
+            }
+            ReadSource::File { file, offset, len } => {
+                reply.read_from(file, offset, len.min(size));
+            }
+        }
     }
 }
 
 impl fmt::Debug for ReadResponse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ReadResponse")
-            .field("len", &self.data().len())
-            .finish()
+        match &self.source {
+            ReadSource::Bytes(data) => f
+                .debug_struct("ReadResponse")
+                .field("len", &(**data).as_ref().len())
+                .finish(),
+            ReadSource::File { offset, len, .. } => f
+                .debug_struct("ReadResponse")
+                .field("offset", offset)
+                .field("len", len)
+                .finish_non_exhaustive(),
+        }
     }
 }
 
@@ -642,6 +740,100 @@ impl fmt::Debug for WriteData {
         f.debug_struct("WriteData")
             .field("len", &self.len())
             .finish()
+    }
+}
+
+/// The data of a zero-copied write, as [`AsyncFilesystem::write_zero_copy`] is given it: the
+/// writer's pages, which the kernel put in the session's io_uring.
+///
+/// The bytes cannot be read here, only moved. [`write_to`](Self::write_to) has the ring write
+/// them to a file with no copy in userspace, and [`copy_to_write`](Self::copy_to_write) copies
+/// them into memory for [`AsyncFilesystem::write`]. Either one makes the response that
+/// `write_zero_copy` returns, and the kernel is answered with how many bytes were written
+/// once they have been. Dropping the data, as returning an error does, answers the write
+/// without writing it.
+#[must_use = "a zero-copied write's data is written only by write_to or copy_to_write"]
+pub struct ZeroCopyWriteData {
+    data: ZeroCopyWrite,
+}
+
+impl ZeroCopyWriteData {
+    /// Bytes to write.
+    pub fn len(&self) -> u32 {
+        self.data.len()
+    }
+
+    /// Whether there are no bytes to write.
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
+    /// The response that writes the bytes to `file` at `offset`, as
+    /// [`ZeroCopyWrite::write_to`] does: the ring writes them with
+    /// `IORING_OP_WRITE_FIXED`, and the kernel is answered with the count once it has,
+    /// fewer if the file stopped taking them, or with the error of a write that moved
+    /// nothing. `file` is kept open until then, so pass an `Arc<File>` or an `OwnedFd`. An
+    /// `offset + len` beyond `i64::MAX` is answered `EINVAL`.
+    pub fn write_to(self, file: impl AsFd + Send + 'static, offset: u64) -> ZeroCopyWriteResponse {
+        ZeroCopyWriteResponse(ZeroCopyWritten::To {
+            data: self.data,
+            file: Box::new(file),
+            offset,
+        })
+    }
+
+    /// The response that copies the bytes into memory and has [`AsyncFilesystem::write`]
+    /// write them, as if the write had not been zero-copied. It copies once more than a
+    /// write that is not zero-copied, so it is slower than not asking for zero-copied
+    /// writes. It is what the default [`AsyncFilesystem::write_zero_copy`] responds.
+    pub fn copy_to_write(self) -> ZeroCopyWriteResponse {
+        ZeroCopyWriteResponse(ZeroCopyWritten::Copied(self.data))
+    }
+}
+
+impl fmt::Debug for ZeroCopyWriteData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ZeroCopyWriteData")
+            .field("len", &self.len())
+            .finish()
+    }
+}
+
+/// Response from [`AsyncFilesystem::write_zero_copy`], made by
+/// [`ZeroCopyWriteData::write_to`] or [`ZeroCopyWriteData::copy_to_write`].
+#[derive(Debug)]
+pub struct ZeroCopyWriteResponse(ZeroCopyWritten);
+
+/// What a [`ZeroCopyWriteResponse`] does with the data
+enum ZeroCopyWritten {
+    To {
+        data: ZeroCopyWrite,
+        file: Box<dyn AsFd + Send>,
+        offset: u64,
+    },
+    Copied(ZeroCopyWrite),
+}
+
+impl fmt::Debug for ZeroCopyWritten {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::To { data, offset, .. } => f
+                .debug_struct("To")
+                .field("len", &data.len())
+                .field("offset", offset)
+                .finish_non_exhaustive(),
+            Self::Copied(data) => f.debug_tuple("Copied").field(&data.len()).finish(),
+        }
+    }
+}
+
+impl ZeroCopyWriteResponse {
+    /// Answers the write that `reply` is for with this response
+    fn reply(self, reply: ReplyWrite) {
+        match self.0 {
+            ZeroCopyWritten::To { data, file, offset } => data.write_to(file, offset, reply),
+            ZeroCopyWritten::Copied(data) => data.copy_to_write(reply),
+        }
     }
 }
 
@@ -900,26 +1092,75 @@ fn reply_xattr(reply: ReplyXattr, size: u32, data: &[u8]) {
 #[cfg(feature = "tokio")]
 mod executor {
     use std::io;
+    use std::panic::AssertUnwindSafe;
+    use std::panic::catch_unwind;
     use std::panic::resume_unwind;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    use std::task::Context;
+    use std::task::Poll;
+    use std::task::Waker;
     use std::thread;
 
     use tokio::runtime::Handle;
     use tokio::runtime::Runtime;
     use tokio::sync::RwLock;
+    use tokio::sync::oneshot;
 
+    use super::Resume;
     use crate::Errno;
 
     #[derive(Debug)]
     pub(super) struct Executor {
         /// The runtime that the methods run on
         runtime: Handle,
+        /// Where a method that waits goes on
+        resume: Resume,
         /// The runtime that `new()` started, which is shut down with the executor. `None`
         /// for one that was given its runtime, which is the caller's to shut down
         owned_runtime: Option<Runtime>,
         /// Held for reading by each task that runs a method, and for writing by `finish`,
         /// which waits for them all that way
         running: Arc<RwLock<()>>,
+        /// Whether the runtime still runs
+        watch: Watch,
+    }
+
+    /// Tells whether a runtime still runs, which tokio has no call for: a task of the runtime
+    /// holds an [`Alive`] until the watch is dropped, and a runtime that shuts down drops its
+    /// tasks
+    #[derive(Debug)]
+    struct Watch {
+        alive: Arc<AtomicBool>,
+        /// Ends the task once dropped
+        _stop: oneshot::Sender<()>,
+    }
+
+    impl Watch {
+        fn new(runtime: &Handle) -> Self {
+            let alive = Arc::new(AtomicBool::new(true));
+            let (stop, stopped) = oneshot::channel();
+            let held = Alive(alive.clone());
+            runtime.spawn(async move {
+                let _held = held;
+                let _ = stopped.await;
+            });
+            Self { alive, _stop: stop }
+        }
+
+        fn alive(&self) -> bool {
+            self.alive.load(Ordering::Acquire)
+        }
+    }
+
+    /// Clears its flag when dropped
+    struct Alive(Arc<AtomicBool>);
+
+    impl Drop for Alive {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
     }
 
     impl Executor {
@@ -936,7 +1177,9 @@ mod executor {
                 .build()
                 .unwrap();
             Self {
+                watch: Watch::new(runtime.handle()),
                 runtime: runtime.handle().clone(),
+                resume: Resume::default(),
                 owned_runtime: Some(runtime),
                 running: Arc::default(),
             }
@@ -945,22 +1188,59 @@ mod executor {
         /// On `runtime`, which is the caller's
         pub(super) fn on(runtime: Handle) -> Self {
             Self {
+                watch: Watch::new(&runtime),
                 runtime,
+                resume: Resume::default(),
                 owned_runtime: None,
                 running: Arc::default(),
             }
         }
 
-        /// Runs `method` in a task that `finish` waits for
+        pub(super) fn resume_on(&mut self, resume: Resume) {
+            self.resume = resume;
+        }
+
+        /// Runs `method` in a task that `finish` waits for. The task is polled once on this
+        /// thread, in the runtime's context, and is handed on only if it waits: a method with
+        /// nothing to wait for answers without a wake of a runtime thread and of the ring
+        /// thread after it. A task that waits goes to the runtime, or with
+        /// `Resume::RingThread` to this thread's ring, if it is a ring thread. A runtime that
+        /// has shut down runs nothing, as `Handle::spawn` would not
         pub(super) fn spawn(&self, method: impl Future<Output = ()> + Send + 'static) {
             // Taken before the handler returns: `finish` follows the handlers, but not the
             // tasks they start. Never refused, as only `finish` holds it for writing, and no
             // handler runs once that is called
             let running = self.running.clone().try_read_owned();
-            self.runtime.spawn(async move {
+            let mut task = Box::pin(async move {
                 let _running = running;
                 method.await;
             });
+            if self.watch.alive() {
+                let _in_runtime = self.runtime.enter();
+                // The runtime polls the task again as soon as it is spawned, with a waker of
+                // its own, so no wake meant for this poll is lost
+                let mut cx = Context::from_waker(Waker::noop());
+                match catch_unwind(AssertUnwindSafe(|| task.as_mut().poll(&mut cx))) {
+                    Ok(Poll::Pending) => {}
+                    Ok(Poll::Ready(())) => return,
+                    // As a task that panics in the runtime: dropped, so its reply is EIO
+                    Err(_) => return,
+                }
+                // The ring polls the task again in its next pass, with a waker of its own
+                #[cfg(all(feature = "io-uring", target_os = "linux"))]
+                if self.resume == Resume::RingThread {
+                    let on_ring = OnRing {
+                        runtime: self.runtime.clone(),
+                        alive: self.watch.alive.clone(),
+                        task,
+                    };
+                    if let Err(on_ring) = crate::uring::tasks::spawn(Box::pin(on_ring)) {
+                        on_ring.evict();
+                    }
+                    return;
+                }
+            }
+            self.runtime.spawn(task);
         }
 
         /// Runs `future` in the runtime and waits for it. Where this thread is in a runtime
@@ -981,12 +1261,47 @@ mod executor {
             })
         }
 
-        /// Runs `last` once every task that `spawn` started has completed, and waits for it
+        /// Runs `last` once every task that `spawn` started has completed, and waits for it.
+        /// On a ring thread, as when the kernel's `FUSE_DESTROY` came over a ring, the ring's
+        /// tasks go to the runtime first, as this thread no longer polls them while it waits
         pub(super) fn finish(&self, last: impl Future<Output = ()> + Send) -> io::Result<()> {
+            #[cfg(all(feature = "io-uring", target_os = "linux"))]
+            crate::uring::tasks::evict_all();
             self.block_on(async {
                 let _no_task = self.running.write().await;
                 last.await;
             })
+        }
+    }
+
+    /// A method that waited, which a ring thread polls in the runtime's context
+    #[cfg(all(feature = "io-uring", target_os = "linux"))]
+    struct OnRing<F> {
+        runtime: Handle,
+        /// The runtime's [`Watch`]
+        alive: Arc<AtomicBool>,
+        task: std::pin::Pin<Box<F>>,
+    }
+
+    #[cfg(all(feature = "io-uring", target_os = "linux"))]
+    impl<F: Future<Output = ()> + Send> Future for OnRing<F> {
+        type Output = ();
+
+        fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            // As a runtime that shuts down drops its tasks: dropped, so its reply is EIO
+            if !self.alive.load(Ordering::Acquire) {
+                return Poll::Ready(());
+            }
+            let _in_runtime = self.runtime.enter();
+            self.task.as_mut().poll(cx)
+        }
+    }
+
+    #[cfg(all(feature = "io-uring", target_os = "linux"))]
+    impl<F: Future<Output = ()> + Send + 'static> crate::uring::tasks::RingTask for OnRing<F> {
+        fn evict(self: std::pin::Pin<Box<Self>>) {
+            let Self { runtime, task, .. } = *std::pin::Pin::into_inner(self);
+            runtime.spawn(task);
         }
     }
 
@@ -1094,6 +1409,20 @@ mod executor {
 
 use executor::Executor;
 
+/// Where a method of an [`AsyncFilesystem`] goes on once it has waited, with the `tokio`
+/// feature: see [`AsyncAdapter::resume_on`]
+#[cfg(feature = "tokio")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Resume {
+    /// On a thread of the runtime, as a task of it
+    #[default]
+    Runtime,
+    /// On the ring thread that read its request, for a session over io_uring. A method whose
+    /// request came over `/dev/fuse` goes on on the runtime
+    RingThread,
+}
+
 /// Serves an [`AsyncFilesystem`] as a [`Filesystem`], which is what a session is given.
 ///
 /// How it runs the methods of the filesystem depends on whether fuser is built with its
@@ -1125,6 +1454,27 @@ use executor::Executor;
 /// Each method runs as a task of a tokio runtime. A method that waits holds up no other
 /// request, however many threads the session has. When the session ends, the methods that
 /// still run are dropped: see [`AsyncFilesystem::destroy`].
+///
+/// A method starts on the session thread that read its request, in the runtime's context,
+/// and moves to the runtime's threads at the first `.await` that is not ready. A method that
+/// has nothing to wait for is thus answered without waking a thread of the runtime, and the
+/// session's thread after it.
+///
+/// What a method does before it first waits runs on the session's thread, as the methods of
+/// a [`Filesystem`] do:
+///
+/// - Blocking there holds the session's thread, and the requests behind it on that thread
+///   wait. Work that takes long belongs after an `.await`, such as of `spawn_blocking`.
+/// - A method that blocks there until another request is answered deadlocks if that request
+///   is behind it on the same thread. Wait for it with an `.await` instead.
+/// - It runs in the runtime's context but not in a task: timers, sockets and `tokio::spawn`
+///   work, but `tokio::task::id()` panics, which answers the request with `EIO`, and
+///   `tokio::task::try_id()` returns `None`. They work after the first `.await` that is not
+///   ready.
+///
+/// `resume_on(Resume::RingThread)`, which only exists with the feature, keeps a method whose
+/// request came over io_uring on its ring's thread once it waits, too: it goes on there when
+/// woken, without a wake of a runtime thread and then of the ring's thread.
 ///
 /// [`new()`](Self::new) starts a runtime for the filesystem alone. Use it in a program that
 /// has no other async code.
@@ -1178,6 +1528,34 @@ impl<T: AsyncFilesystem> AsyncAdapter<T> {
     #[cfg(feature = "tokio")]
     pub fn with_runtime(inner: T, runtime: Handle) -> Self {
         Self::on(inner, Executor::on(runtime))
+    }
+
+    /// Sets where a method goes on once it has waited, which is [`Resume::Runtime`] unless
+    /// this says otherwise. Only with the `tokio` feature of fuser.
+    ///
+    /// With [`Resume::RingThread`], a method whose request came over a ring of a session over
+    /// io_uring ([`Config::io_uring`](crate::Config::io_uring)) runs on that ring's thread
+    /// from start to end. When it is woken, the ring's thread polls it again, and no thread of
+    /// the runtime does. A method that waits for a timer, a channel or a blocking task thus
+    /// answers with one wake of the ring's thread, where it takes a wake of a runtime thread
+    /// and then one of the ring's thread on the runtime.
+    ///
+    /// It runs in the runtime's context throughout, so timers, sockets, `spawn` and
+    /// `spawn_blocking` work, and the runtime's threads drive its timers and sockets. It is
+    /// never in a task of the runtime: `tokio::task::id()` panics, which answers the request
+    /// with `EIO`, `try_id()` returns `None`, and `block_in_place` panics.
+    ///
+    /// All of the method's work is done on the ring's thread, which reads the ring's next
+    /// requests only in between. Work that takes long holds up every request of that ring:
+    /// move it off the ring's thread with `spawn_blocking` or `spawn`, and await that.
+    ///
+    /// Once the ring's thread stops serving, as when the session ends, the methods that still
+    /// wait on it go on as tasks of the runtime. A method that panics is answered with `EIO`.
+    #[cfg(feature = "tokio")]
+    #[must_use]
+    pub fn resume_on(mut self, resume: Resume) -> Self {
+        self.executor.resume_on(resume);
+        self
     }
 
     fn on(inner: T, executor: Executor) -> Self {
@@ -1583,16 +1961,13 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
         lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        let (context, request) = self.interruptible(req);
+        let (mut context, request) = self.interruptible(req);
+        context.zero_copy = reply.is_zero_copy();
         let inner = self.inner.clone();
         self.spawn(async move {
             let read = inner.read(&context, ino, fh, offset, size, flags, lock_owner);
             match request.run(read).await {
-                Ok(response) => {
-                    // The kernel refuses a reply that holds more than it asked for
-                    let data = response.data();
-                    reply.data(&data[..data.len().min(size as usize)]);
-                }
+                Ok(response) => response.reply(reply, size),
                 Err(e) => reply.error(e),
             }
         });
@@ -1627,6 +2002,44 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
             );
             match request.run(write).await {
                 Ok(written) => reply.written(written),
+                Err(e) => reply.error(e),
+            }
+        });
+    }
+
+    fn zero_copy_writes(&self) -> bool {
+        self.inner.zero_copy_writes()
+    }
+
+    fn write_zero_copy(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
+        data: ZeroCopyWrite,
+        write_flags: WriteFlags,
+        flags: OpenFlags,
+        lock_owner: Option<LockOwner>,
+        reply: ReplyWrite,
+    ) {
+        let (context, request) = self.interruptible(req);
+        let data = ZeroCopyWriteData { data };
+        let inner = self.inner.clone();
+        self.spawn(async move {
+            let write = inner.write_zero_copy(
+                &context,
+                ino,
+                fh,
+                offset,
+                data,
+                write_flags,
+                flags,
+                lock_owner,
+            );
+            // `run` gives up the request first: `copy_to_write` passes it on to `write` again
+            match request.run(write).await {
+                Ok(response) => response.reply(reply),
                 Err(e) => reply.error(e),
             }
         });
@@ -2593,7 +3006,9 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
 
     /// Read `size` bytes at `offset` of an open file. [`Filesystem::read`] says what a
     /// shorter read means. The response takes the bytes from wherever the filesystem has
-    /// them: see [`ReadResponse::new`].
+    /// them: from memory, see [`ReadResponse::new`], or from a file, see
+    /// [`ReadResponse::from_file`], which the session's io_uring reads straight into the
+    /// reader's pages when the read is zero-copied.
     ///
     /// A response may hold more than `size` bytes. Only the first `size` of them are sent
     /// to the kernel, which refuses a longer reply.
@@ -2649,6 +3064,42 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
             );
             Err(Errno::ENOSYS)
         }
+    }
+
+    /// Whether files open for writing keep `FOPEN_IO_URING_ZERO_COPY`, so that their writes
+    /// arrive zero-copied at [`write_zero_copy`](Self::write_zero_copy).
+    /// [`Filesystem::zero_copy_writes`] says when that pays, and what returning false costs
+    /// the reads of files open for writing.
+    ///
+    /// Return true only with a `write_zero_copy` that answers with
+    /// [`ZeroCopyWriteData::write_to`]. The default is false.
+    fn zero_copy_writes(&self) -> bool {
+        false
+    }
+
+    /// Write data that the kernel handed over zero-copied, as [`Filesystem::write_zero_copy`]
+    /// describes: `data` cannot be read, and the response says where it goes. The other
+    /// arguments are those of [`write`](Self::write).
+    ///
+    /// Respond with [`ZeroCopyWriteData::write_to`] to have the session's ring write the
+    /// bytes to a file with no copy in userspace: the kernel is answered with the count once
+    /// the bytes are written. Only files opened while
+    /// [`zero_copy_writes`](Self::zero_copy_writes) is true get zero-copied writes.
+    ///
+    /// The default responds with [`ZeroCopyWriteData::copy_to_write`], which copies the bytes
+    /// into memory and calls [`write`](Self::write) with them.
+    fn write_zero_copy(
+        &self,
+        _context: &RequestContext,
+        _ino: INodeNo,
+        _file_handle: FileHandle,
+        _offset: u64,
+        data: ZeroCopyWriteData,
+        _write_flags: WriteFlags,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
+    ) -> impl Future<Output = Result<ZeroCopyWriteResponse>> + Send {
+        async move { Ok(data.copy_to_write()) }
     }
 
     /// Flush an open file, which the kernel asks for at each `close(2)` of a descriptor of
@@ -5556,6 +6007,75 @@ mod tests {
         assert_eq!(read(11, 0), (0, vec![]));
     }
 
+    /// Its `read` answers from `CONTENT` in a file, offering more than was asked for
+    struct FromFile(Arc<File>);
+
+    impl AsyncFilesystem for FromFile {
+        async fn read(
+            &self,
+            context: &RequestContext,
+            _: INodeNo,
+            _: FileHandle,
+            offset: u64,
+            size: u32,
+            _: OpenFlags,
+            _: Option<LockOwner>,
+        ) -> Result<ReadResponse> {
+            assert!(!context.is_zero_copy(), "a read over /dev/fuse is copied");
+            Ok(ReadResponse::from_file(
+                Arc::clone(&self.0),
+                offset,
+                size.saturating_add(100),
+            ))
+        }
+    }
+
+    /// Over `/dev/fuse` a read, which is never zero-copied, answered from a file gets the
+    /// file's bytes from the offset, no more than were asked for, and `EINVAL` for a range no
+    /// file can have
+    #[test]
+    fn a_read_from_a_file_is_answered_with_its_bytes() {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(CONTENT).unwrap();
+        let (se, mut kernel) = event_loop(FromFile(Arc::new(file)));
+        let mut read = |offset, size| {
+            // fuse_read_in is a handle, an offset, a size and flags, then a lock owner and
+            // more flags
+            let read_in = [0, offset, pair(size, 0), 0, 0];
+            dispatch(&se, raw_request(fuse_opcode::FUSE_READ, 2, &read_in));
+            reply(&mut kernel)
+        };
+
+        assert_eq!(read(11, 4), (0, b"a fi".to_vec()));
+        assert_eq!(read(0, 4096), (0, CONTENT.to_vec()));
+        assert_eq!(read(11, 0), (0, vec![]));
+        assert_eq!(read(4096, 10), (0, vec![]));
+        assert_eq!(read(i64::MAX as u64, 10), (libc::EINVAL, vec![]));
+    }
+
+    /// A read of two pages or more answered from a file, which `ReplyData::read_from` splices
+    /// over `/dev/fuse`, gets the same bytes: whole, from an unaligned offset, and cut short
+    /// at the end of the file
+    #[test]
+    fn a_large_read_from_a_file_is_answered_with_its_bytes() {
+        let content: Vec<u8> = (0..3 * 4096 + 5).map(|i: u32| (i % 251) as u8).collect();
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&content).unwrap();
+        let (se, mut kernel) = event_loop(FromFile(Arc::new(file)));
+        let mut read = |offset: u64, size| {
+            let read_in = [0, offset, pair(size, 0), 0, 0];
+            dispatch(&se, raw_request(fuse_opcode::FUSE_READ, 2, &read_in));
+            reply(&mut kernel)
+        };
+
+        assert_eq!(read(0, 3 * 4096), (0, content[..3 * 4096].to_vec()));
+        assert_eq!(
+            read(1, 2 * 4096 + 3),
+            (0, content[1..2 * 4096 + 4].to_vec())
+        );
+        assert_eq!(read(4097, 3 * 4096), (0, content[4097..].to_vec()));
+    }
+
     /// A write, a flush and the two kinds of fsync reach their methods with what the kernel
     /// sent, and the kernel is answered with how much was written, that the rest was done,
     /// or why it was not
@@ -6967,6 +7487,184 @@ mod tests {
         dispatch(&se, getattr_request(INodeNo::ROOT));
         assert_eq!(reply(&mut kernel), (libc::EIO, vec![]));
         assert!(threads.try_recv().is_err());
+    }
+
+    /// Sends the thread that runs its `getattr`, and for any inode but the root, waits once
+    /// and sends the thread that it goes on on
+    #[cfg(feature = "tokio")]
+    struct ThreadMover(mpsc::Sender<thread::ThreadId>);
+
+    #[cfg(feature = "tokio")]
+    impl AsyncFilesystem for ThreadMover {
+        async fn getattr(
+            &self,
+            _: &RequestContext,
+            ino: INodeNo,
+            _: Option<FileHandle>,
+        ) -> Result<AttrResponse> {
+            self.0.send(thread::current().id()).unwrap();
+            if ino != INodeNo::ROOT {
+                tokio::task::yield_now().await;
+                self.0.send(thread::current().id()).unwrap();
+            }
+            Err(Errno::ENOENT)
+        }
+    }
+
+    /// With tokio, a method starts on the thread that passes its request on, and goes on on a
+    /// thread of the runtime once it waits: one with nothing to wait for has answered by the
+    /// time that thread goes on
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn a_method_runs_on_the_thread_that_asks_for_it_until_it_waits() {
+        let this_thread = Ok(thread::current().id());
+        let (sender, threads) = mpsc::channel();
+        let (se, mut kernel) = event_loop(ThreadMover(sender));
+
+        dispatch(&se, getattr_request(INodeNo::ROOT));
+        assert_eq!(threads.try_recv(), this_thread);
+        assert_eq!(reply(&mut kernel), (libc::ENOENT, vec![]));
+
+        dispatch(&se, getattr_request(INodeNo(2)));
+        assert_eq!(threads.try_recv(), this_thread);
+        assert_eq!(reply(&mut kernel), (libc::ENOENT, vec![]));
+        let went_on = threads.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_ne!(Ok(went_on), this_thread);
+    }
+
+    /// With `Resume::RingThread`, a method whose request came over `/dev/fuse` goes on on the
+    /// runtime once it waits, as no ring thread polls it
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn a_method_from_dev_fuse_goes_on_on_the_runtime_with_resume_ring_thread() {
+        let this_thread = Ok(thread::current().id());
+        let (sender, threads) = mpsc::channel();
+        let adapter = AsyncAdapter::new(ThreadMover(sender)).resume_on(Resume::RingThread);
+        let (se, mut kernel) = event_loop_with(adapter);
+        dispatch(&se, getattr_request(INodeNo(2)));
+        assert_eq!(threads.try_recv(), this_thread);
+        assert_eq!(reply(&mut kernel), (libc::ENOENT, vec![]));
+        let went_on = threads.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_ne!(Ok(went_on), this_thread);
+    }
+
+    /// The threads of the runtime of `a_method_that_is_ready_at_once_never_reaches_the_runtime`
+    #[cfg(feature = "tokio")]
+    const READY_ONLY: &str = "ready-only-runtime";
+
+    /// How many threads named `READY_ONLY` have panicked, as a panic hook counts them: tokio
+    /// catches the panic of a task, so only the hook sees it
+    #[cfg(feature = "tokio")]
+    fn ready_only_panics() -> &'static AtomicUsize {
+        static PANICS: AtomicUsize = AtomicUsize::new(0);
+        static HOOKED: OnceLock<()> = OnceLock::new();
+        HOOKED.get_or_init(|| {
+            let previous = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                if thread::current().name() == Some(READY_ONLY) {
+                    PANICS.fetch_add(1, Ordering::SeqCst);
+                }
+                previous(info);
+            }));
+        });
+        &PANICS
+    }
+
+    /// With tokio, a method with nothing to wait for runs once, on the thread that passes its
+    /// request on, and its task never reaches the runtime, whose threads neither run it nor
+    /// panic polling it again
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn a_method_that_is_ready_at_once_never_reaches_the_runtime() {
+        const REQUESTS: usize = 16;
+        let panics = ready_only_panics();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name(READY_ONLY)
+            .build()
+            .unwrap();
+        let (sender, threads) = mpsc::channel();
+        let adapter = AsyncAdapter::with_runtime(ThreadMover(sender), runtime.handle().clone());
+        let (se, mut kernel) = event_loop_with(adapter);
+        for _ in 0..REQUESTS {
+            dispatch(&se, getattr_request(INodeNo::ROOT));
+            assert_eq!(reply(&mut kernel), (libc::ENOENT, vec![]));
+        }
+        // The runtime's one thread takes the tasks spawned from outside it in order, so this
+        // one runs after any that the requests handed to it
+        runtime.block_on(async { tokio::spawn(async {}).await.unwrap() });
+        let ran_on: Vec<_> = threads.try_iter().collect();
+        assert_eq!(ran_on, vec![thread::current().id(); REQUESTS]);
+        assert_eq!(
+            panics.load(Ordering::SeqCst),
+            0,
+            "a runtime thread panicked"
+        );
+    }
+
+    /// Answers a `getattr` of the root with whether it ran in a task, and of any other inode
+    /// with the id of its task
+    #[cfg(feature = "tokio")]
+    struct TaskTeller;
+
+    #[cfg(feature = "tokio")]
+    impl AsyncFilesystem for TaskTeller {
+        async fn getattr(
+            &self,
+            _: &RequestContext,
+            ino: INodeNo,
+            _: Option<FileHandle>,
+        ) -> Result<AttrResponse> {
+            if ino == INodeNo::ROOT {
+                return match tokio::task::try_id() {
+                    Some(_) => Err(Errno::EEXIST),
+                    None => Err(Errno::ENOENT),
+                };
+            }
+            let _ = tokio::task::id();
+            Err(Errno::ENOENT)
+        }
+    }
+
+    /// With tokio, a method before its first wait is in no task, as the docs of
+    /// `AsyncAdapter` say: `try_id` finds none, and `id` panics, which answers `EIO`
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn a_method_is_in_no_task_before_it_waits() {
+        let (se, mut kernel) = event_loop(TaskTeller);
+        dispatch(&se, getattr_request(INodeNo::ROOT));
+        assert_eq!(reply(&mut kernel), (libc::ENOENT, vec![]));
+        dispatch(&se, getattr_request(INodeNo(2)));
+        assert_eq!(reply(&mut kernel), (libc::EIO, vec![]));
+    }
+
+    /// Panics in its `getattr` of the root
+    #[cfg(feature = "tokio")]
+    struct Panicker;
+
+    #[cfg(feature = "tokio")]
+    impl AsyncFilesystem for Panicker {
+        async fn getattr(
+            &self,
+            _: &RequestContext,
+            ino: INodeNo,
+            _: Option<FileHandle>,
+        ) -> Result<AttrResponse> {
+            assert_ne!(ino, INodeNo::ROOT, "a getattr of the root panics");
+            Err(Errno::ENOENT)
+        }
+    }
+
+    /// With tokio, a method that panics is answered with `EIO`, as is a task of the runtime
+    /// that panics, and the session goes on
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn a_method_that_panics_is_answered_eio() {
+        let (se, mut kernel) = event_loop(Panicker);
+        dispatch(&se, getattr_request(INodeNo::ROOT));
+        assert_eq!(reply(&mut kernel), (libc::EIO, vec![]));
+        dispatch(&se, getattr_request(INodeNo(2)));
+        assert_eq!(reply(&mut kernel), (libc::ENOENT, vec![]));
     }
 
     /// Sends on the thread that runs each of its `init`, its `getattr` and its `destroy`

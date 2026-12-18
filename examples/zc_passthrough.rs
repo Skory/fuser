@@ -125,6 +125,11 @@ mod linux {
         /// writeback of whole pages
         #[clap(long)]
         writeback: bool,
+        /// Open O_DIRECT files with `FOPEN_DIRECT_IO | FOPEN_PARALLEL_DIRECT_WRITES`, as
+        /// libfuse's passthrough_hp and bench_fs --cached do, so the kernel sends their reads
+        /// and writes as they come and runs concurrent direct writes to one file in parallel
+        #[clap(long)]
+        direct_io: bool,
         /// Largest request the kernel may send, in bytes
         #[clap(long)]
         max_write: Option<u32>,
@@ -171,6 +176,7 @@ mod linux {
         bounce_writes: bool,
         zero_copy_writes: bool,
         writeback: bool,
+        direct_io: bool,
         max_write: Option<u32>,
         hold: Option<Duration>,
         /// Reads and writes served, and how many arrived zero-copied; printed at unmount.
@@ -268,6 +274,7 @@ mod linux {
                 bounce_writes: args.bounce_writes,
                 zero_copy_writes: !args.no_zero_copy_writes,
                 writeback: args.writeback,
+                direct_io: args.direct_io,
                 max_write: args.max_write,
                 hold: args.hold_ms.map(Duration::from_millis),
                 reads: AtomicU64::new(0),
@@ -353,6 +360,17 @@ mod linux {
             match self.lookup_at(parent, name) {
                 Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
                 Err(e) => reply.error(e),
+            }
+        }
+
+        /// What an open with the kernel's `flags` is answered: zero-copy, kept only on
+        /// zero-copy queues (the session drops it everywhere else), and with `--direct-io`
+        /// direct I/O with parallel writes for an `O_DIRECT` open.
+        fn open_flags(&self, flags: i32) -> FopenFlags {
+            if self.direct_io && flags & libc::O_DIRECT != 0 {
+                ZERO_COPY | FopenFlags::FOPEN_DIRECT_IO | FopenFlags::FOPEN_PARALLEL_DIRECT_WRITES
+            } else {
+                ZERO_COPY
             }
         }
 
@@ -754,8 +772,7 @@ mod linux {
                 .map_err(errno)
             });
             match opened {
-                // Kept only on zero-copy queues; the session drops it everywhere else
-                Ok(file) => reply.opened(self.add_file(File::from(file)), ZERO_COPY),
+                Ok(file) => reply.opened(self.add_file(File::from(file)), self.open_flags(flags.0)),
                 Err(e) => reply.error(e),
             }
         }
@@ -790,7 +807,7 @@ mod linux {
             match created {
                 Ok((attr, file)) => {
                     let fh = self.add_file(File::from(file));
-                    reply.created(&TTL, &attr, Generation(0), fh, ZERO_COPY);
+                    reply.created(&TTL, &attr, Generation(0), fh, self.open_flags(flags));
                 }
                 Err(e) => reply.error(e),
             }
