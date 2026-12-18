@@ -1,0 +1,37 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 11K of event 'cpu-clock'
+# Event count (approx.): 2988000000
+#
+# Overhead  Command        
+# ........  ...............
+#
+    82.86%  swapper        
+     3.23%  fio            
+     2.89%  tokio-rt-worker
+     2.38%  iou-wrk-267    
+     2.20%  iou-wrk-264    
+     2.07%  fuser-ring-3   
+     1.98%  fuser-ring-0   
+     0.97%  python3        
+     0.38%  fuser-ring-1   
+     0.34%  iou-wrk-265    
+     0.18%  awk            
+     0.09%  async_cost.sh  
+     0.09%  kworker/2:1-eve
+     0.09%  sleep          
+     0.07%  cat            
+     0.05%  perf           
+     0.05%  perf-exec      
+     0.04%  fuser-ring-2   
+     0.03%  iou-wrk-266    
+     0.01%  ksoftirqd/3    
+     0.01%  rcu_preempt    
+
+
+#
+# (Tip: When collecting LBR backtraces use --stitch-lbr to handle more than 32 deep entries: perf record --call-graph lbr ; perf report --stitch-lbr)
+#

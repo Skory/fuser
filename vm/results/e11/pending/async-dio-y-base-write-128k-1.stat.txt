@@ -1,0 +1,17 @@
+# started on Thu Dec 17 23:57:53 2026
+
+
+ Performance counter stats for process id '257':
+
+            564793      context-switches                                                      
+             38115      cpu-migrations                                                        
+            177570      sched:sched_wakeup                                                    
+            322745      syscalls:sys_enter_futex                                              
+            242052      syscalls:sys_enter_io_uring_enter                                      
+             80685      syscalls:sys_enter_write                                              
+             80686      syscalls:sys_enter_read                                               
+                 0      syscalls:sys_enter_pread64                                            
+                 0      syscalls:sys_enter_epoll_wait                                         
+
+       5.004740839 seconds time elapsed
+
