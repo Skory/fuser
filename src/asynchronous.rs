@@ -4035,6 +4035,10 @@ mod tests {
         /// The thread whose requests for the root wait, where the filesystem is mounted:
         /// others fail
         caller: Arc<AtomicU32>,
+        /// The thread whose flushes wait, where the filesystem is mounted: others are answered
+        /// at once, such as that of a child that another test forks while the file is open,
+        /// which closes its copy as it execs
+        flusher: Arc<AtomicU32>,
     }
 
     impl Waiter {
@@ -4044,6 +4048,7 @@ mod tests {
                 events,
                 let_go: Arc::default(),
                 caller: Arc::default(),
+                flusher: Arc::default(),
             };
             (waiter, received)
         }
@@ -4098,11 +4103,14 @@ mod tests {
 
         async fn flush(
             &self,
-            _: &RequestContext,
+            context: &RequestContext,
             _: INodeNo,
             _: FileHandle,
             _: LockOwner,
         ) -> Result<()> {
+            if context.process_id() != self.flusher.load(Ordering::SeqCst) {
+                return Ok(());
+            }
             self.send(Event::Started);
             self.let_go.notified().await;
             Ok(())
@@ -8076,6 +8084,7 @@ mod tests {
 
         let (fs, events) = Waiter::new();
         let let_go = fs.let_go.clone();
+        let flusher = fs.flusher.clone();
         let tmp = ManuallyDrop::new(tempfile::tempdir().unwrap());
         let mountpoint = tmp.path().canonicalize().unwrap();
         // Two session threads: without tokio, the one that runs the method reads no interrupt
@@ -8092,6 +8101,7 @@ mod tests {
         let (opened, closer_tid) = mpsc::channel();
         let closer = std::thread::spawn(move || {
             unblock_sigusr1();
+            flusher.store(nix::unistd::gettid().as_raw() as u32, Ordering::SeqCst);
             let file = File::open(mountpoint.join("file")).unwrap();
             opened.send(nix::unistd::gettid().as_raw() as u32).unwrap();
             // SAFETY: the descriptor is the file's own, which gives it up
@@ -8109,7 +8119,14 @@ mod tests {
         // The release waits to be let go as well
         let releasing = events.recv_timeout(Duration::from_secs(10));
         let_go.notify_one();
-        drop(bg);
+        // Off this thread: the session ends once no method waits, so that one still waiting
+        // fails the test rather than hangs it
+        let (ended, session_ended) = mpsc::channel();
+        thread::spawn(move || {
+            drop(bg);
+            let _ = ended.send(());
+        });
+        let session_ended = session_ended.recv_timeout(Duration::from_secs(10));
         ManuallyDrop::into_inner(tmp);
 
         assert_eq!(flushing, Ok(Event::Started));
@@ -8117,5 +8134,6 @@ mod tests {
         assert_eq!(meanwhile, Err(mpsc::RecvTimeoutError::Timeout));
         assert_eq!(closed, 0, "close(2) failed: {error}");
         assert_eq!(releasing, Ok(Event::Started));
+        assert_eq!(session_ended, Ok(()), "a method still waits");
     }
 }
