@@ -1,0 +1,11 @@
+run: e6d-ext4-warm
+date: 2026-12-18T00:40:37Z
+commit: 63b4ee1714bb42c7c860b470d3f3856a72e6913d
+image: sha256:199ec9fd1f24c4c9d76ad726b70f5c28409c86de6ca9fa18b07c20b4fb20cb5c
+layers: sha256:f1e60ae1b5fc91a6c31da6aaa5adad755db540c102807e0df1b3fe942df5d41d
+kernel: v7.3.9 (2 debs pinned)
+host: Linux 7.0.0-1021-gcp, 48 CPUs, AMD EPYC 9B45
+cpuset: 14,38,12,36,22,46, guest: 4 vCPUs, 5G
+backing: ext4 on vm/out/bench-disk.img (virtio-blk, cache=none)
+guest command: env QUIET_OTHER=45 QUIET_MAX=15 BENCH_DISK=/dev/vda BENCH_FS=ext4 /work/vm/guest/bench.sh --n-threads 4 --max-write 1048576 --reps 5 --suite plan --transports uring,uring-zc,uring-zc-adaptive --backing-cache warm --workloads "read 1M direct x1,read 1M direct x4,randread,write 4k direct x1" --around /work/vm/guest/wait-quiet.sh
+exit: 0

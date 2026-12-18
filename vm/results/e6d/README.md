@@ -195,6 +195,35 @@ server registers, or by letting a handle opt out per request. The server cannot.
 | write 256k direct x1 (MB/s) | 5138 | 2446 | 3452 | 2457 | 1.43 (5/5, disjoint) | 1.48 (5/5, disjoint) | 0.68 (0/5, disjoint) |
 | write 1M direct x1 (MB/s) | 5592 | 5535 | 4881 | 4531 | 1.01 (4/5) | 0.88 (1/5) | 0.87 (0/5, disjoint) |
 
+## After merging E6c's fix round and master's read_from_extents
+
+`63b4ee1` merges uring/e6c-pool-gap 46a89c5 (verify-E6c's fixes and master 98511e2). There,
+`RingCommit::read_from` takes extents. The adaptive routes apply to a read's first extent;
+the extents after it read direct, and a pipe fill that comes back short ends the read, as a
+short extent does on every path. `vm_test` at 63b4ee1 passes on 7.3.9, all 17 steps
+(`vm-test-merged-739.log`), including the adaptive runs of `zc.sh` and a new `zc4-adaptive`
+in `extents.sh`, whose chunks on tmpfs put every first extent on the pipe. The rows the merge
+touches, 5 repetitions (`runs-merged/`), match the runs before it:
+
+### tmpfs
+
+| workload | io_uring | io_uring zc | io_uring zc adaptive | io_uring zc adaptive / io_uring zc | io_uring zc adaptive / io_uring | io_uring zc / io_uring |
+|---|---|---|---|---|---|---|
+| read 4k direct x1 (MB/s) | 644.9 | 52.9 | 553.5 | 10.65 (5/5, disjoint) | 0.88 (1/5) | 0.08 (0/5, disjoint) |
+| read 64k direct x1 (MB/s) | 4211 | 776.9 | 4383 | 5.52 (5/5, disjoint) | 1.04 (3/5) | 0.19 (0/5, disjoint) |
+| read 1M direct x1 (MB/s) | 5681 | 6032 | 9256 | 1.55 (5/5, disjoint) | 1.50 (5/5, disjoint) | 0.97 (1/5) |
+| write 4k direct x1 (MB/s) | 617.1 | 49.7 | 460.2 | 9.34 (5/5, disjoint) | 0.77 (0/5) | 0.08 (0/5, disjoint) |
+| write 256k direct x1 (MB/s) | 4881 | 2304 | 3149 | 1.37 (5/5, disjoint) | 0.71 (0/5, disjoint) | 0.48 (0/5, disjoint) |
+
+### ext4, warm
+
+| workload | io_uring | io_uring zc | io_uring zc adaptive | io_uring zc adaptive / io_uring zc | io_uring zc adaptive / io_uring | io_uring zc / io_uring |
+|---|---|---|---|---|---|---|
+| write 4k direct x1 (MB/s) | 486.3 | 46.9 | 393 | 8.51 (5/5, disjoint) | 0.82 (0/5, disjoint) | 0.10 (0/5, disjoint) |
+| read 1M direct x1 (MB/s) | 6468 | 1.096e+04 | 1.096e+04 | 1.01 (3/5) | 1.60 (5/5, disjoint) | 1.61 (5/5, disjoint) |
+| read 1M direct x4 (MB/s) | 1.627e+04 | 2.619e+04 | 2.753e+04 | 1.00 (2/5) | 1.74 (5/5, disjoint) | 1.57 (5/5, disjoint) |
+| randread 4k direct QD1 (ops/s) | 1.38e+05 | 1.276e+05 | 1.281e+05 | 1.00 (2/5) | 0.93 (0/5, disjoint) | 0.96 (0/5) |
+
 ## Tests
 
 - Unit tests: the policy's decisions, the learned crossover, the read verdicts and re-probes,
