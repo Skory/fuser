@@ -1,0 +1,11 @@
+run: decisive-ext4-warm
+date: 2026-12-17T22:12:17Z
+commit: 9430b2ae4baa7b9369c4810cda78fed205fe7ce7
+image: sha256:43bc5be0fb9cbc6a63a1a71cd9d368f8bf90d14e5f6c54af5c397f8298f0dd82
+layers: sha256:cbeb088ff19275e73cf0a0502f9d26911155007547ad7cc0a68abc7400e2c2fb
+kernel: v7.3.9 (2 debs pinned)
+host: Linux 7.0.0-1021-gcp, 8 CPUs, AMD EPYC 9B45
+cpuset: 2,3,6,7, guest: 4 vCPUs, 5G
+backing: ext4 on vm/out/bench-disk.img (virtio-blk, cache=none)
+guest command: env BENCH_DISK=/dev/vda BENCH_FS=ext4 /work/vm/guest/bench.sh --n-threads 4 --max-write 1048576 --reps 7 --suite plan --transports dev,uring-entry,uring,uring-reg,uring-zc,libfuse-bufpool,libfuse-zc --backing-cache warm --time-based 5 --workloads "read 1M direct,write 1M direct,read 1M buffered,randread,stat,pread 4k"
+exit: 0
