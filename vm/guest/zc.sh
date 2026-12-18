@@ -11,8 +11,9 @@
 # zero-copied writes (--no-zero-copy-writes) reads stay zero-copied and every write is copied. Fails on any
 # difference and on a WARNING or BUG in dmesg. ZC_RUNS limits the runs (all by default).
 # ZC_EXAMPLE=async_zc_passthrough runs the same checks on the AsyncFilesystem example, which
-# cannot count zero-copied reads: there a zero-copied read shows only as the absence of the
-# bounce warning that answering one from memory logs.
+# cannot count zero-copied reads, only those it answered from a file: there every read must be
+# answered from a file (none with --reply-data), and a zero-copied read shows as the absence of
+# the bounce warning that answering one with bytes logs.
 set -u
 target=${TARGET:-/work/target/vm}
 example=${ZC_EXAMPLE:-zc_passthrough}
@@ -124,16 +125,22 @@ run() {
   if [ "$example" = zc_passthrough ]; then
     counts=$(sed -n 's/^zc_passthrough: \([0-9]*\) reads, \([0-9]*\) zero-copied; \([0-9]*\) writes, \([0-9]*\) zero-copied$/\1 \2 \3 \4/p' "$log")
   else
-    counts=$(sed -n "s/^$example: \\([0-9]*\\) reads; \\([0-9]*\\) writes, \\([0-9]*\\) zero-copied$/\\1 - \\2 \\3/p" "$log")
+    counts=$(sed -n "s/^$example: \\([0-9]*\\) reads, \\([0-9]*\\) from a file; \\([0-9]*\\) writes, \\([0-9]*\\) zero-copied$/\\1 \\2 \\3 \\4/p" "$log")
   fi
+  [ -n "$counts" ] || fail "$name: no counts from $example"
   set -- $counts
   reads=${1:-0} zero=${2:-0} writes=${3:-0} zwrites=${4:-0}
-  if [ "$zero" = - ]; then
-    # Uncounted: a read answered from_file never bounces, so where reads arrive zero-copied
-    # (ZeroCopy, opted in) the bounce warning must be absent; --reply-data checks it appears
+  if [ "$reads" -eq 0 ]; then fail "$name: no reads counted"; fi
+  if [ "$example" != zc_passthrough ]; then
+    # `zero` counts the reads answered from a file: all of them, or none with --reply-data
+    files=$zero
+    if [ "$data" = 1 ]; then want_files=0; else want_files=$reads; fi
+    [ "$files" -eq "$want_files" ] || fail "$name: $files of $reads reads answered from a file"
+    # A read answered from a file never bounces, so where reads arrive zero-copied (ZeroCopy,
+    # opted in) the bounce warning must be absent; --reply-data checks it appears
     if [ "$mode" = ZeroCopy ] && [ "$zcw" = 1 ] && [ "$data" = 0 ] &&
       grep -q "zero-copied read was answered with bytes" "$log"; then
-      fail "$name: a read answered from_file bounced"
+      fail "$name: a read answered from a file bounced"
     fi
     case $mode in ZeroCopy) zero=$reads ;; *) zero=0 ;; esac
     uncounted=1

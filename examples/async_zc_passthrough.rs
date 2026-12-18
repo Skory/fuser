@@ -140,10 +140,12 @@ mod linux {
         nlookup: u64,
     }
 
-    /// Reads and writes served, and how many arrived zero-copied; printed at unmount.
+    /// Reads served and how many were answered from a file, writes served and how many arrived
+    /// zero-copied; printed at unmount.
     #[derive(Default)]
     struct Counts {
         reads: AtomicU64,
+        reads_from_file: AtomicU64,
         writes: AtomicU64,
         zero_copied_writes: AtomicU64,
     }
@@ -367,10 +369,12 @@ mod linux {
 
         async fn destroy(&self) {
             let counts = &self.counts;
-            // The zero-copied reads are not known to an `AsyncFilesystem`; zc.sh's line format
-            let reads = counts.reads.load(Ordering::Relaxed);
+            // An `AsyncFilesystem` cannot see which reads arrived zero-copied, only which it
+            // answered from a file; zc.sh's line format
             eprintln!(
-                "async_zc_passthrough: {reads} reads; {} writes, {} zero-copied",
+                "async_zc_passthrough: {} reads, {} from a file; {} writes, {} zero-copied",
+                counts.reads.load(Ordering::Relaxed),
+                counts.reads_from_file.load(Ordering::Relaxed),
                 counts.writes.load(Ordering::Relaxed),
                 counts.zero_copied_writes.load(Ordering::Relaxed),
             );
@@ -558,6 +562,7 @@ mod linux {
             let file = self.file(file_handle)?;
             self.counts.reads.fetch_add(1, Ordering::Relaxed);
             if !self.reply_data {
+                self.counts.reads_from_file.fetch_add(1, Ordering::Relaxed);
                 return Ok(ReadResponse::from_file(file, offset, size));
             }
             let mut buf = vec![0; size as usize];
