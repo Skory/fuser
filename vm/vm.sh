@@ -20,7 +20,8 @@
 #             a guest that drops its caches reads them from the host's device
 #   IMAGE     fuser-uring-vm
 # A prebuilt kernel's debs must match vm/kernels.sha256 (Ubuntu's published checksums); one
-# not listed there runs with a warning.
+# not listed there runs with a warning. The kernel unpacked from them must also match
+# vm/kernel/$KERNEL.sha256 where that file exists (v7.3.9).
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 kernel=${KERNEL:-v7.3.9}
@@ -74,6 +75,12 @@ docker run --rm --name "$name" -e CPUS="${CPUS:-4}" -e MEM="${MEM:-4G}" -e DISKS
             echo "vm.sh: kernel $kernel is not pinned in vm/kernels.sha256" >&2
           elif ! (cd /root/.cache/virtme-ng && echo "$sums" | sha256sum -c --quiet); then
             echo "vm.sh: kernel $kernel does not match vm/kernels.sha256" >&2
+            give_back; exit 3
+          fi
+          # The kernel unpacked from the debs, which vng boots, is checked too where it is pinned
+          if [ -f "/work/vm/kernel/$kernel.sha256" ] \
+            && ! (cd "$d/boot" && sha256sum -c --quiet "/work/vm/kernel/$kernel.sha256"); then
+            echo "vm.sh: $d/boot does not match vm/kernel/$kernel.sha256" >&2
             give_back; exit 3
           fi
           [ -e "$d/lib" ] || ln -s usr/lib "$d/lib" ;;
