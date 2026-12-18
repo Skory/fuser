@@ -12,6 +12,9 @@
 #   async-dio  async_zc_passthrough --zero-copy --direct-io (FOPEN_DIRECT_IO and parallel
 #              direct writes on O_DIRECT opens, as bench_fs --cached)
 #   sync-dio   zc_passthrough --zero-copy --direct-io
+#   async-dio-y  async-dio --yield-once: reads and writes wait once, so they answer from a
+#              runtime thread, as a filesystem whose data arrives later does
+#   async-dio-y-wN  async-dio-y on a runtime of N worker threads (--runtime-workers N)
 # ARM@TAG runs the arm on the binary EXAMPLE-TAG beside the example (a build of another commit).
 # Rows (ROWS): rw:bs:jobs, e.g. read:128k:1. REPS (5), SECS (5 s per run), PERF (a directory
 # under /var/out: after the measured runs, per arm and row one run under perf stat of the
@@ -53,6 +56,10 @@ for arm in $arms; do
              --backing /tmp/b/d ;;
     async-dio) set -- "$ex/async_zc_passthrough$tag" "$mnt" $common --zero-copy --direct-io \
                  --backing /tmp/b/d ;;
+    async-dio-y) set -- "$ex/async_zc_passthrough$tag" "$mnt" $common --zero-copy --direct-io \
+                   --yield-once --backing /tmp/b/d ;;
+    async-dio-y-w*) set -- "$ex/async_zc_passthrough$tag" "$mnt" $common --zero-copy \
+                      --direct-io --yield-once --runtime-workers "${arm##*-w}" --backing /tmp/b/d ;;
     *) echo "unknown arm $arm"; exit 2 ;;
   esac
   RUST_LOG=warn,fuser::session=debug "$@" > "/tmp/log-$arm" 2>&1 &

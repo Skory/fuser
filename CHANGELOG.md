@@ -167,6 +167,9 @@ New features:
   `O_DIRECT` opens with `FOPEN_DIRECT_IO | FOPEN_PARALLEL_DIRECT_WRITES`. Without it the kernel
   sends one `O_DIRECT` write to a file at a time, so several writers of one file run no faster
   than one
+* `async_zc_passthrough` takes `--yield-once`, which makes reads and writes wait once before they
+  answer, as a filesystem whose data arrives later does, and `--runtime-workers N`, which runs it
+  on a runtime of the program's own through `AsyncAdapter::with_runtime`
 
 Bug fixes:
 * Export the argument type of `Filesystem::batch_forget()`, so that it can be implemented outside
