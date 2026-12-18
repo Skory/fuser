@@ -1,0 +1,29 @@
+
+
+
+
+
+
+
+
+
+workload (rate)                             io_uring reg                   /dev/fuse            io_uring reg (B)               /dev/fuse (B)
+read 4k direct x1                        26 (26-26) MB/s             33 (33-33) MB/s          631 (631-631) MB/s             37 (37-37) MB/s
+median (min-max) of 1 runs
+
+workload (server CPU)                       io_uring reg                   /dev/fuse            io_uring reg (B)               /dev/fuse (B)
+read 4k direct x1             37.622 (37.622-37.622) s/GiB  71.022 (71.022-71.022) s/GiB   0.950 (0.950-0.950) s/GiB  33.836 (33.836-33.836) s/GiB
+median (min-max) of 1 runs
+
+workload (server RSS after)                 io_uring reg                   /dev/fuse            io_uring reg (B)               /dev/fuse (B)
+read 4k direct x1                   33.6 (33.6-33.6) MiB           2.5 (2.5-2.5) MiB        33.7 (33.7-33.7) MiB           2.5 (2.5-2.5) MiB
+median (min-max) of 1 runs
+
+workload (server anon RSS after)                io_uring reg                   /dev/fuse            io_uring reg (B)               /dev/fuse (B)
+read 4k direct x1                   32.5 (32.5-32.5) MiB           0.9 (0.9-0.9) MiB        32.5 (32.5-32.5) MiB           0.9 (0.9-0.9) MiB
+median (min-max) of 1 runs
+
+load per repetition, mean (max) over its runs: guest busy % and steal % of all vCPUs during each run, guest load1 at each run's start; host busy % of all CPUs and 'other', host busy minus this VM's container
+ rep   seconds      guest busy     guest steal   guest load1    host load1       host busy      host other
+   1        70     26.8 (44.7)       0.1 (0.3)     1.8 (2.0)     3.5 (4.0)       4.2 (6.7)       0.1 (0.1)
+

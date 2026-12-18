@@ -19,6 +19,7 @@ use std::time::Duration;
 use log::debug;
 use log::error;
 use log::warn;
+use smallvec::SmallVec;
 
 use crate::Errno;
 use crate::FileAttr;
@@ -237,15 +238,26 @@ impl ReplySender {
                 return commit.read_from(extents);
             }
         }
-        if !extents.iter().all(Extent::in_range) {
+        let pieces: SmallVec<[Piece<'_>; 4]> = extents.iter().map(Extent::piece).collect();
+        self.read_pieces(unique, &pieces)
+    }
+
+    /// `read_from` on a request that is not zero-copied, which reads the files before it
+    /// returns and so only borrows them. Exactly one reply is sent.
+    pub(crate) fn read_pieces(
+        &self,
+        unique: ll::RequestId,
+        pieces: &[Piece<'_>],
+    ) -> std::io::Result<()> {
+        if !pieces.iter().all(Piece::in_range) {
             return ll::ResponseErrno(Errno::EINVAL).with_iovec(unique, |iov| self.send(iov));
         }
-        let len: usize = extents.iter().map(|extent| extent.len as usize).sum();
+        let len: usize = pieces.iter().map(|piece| piece.len as usize).sum();
         #[cfg(all(feature = "io-uring", target_os = "linux"))]
         if let ReplySender::Ring { commit, .. } = self {
             // The pread reports exactly the bytes it wrote, so the entry's buffer is not
             // zeroed first
-            let read = |buf: &mut [u8]| pread_extents(&extents, buf);
+            let read = |buf: &mut [u8]| pread_pieces(pieces, buf);
             if commit.fill_stale(len, read)?.is_none() {
                 return Ok(());
             }
@@ -253,9 +265,9 @@ impl ReplySender {
         // One extent is spliced over /dev/fuse from two pages on, as libfuse does: below that
         // the two extra syscalls cost more than the copy they save
         #[cfg(target_os = "linux")]
-        if let ([extent], Some(sender)) = (extents.as_slice(), self.device_sender()) {
+        if let ([piece], Some(sender)) = (pieces, self.device_sender()) {
             if len >= 2 * page_size::get() {
-                let (fd, offset) = (extent.file.as_fd(), extent.offset);
+                let (fd, offset) = (piece.fd, piece.offset);
                 match sender.send_spliced(unique.0, fd, offset, len)? {
                     crate::channel::Spliced::Sent => return Ok(()),
                     crate::channel::Spliced::Declined => {}
@@ -265,7 +277,7 @@ impl ReplySender {
                 }
             }
         }
-        self.pread_reply(unique, &extents, len)
+        self.pread_reply(unique, pieces, len)
     }
 
     /// `read_from` after a splice that moved only `have`, the first bytes: the rest is read
@@ -318,13 +330,13 @@ impl ReplySender {
     fn pread_reply(
         &self,
         unique: ll::RequestId,
-        extents: &[Extent],
+        pieces: &[Piece<'_>],
         len: usize,
     ) -> std::io::Result<()> {
         let mut buf: Vec<u8> = Vec::with_capacity(len);
-        match pread_extents_uninit(extents, &mut buf.spare_capacity_mut()[..len]) {
+        match pread_pieces_uninit(pieces, &mut buf.spare_capacity_mut()[..len]) {
             Ok(n) if n <= MAX_PAYLOAD => {
-                // SAFETY: `pread_extents_uninit` initialized the first `n` bytes of the capacity.
+                // SAFETY: `pread_pieces_uninit` initialized the first `n` bytes of the capacity.
                 unsafe { buf.set_len(n) };
                 ll::ResponseSlice(&buf).with_iovec(unique, |iov| self.send(iov))
             }
@@ -395,15 +407,15 @@ unsafe fn pread_full_raw(
     Ok(done)
 }
 
-/// Reads `extents` one after another into `buf`, which holds them all. An extent that comes
+/// Reads `pieces` one after another into `buf`, which holds them all. A piece that comes
 /// back short, or fails after earlier bytes, ends the read with the bytes before it, as one
 /// `pread` of their concatenation would.
 #[cfg(all(feature = "io-uring", target_os = "linux"))]
-fn pread_extents(extents: &[Extent], buf: &mut [u8]) -> Result<usize, Errno> {
+fn pread_pieces(pieces: &[Piece<'_>], buf: &mut [u8]) -> Result<usize, Errno> {
     let mut at = 0;
-    for extent in extents {
-        let want = extent.len as usize;
-        match pread_full(extent.file.as_fd(), &mut buf[at..at + want], extent.offset) {
+    for piece in pieces {
+        let want = piece.len as usize;
+        match pread_full(piece.fd, &mut buf[at..at + want], piece.offset) {
             Ok(n) => {
                 at += n;
                 if n < want {
@@ -417,13 +429,13 @@ fn pread_extents(extents: &[Extent], buf: &mut [u8]) -> Result<usize, Errno> {
     Ok(at)
 }
 
-/// `pread_extents` into memory that need not be initialized; the first `n` bytes of `buf`
+/// `pread_pieces` into memory that need not be initialized; the first `n` bytes of `buf`
 /// are initialized when it returns `Ok(n)`.
-fn pread_extents_uninit(extents: &[Extent], buf: &mut [MaybeUninit<u8>]) -> Result<usize, Errno> {
+fn pread_pieces_uninit(pieces: &[Piece<'_>], buf: &mut [MaybeUninit<u8>]) -> Result<usize, Errno> {
     let mut at = 0;
-    for extent in extents {
-        let want = extent.len as usize;
-        match pread_full_uninit(extent.file.as_fd(), &mut buf[at..at + want], extent.offset) {
+    for piece in pieces {
+        let want = piece.len as usize;
+        match pread_full_uninit(piece.fd, &mut buf[at..at + want], piece.offset) {
             Ok(n) => {
                 at += n;
                 if n < want {
@@ -460,7 +472,33 @@ impl Extent {
 
     /// Whether the extent ends at or before `i64::MAX`, the largest offset `pread(2)` takes;
     /// io_uring would read at the file position for an offset of -1.
+    #[cfg(all(feature = "io-uring", target_os = "linux"))]
     pub(crate) fn in_range(&self) -> bool {
+        self.piece().in_range()
+    }
+
+    /// The extent's range, borrowing its file.
+    fn piece(&self) -> Piece<'_> {
+        Piece {
+            fd: self.file.as_fd(),
+            offset: self.offset,
+            len: self.len,
+        }
+    }
+}
+
+/// An extent whose file is borrowed: what a read that is done before the reply returns
+/// takes, with nothing to allocate.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Piece<'a> {
+    pub(crate) fd: BorrowedFd<'a>,
+    pub(crate) offset: u64,
+    pub(crate) len: u32,
+}
+
+impl Piece<'_> {
+    /// Whether the range ends within `i64::MAX`, as `pread(2)` requires.
+    fn in_range(&self) -> bool {
         self.offset
             .checked_add(u64::from(self.len))
             .is_some_and(|end| end <= i64::MAX as u64)
@@ -617,6 +655,15 @@ impl ReplyRaw {
         }
         let sender = self.take_sender();
         log_send(sender.read_from(self.unique, extents));
+    }
+
+    /// `ReplySender::read_pieces`, for a request that is not zero-copied.
+    pub(crate) fn send_read_pieces(mut self, pieces: &[Piece<'_>]) {
+        if self.sender.is_none() {
+            return;
+        }
+        let sender = self.take_sender();
+        log_send(sender.read_pieces(self.unique, pieces));
     }
 
     /// `flags` without `FOPEN_IO_URING_ZERO_COPY` unless the request came over a zero-copy
@@ -822,7 +869,20 @@ impl ReplyData {
     /// }
     /// ```
     pub fn read_from(self, file: impl AsFd + Send + 'static, offset: u64, len: u32) {
-        self.read_from_extents([Extent::new(file, offset, len)]);
+        // Only a zero-copied read outlives this call and needs the file of its own; the
+        // others read it here, without an `Extent`'s allocations
+        if self.is_zero_copy() {
+            return self.read_from_extents([Extent::new(file, offset, len)]);
+        }
+        let len = len.min(self.size.unwrap_or(u32::MAX));
+        let piece = Piece {
+            fd: file.as_fd(),
+            offset,
+            len,
+        };
+        // As `take_extents` drops an empty extent
+        let pieces = if len == 0 { &[][..] } else { &[piece][..] };
+        self.reply.send_read_pieces(pieces);
     }
 
     /// Reply with the bytes of several file ranges, one after another, as one read: each

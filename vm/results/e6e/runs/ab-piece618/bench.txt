@@ -1,0 +1,29 @@
+
+workload (rate)                           io_uring entry          io_uring entry (B)
+read 4k direct x1                     107 (103-112) MB/s          108 (100-115) MB/s
+read 4k direct x4                    975 (896-1153) MB/s         966 (863-1224) MB/s
+median (min-max) of 5 runs
+
+workload (server CPU)                     io_uring entry          io_uring entry (B)
+read 4k direct x1              6.040 (5.640-6.290) s/GiB   5.810 (5.400-6.460) s/GiB
+read 4k direct x4              1.800 (1.580-1.920) s/GiB   1.750 (1.530-1.930) s/GiB
+median (min-max) of 5 runs
+
+workload (server RSS after)               io_uring entry          io_uring entry (B)
+read 4k direct x1                      2.5 (2.5-2.5) MiB           2.6 (2.6-2.6) MiB
+read 4k direct x4                      2.5 (2.5-2.5) MiB           2.6 (2.6-2.6) MiB
+median (min-max) of 5 runs
+
+workload (server anon RSS after)              io_uring entry          io_uring entry (B)
+read 4k direct x1                      0.6 (0.5-0.6) MiB           0.6 (0.6-0.6) MiB
+read 4k direct x4                      0.6 (0.6-0.6) MiB           0.6 (0.6-0.6) MiB
+median (min-max) of 5 runs
+
+load per repetition, mean (max) over its runs: guest busy % and steal % of all vCPUs during each run, guest load1 at each run's start; host busy % of all CPUs and 'other', host busy minus this VM's container
+ rep   seconds      guest busy     guest steal   guest load1    host load1       host busy      host other
+   1        24     33.6 (46.7)       0.0 (0.1)     0.9 (0.9)     3.4 (3.5)       4.0 (5.0)       0.0 (0.0)
+   2        24     33.9 (46.6)       0.0 (0.1)     1.4 (1.4)     3.6 (3.8)       4.2 (5.2)       0.0 (0.0)
+   3        26     34.3 (49.1)       0.0 (0.1)     1.5 (1.5)     3.8 (3.9)       4.2 (6.0)       0.0 (0.0)
+   4        25     34.6 (47.1)       0.0 (0.2)     1.6 (1.7)     4.0 (4.0)       4.6 (5.8)       0.2 (0.9)
+   5        26     34.9 (49.2)       0.0 (0.0)     2.1 (2.2)     4.0 (4.0)       4.7 (6.4)       0.0 (0.1)
+
