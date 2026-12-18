@@ -74,8 +74,12 @@ writers() {
   echo $pids
 }
 
-# Tasks in D state, other than kernel threads
-d_state() { ps -eo pid=,stat=,comm= | awk '$2 ~ /^D/ { print $1 "/" $3 }' | tr '\n' ' '; }
+# Tasks in D state, other than kernel threads (kthreadd, pid 2, and its children), whose
+# writeback of other filesystems may sleep in D at any time
+d_state() {
+  ps -eo pid=,ppid=,stat=,comm= | awk '$1 != 2 && $2 != 2 && $3 ~ /^D/ { print $1 "/" $4 }' \
+    | tr '\n' ' '
+}
 
 fusectl_abort() {
   dev=$(awk -v m="$mnt" '$5 == m { print $3 }' /proc/self/mountinfo | tail -1)
@@ -158,8 +162,9 @@ FAIL $name: not mounted"; failed=1; cat "$log"; kill -9 $server 2>/dev/null; ret
   if [ -z "$killed" ] && [ $rc != 0 ]; then why="$why server exited $rc;"; fi
   for c in $clients; do wait "$c" 2>/dev/null; done
   i=0
-  while [ -n "$(d_state)" ] && [ $i -lt 50 ]; do sleep 0.2; i=$((i + 1)); done
-  [ -n "$(d_state)" ] && why="$why tasks in D state: $(d_state);"
+  stuck=$(d_state)
+  while [ -n "$stuck" ] && [ $i -lt 50 ]; do sleep 0.2; i=$((i + 1)); stuck=$(d_state); done
+  [ -n "$stuck" ] && why="$why tasks in D state: $stuck;"
   if mounted; then why="$why still mounted;"; umount -l "$mnt"; fi
   grep -q panicked "$log" && why="$why server panicked;"
   new=$(dmesg | tail -n +$((before + 1)))
