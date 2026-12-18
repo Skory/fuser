@@ -1,0 +1,29 @@
+
+workload (rate)                                 io_uring                 io_uring zc        io_uring zc adaptive    io_uring zc adaptive (B)
+write 256k direct x1               5138 (4512-5263) MB/s       2446 (1877-2480) MB/s       2457 (1694-2569) MB/s       3453 (3059-3665) MB/s
+write 1M direct x1                 5592 (5263-5651) MB/s       5535 (4037-5867) MB/s       4531 (4067-5187) MB/s       4881 (4146-5238) MB/s
+median (min-max) of 5 runs
+
+workload (server CPU)                           io_uring                 io_uring zc        io_uring zc adaptive    io_uring zc adaptive (B)
+write 256k direct x1           0.180 (0.170-0.200) s/GiB   0.320 (0.310-0.410) s/GiB   0.330 (0.310-0.450) s/GiB   0.240 (0.220-0.260) s/GiB
+write 1M direct x1             0.170 (0.160-0.190) s/GiB   0.150 (0.150-0.190) s/GiB   0.190 (0.160-0.200) s/GiB   0.180 (0.170-0.200) s/GiB
+median (min-max) of 5 runs
+
+workload (server RSS after)                     io_uring                 io_uring zc        io_uring zc adaptive    io_uring zc adaptive (B)
+write 256k direct x1                   4.0 (2.2-4.7) MiB           1.7 (1.7-1.7) MiB           2.2 (2.2-2.2) MiB           2.2 (2.2-2.2) MiB
+write 1M direct x1                     4.7 (4.0-4.7) MiB           1.7 (1.7-1.7) MiB           2.2 (2.2-2.2) MiB           2.2 (2.2-2.2) MiB
+median (min-max) of 5 runs
+
+workload (server anon RSS after)                    io_uring                 io_uring zc        io_uring zc adaptive    io_uring zc adaptive (B)
+write 256k direct x1                   2.8 (1.0-3.5) MiB           0.6 (0.6-0.6) MiB           0.6 (0.6-0.6) MiB           0.6 (0.6-0.6) MiB
+write 1M direct x1                     3.5 (2.8-3.5) MiB           0.6 (0.6-0.6) MiB           0.6 (0.6-0.6) MiB           0.6 (0.6-0.6) MiB
+median (min-max) of 5 runs
+
+load per repetition, mean (max) over its runs: guest busy % and steal % of all vCPUs during each run, guest load1 at each run's start; host busy % of all CPUs and 'other', host busy minus this VM's container
+ rep   seconds      guest busy     guest steal   guest load1    host load1       host busy      host other
+   1        11     12.2 (14.5)       0.4 (0.8)     0.4 (0.4)   19.4 (19.5)     41.9 (43.6)     39.5 (40.5)
+   2        10     11.8 (16.5)       0.5 (0.9)     0.5 (0.6)   21.0 (21.2)     43.9 (45.1)     41.4 (42.8)
+   3         9     11.7 (14.6)       0.1 (0.2)     0.7 (0.8)   21.7 (21.8)     37.7 (44.1)     35.2 (41.9)
+   4         9     11.4 (14.0)       0.1 (0.2)     0.8 (0.9)   21.2 (21.3)     31.4 (33.5)     29.2 (30.7)
+   5         9     11.3 (14.0)       0.1 (0.2)     0.9 (1.0)   20.2 (20.9)     28.8 (31.1)     26.5 (28.3)
+

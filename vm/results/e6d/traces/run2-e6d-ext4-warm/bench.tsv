@@ -1,0 +1,10 @@
+rep	workload	transport	rate	unit	server_cpu	cpu_unit	start_unix_ms	end_unix_ms	guest_load1	guest_busy_pct	guest_steal_pct	host_load1	host_busy_pct	host_other_pct	server_rss_kb	server_anon_kb	server_cpu_live
+1	read 4k direct x1	io_uring	555.8	MB/s	1.1200	s/GiB	1797515955406	1797515958719	0.37	21.2	0.20	18.84	47.1	44.1	1708	560	1.1196
+1	read 4k direct x1	io_uring zc	471.6	MB/s	1.4300	s/GiB	1797515962872	1797515965941	0.50	12.2	0.32	19.43	47.1	45.3	1712	560	1.4402
+1	read 4k direct x1	io_uring zc adaptive	388.6	MB/s	1.7600	s/GiB	1797515970029	1797515973631	0.66	13.0	0.91	20.24	64.4	62.5	2252	576	1.7543
+1	write 4k direct x1	io_uring zc	30.8	MB/s	24.5315	s/GiB	1797515977705	1797515993413	0.60	18.2	2.28	22.52	78.2	74.3	1728	576	24.5301
+1	write 4k direct x1	io_uring zc adaptive	267.2	MB/s	2.8400	s/GiB	1797515998313	1797516003189	0.79	14.5	3.82	27.55	85.5	83.6	2260	584	2.8518
+1	write 4k direct x1	io_uring	370.8	MB/s	1.8700	s/GiB	1797516007633	1797516011832	0.98	13.7	6.42	32.70	92.9	91.1	1716	568	1.8623
+1	randread 4k direct QD1	io_uring zc adaptive	92336.7	ops/s	7.1335	us/op	1797516016262	1797516019897	0.99	13.6	5.05	34.56	78.2	76.3	2260	584	7.0986
+1	randread 4k direct QD1	io_uring	91022.2	ops/s	6.5613	us/op	1797516024347	1797516028721	0.83	13.5	7.77	35.37	83.0	81.0	1720	572	6.5940
+1	randread 4k direct QD1	io_uring zc	71859.6	ops/s	8.8882	us/op	1797516033432	1797516038241	0.93	14.7	5.08	35.68	73.7	71.5	1728	576	8.8668

@@ -171,6 +171,12 @@ want zc4-reg && run zc4-reg root ZeroCopy --zero-copy --io-uring-register-bufpoo
   --max-write 1048576
 # Buffered writes through the page cache, arriving as writeback
 want zc4-wb && run zc4-wb root ZeroCopy --zero-copy --writeback --n-threads 4
+# The adaptive routes (Config::io_uring_zero_copy_adaptive): the backing directory is on the
+# guest's tmpfs, which reads and writes nothing inline, so every request takes the pipe
+want zc4-adaptive && run zc4-adaptive root ZeroCopy --zero-copy --io-uring-zero-copy-adaptive \
+  --n-threads 4
+want zc2-128k-adaptive && run zc2-128k-adaptive root ZeroCopy --zero-copy \
+  --io-uring-zero-copy-adaptive --n-threads 2 --max-write 131072
 # Reads answered with data() and writes left to the default write_zero_copy: both bounce
 if want zc4-data; then
   run zc4-data root ZeroCopy --zero-copy --reply-data --bounce-writes --n-threads 4

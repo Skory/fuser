@@ -1,0 +1,11 @@
+run: e6d-xfs-warm
+date: 2026-12-17T14:28:43Z
+commit: 3f4c2a8bce8ae6ffab76c2d863c48f6593a44057
+image: sha256:959e7254cf418c03cd5569e1cfb308d70f59edb9f7102c62513c1db29e0344dd
+layers: sha256:e5932f8c41ebdc159e15742c1983d661c732fd0f1bd0338296671e505f21e219
+kernel: v7.3.9 (2 debs pinned)
+host: Linux 7.0.0-1021-gcp, 48 CPUs, AMD EPYC 9B45
+cpuset: 9,33,7,31,11,35, guest: 4 vCPUs, 5G
+backing: xfs on vm/out/bench-disk.img (virtio-blk, cache=none)
+guest command: env QUIET_OTHER=45 QUIET_MAX=15 BENCH_DISK=/dev/vda BENCH_FS=xfs /work/vm/guest/bench.sh --n-threads 4 --max-write 1048576 --reps 5 --suite plan --transports uring,uring-zc,uring-zc-adaptive --backing-cache warm --workloads "write 1M direct x4,read 1M direct x4,randread" --around /work/vm/guest/wait-quiet.sh
+exit: 0

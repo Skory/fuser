@@ -91,6 +91,10 @@ if [ "$me" = 0 ]; then
   if [ "$pools" = 1 ]; then
     want zc4 && run zc4 root ZeroCopy --io-uring-zero-copy --n-threads 4
     want zc1 && run zc1 root ZeroCopy --io-uring-zero-copy --n-threads 1
+    # The adaptive routes (Config::io_uring_zero_copy_adaptive): the chunks are on tmpfs, so
+    # each read's first extent goes through the entry's pipe and the rest read direct
+    want zc4-adaptive && run zc4-adaptive root ZeroCopy --io-uring-zero-copy \
+      --io-uring-zero-copy-adaptive --n-threads 4
     want zc4-reg && run zc4-reg root ZeroCopy --io-uring-zero-copy --io-uring-register-bufpool \
       --n-threads 4
     want pool && run pool root Bufpool --io-uring --n-threads 4

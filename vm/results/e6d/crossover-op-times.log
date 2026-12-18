@@ -1,0 +1,17 @@
+256k write KiB/s 1669707
+== 256k
+[2026-12-17T17:08:16Z WARN  fuser::uring::policy] PROBE crossover Direct sample 221 -> direct Some(185.97209587901045) pipe Some(274.1275124286031)
+[2026-12-17T17:08:16Z WARN  fuser::uring::policy] PROBE crossover Direct sample 177 -> direct Some(183.72516565925784) pipe Some(274.1275124286031)
+[2026-12-17T17:08:16Z WARN  fuser::uring::policy] PROBE crossover Direct sample 173 -> direct Some(181.04289768194337) pipe Some(274.1275124286031)
+[2026-12-17T17:08:16Z WARN  fuser::uring::policy] PROBE crossover Pipe sample 259 -> direct Some(181.04289768194337) pipe Some(270.22454057145234)
+[2026-12-17T17:08:16Z WARN  fuser::uring::policy] PROBE crossover Direct sample 150 -> direct Some(173.33783732395753) pipe Some(270.22454057145234)
+[2026-12-17T17:08:16Z WARN  fuser::uring::policy] PROBE crossover Direct sample 362 -> direct Some(220.38326080546815) pipe Some(270.22454057145234)
+[2026-12-17T17:08:16Z WARN  fuser::uring::policy] PROBE crossover Direct sample 177 -> direct Some(209.41635185410112) pipe Some(270.22454057145234)
+[2026-12-17T17:08:16Z WARN  fuser::uring::policy] PROBE crossover Direct sample 187 -> direct Some(203.79273264057585) pipe Some(270.22454057145234)
+[2026-12-17T17:08:16Z WARN  fuser::uring::policy] PROBE crossover Direct sample 179 -> direct Some(197.58966666793188) pipe Some(270.22454057145234)
+[2026-12-17T17:08:16Z WARN  fuser::uring::policy] PROBE crossover Direct sample 176 -> direct Some(192.10533593844892) pipe Some(270.22454057145234)
+[2026-12-17T17:08:16Z WARN  fuser::uring::policy] PROBE crossover Direct sample 178 -> direct Some(188.6278300788367) pipe Some(270.22454057145234)
+[2026-12-17T17:08:16Z WARN  fuser::uring::policy] PROBE crossover Pipe sample 245 -> direct Some(188.6278300788367) pipe Some(263.79535855358927)
+1M write KiB/s 2634613
+== 1M
+grep: /tmp/fs.log: binary file matches

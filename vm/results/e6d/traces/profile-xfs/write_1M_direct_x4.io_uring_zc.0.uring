@@ -1,0 +1,65 @@
+
+@latency_sum_us[5]: 191969
+@latency_sum_us[46]: 729551
+@latency_us[5]:
+[32, 64)              11 |                                                    |
+[64, 128)             70 |@@@@                                                |
+[128, 256)           750 |@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@|
+[256, 512)           191 |@@@@@@@@@@@@@                                       |
+[512, 1K)              2 |                                                    |
+
+@latency_us[46]:
+[2, 4)                 5 |                                                    |
+[4, 8)                 9 |                                                    |
+[8, 16)               12 |                                                    |
+[16, 32)             647 |@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@|
+[32, 64)             329 |@@@@@@@@@@@@@@@@@@@@@@@@@@                          |
+[64, 128)             14 |@                                                   |
+[128, 256)            37 |@@                                                  |
+[256, 512)             5 |                                                    |
+[512, 1K)              4 |                                                    |
+[1K, 2K)               0 |                                                    |
+[2K, 4K)               1 |                                                    |
+[4K, 8K)               0 |                                                    |
+[8K, 16K)              0 |                                                    |
+[16K, 32K)             1 |                                                    |
+[32K, 64K)             0 |                                                    |
+[64K, 128K)            2 |                                                    |
+[128K, 256K)           0 |                                                    |
+[256K, 512K)           1 |                                                    |
+
+
+
+
+@punted[5]: 1015
+@submitted[5]: 1024
+@submitted[46]: 1072
+@worker_wait_us[
+        perf_trace_sched_switch+21
+        __schedule+1091
+        preempt_schedule+75
+        preempt_schedule_thunk+22
+        _raw_spin_unlock+45
+        io_wq_dec_running+249
+        io_wq_worker_sleeping+56
+        schedule+160
+]: 56
+@worker_wait_us[
+        perf_trace_sched_switch+21
+        __schedule+1091
+        schedule+40
+        schedule_preempt_disabled+22
+        rwsem_down_write_slowpath+691
+        down_write+93
+        xfs_ilock+196
+        xfs_file_buffered_write+303
+]: 675
+@worker_wait_us[
+        perf_trace_sched_switch+21
+        __schedule+1091
+        schedule+40
+        schedule_timeout+136
+        io_wq_worker+591
+        ret_from_fork+407
+        ret_from_fork_asm+26
+]: 2135435

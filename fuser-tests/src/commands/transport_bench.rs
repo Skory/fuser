@@ -132,6 +132,9 @@ pub(crate) enum Transport {
     /// bench_fs over FUSE-over-io_uring zero-copy queues (--io-uring-zero-copy, Linux 7.3 as
     /// root): reads of the backing file go straight into the reader's pages
     UringZc,
+    /// `uring-zc` with each zero-copied request's pages moved through a pipe where a fixed
+    /// operation on the file would wait in an io_uring worker (--io-uring-zero-copy-adaptive)
+    UringZcAdaptive,
     /// libfuse passthrough_hp on /dev/fuse with its defaults: `--num-threads` and `--clone-fd`
     /// as bench_fs, splice for request reads, read replies and writes
     LibfuseDev,
@@ -177,6 +180,7 @@ impl Transport {
             Transport::UringEntry => "io_uring entry",
             Transport::UringReg => "io_uring reg",
             Transport::UringZc => "io_uring zc",
+            Transport::UringZcAdaptive => "io_uring zc adaptive",
             Transport::LibfuseDev => "libfuse /dev/fuse",
             Transport::LibfuseDevNosplice => "libfuse nosplice",
             Transport::LibfuseUring => "libfuse io_uring",
@@ -1162,6 +1166,13 @@ impl Servers<'_> {
             Transport::UringZc => {
                 command.args(["--io-uring", "--io-uring-zero-copy"]);
             }
+            Transport::UringZcAdaptive => {
+                command.args([
+                    "--io-uring",
+                    "--io-uring-zero-copy",
+                    "--io-uring-zero-copy-adaptive",
+                ]);
+            }
             _ => {
                 command.arg("--io-uring");
             }
@@ -1214,6 +1225,7 @@ impl Mount {
             | Transport::UringEntry
             | Transport::UringReg
             | Transport::UringZc
+            | Transport::UringZcAdaptive
             | Transport::AsyncZc
             | Transport::AsyncBounce
                 if log.contains(FALLBACK) =>
@@ -1224,10 +1236,14 @@ impl Mount {
             | Transport::UringEntry
             | Transport::UringReg
             | Transport::UringZc
+            | Transport::UringZcAdaptive
             | Transport::AsyncZc
             | Transport::AsyncBounce => {
                 let expected = match self.transport {
-                    Transport::UringZc | Transport::AsyncZc | Transport::AsyncBounce => "ZeroCopy",
+                    Transport::UringZc
+                    | Transport::UringZcAdaptive
+                    | Transport::AsyncZc
+                    | Transport::AsyncBounce => "ZeroCopy",
                     Transport::Uring | Transport::UringReg if kernel_has_bufpool()? => "Bufpool",
                     _ => "PerEntry",
                 };

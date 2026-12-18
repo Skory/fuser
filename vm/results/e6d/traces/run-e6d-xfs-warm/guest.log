@@ -1,0 +1,83 @@
+kernel=7.3.9-070309-generic cpus=4 possible=0-3
+enable_uring=Y io_uring_disabled=0
+uid=0 memlock=8192 mem=5027500 kB
+backing: xfs on /dev/vda (3072 MiB, scheduler [none] mq-deadline ), /dev/vda /tmp/bench-disk xfs rw,relatime,inode64,logbufs=8,logbsize=32k,noquota 0 0
+guest clock minus last host sample: -582 ms (sampled at 1 Hz)
+note: unpinned; on multi-socket hosts the scheduler spreads client and filesystem over the nodes, which makes the numbers noisy and can reverse the ordering. Pin both, e.g. --client-cpus 8-15 --server-cpus 16-31 on one node
+mounting io_uring
+Waiting for mount...
+Running: mount
+Running: mount
+mounting io_uring zc
+Waiting for mount...
+Running: mount
+Running: mount
+mounting io_uring zc adaptive
+Waiting for mount...
+Running: mount
+Running: mount
+rep 1/1 write 4k direct x1           io_uring                 572 MB/s
+rep 1/1 write 4k direct x1           io_uring zc              458 MB/s
+rep 1/1 write 4k direct x1           io_uring zc adaptive         43 MB/s
+rep 1/1 write 1M direct x1           io_uring zc             9673 MB/s
+rep 1/1 write 1M direct x1           io_uring zc adaptive       5965 MB/s
+rep 1/1 write 1M direct x1           io_uring                9337 MB/s
+rep 1/1 write 1M direct x4           io_uring zc adaptive      15339 MB/s
+rep 1/1 write 1M direct x4           io_uring               22370 MB/s
+rep 1/1 write 1M direct x4           io_uring zc            17896 MB/s
+Running: mount
+Running: umount /tmp/.tmpPM82W9
+Running: mount
+Running: mount
+Running: umount /tmp/.tmpaO8Sdt
+Running: mount
+Running: mount
+Running: umount /tmp/.tmpta3ede
+Running: mount
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+workload (rate)                                 io_uring                 io_uring zc        io_uring zc adaptive
+write 4k direct x1                    572 (572-572) MB/s          458 (458-458) MB/s             43 (43-43) MB/s
+write 1M direct x1                 9337 (9337-9337) MB/s       9673 (9673-9673) MB/s       5965 (5965-5965) MB/s
+write 1M direct x4              22370 (22370-22370) MB/s    17896 (17896-17896) MB/s    15339 (15339-15339) MB/s
+median (min-max) of 1 runs
+
+workload (server CPU)                           io_uring                 io_uring zc        io_uring zc adaptive
+write 4k direct x1             1.140 (1.140-1.140) s/GiB   1.470 (1.470-1.470) s/GiB  18.771 (18.771-18.771) s/GiB
+write 1M direct x1             0.090 (0.090-0.090) s/GiB   0.080 (0.080-0.080) s/GiB   0.140 (0.140-0.140) s/GiB
+write 1M direct x4             0.150 (0.150-0.150) s/GiB   0.210 (0.210-0.210) s/GiB   0.230 (0.230-0.230) s/GiB
+median (min-max) of 1 runs
+
+workload (server RSS after)                     io_uring                 io_uring zc        io_uring zc adaptive
+write 4k direct x1                     1.6 (1.6-1.6) MiB           1.7 (1.7-1.7) MiB           2.2 (2.2-2.2) MiB
+write 1M direct x1                     3.6 (3.6-3.6) MiB           1.7 (1.7-1.7) MiB           2.2 (2.2-2.2) MiB
+write 1M direct x4                     5.6 (5.6-5.6) MiB           1.7 (1.7-1.7) MiB           2.2 (2.2-2.2) MiB
+median (min-max) of 1 runs
+
+workload (server anon RSS after)                    io_uring                 io_uring zc        io_uring zc adaptive
+write 4k direct x1                     0.5 (0.5-0.5) MiB           0.6 (0.6-0.6) MiB           0.6 (0.6-0.6) MiB
+write 1M direct x1                     2.5 (2.5-2.5) MiB           0.6 (0.6-0.6) MiB           0.6 (0.6-0.6) MiB
+write 1M direct x4                     4.5 (4.5-4.5) MiB           0.6 (0.6-0.6) MiB           0.6 (0.6-0.6) MiB
+median (min-max) of 1 runs
+
+load per repetition, mean (max) over its runs: guest busy % and steal % of all vCPUs during each run, guest load1 at each run's start; host busy % of all CPUs and 'other', host busy minus this VM's container
+ rep   seconds      guest busy     guest steal   guest load1    host load1       host busy      host other
+   1        58      9.5 (19.1)       0.1 (0.1)     0.6 (0.8)   14.7 (17.6)     19.0 (21.6)     18.1 (19.5)
+

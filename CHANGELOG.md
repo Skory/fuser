@@ -39,6 +39,12 @@ Breaking changes:
   `InvalidInput`, instead of by `Session::run`
 
 New features:
+* Add `Config::io_uring_zero_copy_adaptive` (off by default): on zero-copy queues, a
+  zero-copied READ or WRITE whose file io_uring would hand to a worker thread (buffered writes
+  on ext4 and tmpfs, reads on tmpfs, a buffered write to a file that has another
+  in flight) moves its pages through a per-entry pipe and `splice`, inline, instead. The bytes
+  moved are the same. The pipes take two file descriptors per ring entry (2 x possible CPUs x
+  queue depth), at most a quarter of the soft `RLIMIT_NOFILE`
 * `FUSE_COPY_FILE_RANGE_64` (FUSE 7.45, Linux 6.18) is served by `Filesystem::copy_file_range()`
   and `AsyncFilesystem::copy_file_range()`, so a kernel that sends it can ask for more than 4 GiB
   in one request and no longer gets `ENOSYS` first. On a 32-bit reply a count too large for it is

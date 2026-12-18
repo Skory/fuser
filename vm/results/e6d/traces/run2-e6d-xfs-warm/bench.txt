@@ -1,0 +1,47 @@
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+workload (rate)                                 io_uring                 io_uring zc        io_uring zc adaptive
+write 4k direct x1                    506 (506-506) MB/s          258 (258-258) MB/s          319 (319-319) MB/s
+write 1M direct x1                 7255 (7255-7255) MB/s       7670 (7670-7670) MB/s       6972 (6972-6972) MB/s
+write 1M direct x4              19523 (19523-19523) MB/s    14913 (14913-14913) MB/s    14913 (14913-14913) MB/s
+median (min-max) of 1 runs
+
+workload (server CPU)                           io_uring                 io_uring zc        io_uring zc adaptive
+write 4k direct x1             1.290 (1.290-1.290) s/GiB   2.580 (2.580-2.580) s/GiB   2.180 (2.180-2.180) s/GiB
+write 1M direct x1             0.110 (0.110-0.110) s/GiB   0.090 (0.090-0.090) s/GiB   0.090 (0.090-0.090) s/GiB
+write 1M direct x4             0.180 (0.180-0.180) s/GiB   0.240 (0.240-0.240) s/GiB   0.260 (0.260-0.260) s/GiB
+median (min-max) of 1 runs
+
+workload (server RSS after)                     io_uring                 io_uring zc        io_uring zc adaptive
+write 4k direct x1                     1.7 (1.7-1.7) MiB           1.7 (1.7-1.7) MiB           2.1 (2.1-2.1) MiB
+write 1M direct x1                     3.7 (3.7-3.7) MiB           1.7 (1.7-1.7) MiB           2.1 (2.1-2.1) MiB
+write 1M direct x4                     5.7 (5.7-5.7) MiB           1.7 (1.7-1.7) MiB           2.1 (2.1-2.1) MiB
+median (min-max) of 1 runs
+
+workload (server anon RSS after)                    io_uring                 io_uring zc        io_uring zc adaptive
+write 4k direct x1                     0.6 (0.6-0.6) MiB           0.6 (0.6-0.6) MiB           0.6 (0.6-0.6) MiB
+write 1M direct x1                     2.5 (2.5-2.5) MiB           0.6 (0.6-0.6) MiB           0.6 (0.6-0.6) MiB
+write 1M direct x4                     4.5 (4.5-4.5) MiB           0.6 (0.6-0.6) MiB           0.6 (0.6-0.6) MiB
+median (min-max) of 1 runs
+
+load per repetition, mean (max) over its runs: guest busy % and steal % of all vCPUs during each run, guest load1 at each run's start; host busy % of all CPUs and 'other', host busy minus this VM's container
+ rep   seconds      guest busy     guest steal   guest load1    host load1       host busy      host other
+   1        52      9.6 (20.2)       0.4 (1.7)     0.9 (1.0)   20.8 (22.6)     31.9 (57.5)     30.7 (55.3)
+

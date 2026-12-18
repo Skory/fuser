@@ -738,6 +738,7 @@ impl<FS: Filesystem> Session<FS> {
                 nr_bufs: self.config.io_uring_bufpool_buffers.unwrap_or(depth),
                 register: self.config.io_uring_register_bufpool || register_bufpool_override(),
                 zero_copy: self.config.io_uring_zero_copy,
+                adaptive: self.config.io_uring_zero_copy_adaptive,
             }),
         )?;
         if let Some(after) = self.config.io_uring_idle_release {

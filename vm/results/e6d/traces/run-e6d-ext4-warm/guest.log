@@ -1,0 +1,122 @@
+kernel=7.3.9-070309-generic cpus=4 possible=0-3
+enable_uring=Y io_uring_disabled=0
+uid=0 memlock=8192 mem=5027500 kB
+backing: ext4 on /dev/vda (3072 MiB, scheduler [none] mq-deadline ), /dev/vda /tmp/bench-disk ext4 rw,relatime 0 0
+guest clock minus last host sample: 440 ms (sampled at 1 Hz)
+note: unpinned; on multi-socket hosts the scheduler spreads client and filesystem over the nodes, which makes the numbers noisy and can reverse the ordering. Pin both, e.g. --client-cpus 8-15 --server-cpus 16-31 on one node
+mounting io_uring
+Waiting for mount...
+Running: mount
+Running: mount
+mounting io_uring zc
+Waiting for mount...
+Running: mount
+Running: mount
+mounting io_uring zc adaptive
+Waiting for mount...
+Running: mount
+Running: mount
+rep 1/1 read 4k direct x1            io_uring                 366 MB/s
+rep 1/1 read 4k direct x1            io_uring zc              435 MB/s
+rep 1/1 read 4k direct x1            io_uring zc adaptive        327 MB/s
+rep 1/1 write 4k direct x1           io_uring zc               37 MB/s
+rep 1/1 write 4k direct x1           io_uring zc adaptive        327 MB/s
+rep 1/1 write 4k direct x1           io_uring                 440 MB/s
+rep 1/1 write 128k direct x1         io_uring zc adaptive       3532 MB/s
+rep 1/1 write 128k direct x1         io_uring                1766 MB/s
+rep 1/1 write 128k direct x1         io_uring zc              758 MB/s
+rep 1/1 write 1M direct x1           io_uring zc adaptive       3821 MB/s
+rep 1/1 write 1M direct x1           io_uring zc             3532 MB/s
+rep 1/1 write 1M direct x1           io_uring                6669 MB/s
+rep 1/1 write 1M direct x4           io_uring               11799 MB/s
+rep 1/1 write 1M direct x4           io_uring zc adaptive      10425 MB/s
+rep 1/1 write 1M direct x4           io_uring zc             9100 MB/s
+rep 1/1 randread 4k direct QD1       io_uring zc            98550 ops/s
+rep 1/1 randread 4k direct QD1       io_uring              104398 ops/s
+rep 1/1 randread 4k direct QD1       io_uring zc adaptive      89898 ops/s
+Running: mount
+Running: umount /tmp/.tmpMI7UFk
+Running: mount
+Running: mount
+Running: umount /tmp/.tmpuuDXoJ
+Running: mount
+Running: mount
+Running: umount /tmp/.tmpD3oWiF
+Running: mount
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+workload (rate)                                 io_uring                 io_uring zc        io_uring zc adaptive
+read 4k direct x1                     366 (366-366) MB/s          435 (435-435) MB/s          327 (327-327) MB/s
+write 4k direct x1                    440 (440-440) MB/s             37 (37-37) MB/s          327 (327-327) MB/s
+write 128k direct x1               1766 (1766-1766) MB/s          758 (758-758) MB/s       3532 (3532-3532) MB/s
+write 1M direct x1                 6669 (6669-6669) MB/s       3532 (3532-3532) MB/s       3821 (3821-3821) MB/s
+write 1M direct x4              11799 (11799-11799) MB/s       9100 (9100-9100) MB/s    10425 (10425-10425) MB/s
+randread 4k direct QD1        104398 (104398-104398) ops/s   98550 (98550-98550) ops/s   89898 (89898-89898) ops/s
+median (min-max) of 1 runs
+
+workload (server CPU)                           io_uring                 io_uring zc        io_uring zc adaptive
+read 4k direct x1              1.770 (1.770-1.770) s/GiB   1.570 (1.570-1.570) s/GiB   2.100 (2.100-2.100) s/GiB
+write 4k direct x1             1.500 (1.500-1.500) s/GiB  19.951 (19.951-19.951) s/GiB   2.320 (2.320-2.320) s/GiB
+write 128k direct x1           0.180 (0.180-0.180) s/GiB   0.900 (0.900-0.900) s/GiB   0.250 (0.250-0.250) s/GiB
+write 1M direct x1             0.130 (0.130-0.130) s/GiB   0.220 (0.220-0.220) s/GiB   0.220 (0.220-0.220) s/GiB
+write 1M direct x4             0.240 (0.240-0.240) s/GiB   0.350 (0.350-0.350) s/GiB   0.350 (0.350-0.350) s/GiB
+randread 4k direct QD1               5.6 (5.6-5.6) us/op         6.5 (6.5-6.5) us/op         7.2 (7.2-7.2) us/op
+median (min-max) of 1 runs
+
+workload (server RSS after)                     io_uring                 io_uring zc        io_uring zc adaptive
+read 4k direct x1                      1.7 (1.7-1.7) MiB           1.7 (1.7-1.7) MiB           2.2 (2.2-2.2) MiB
+write 4k direct x1                     1.7 (1.7-1.7) MiB           1.7 (1.7-1.7) MiB           2.2 (2.2-2.2) MiB
+write 128k direct x1                   2.0 (2.0-2.0) MiB           1.7 (1.7-1.7) MiB           2.2 (2.2-2.2) MiB
+write 1M direct x1                     3.7 (3.7-3.7) MiB           1.7 (1.7-1.7) MiB           2.2 (2.2-2.2) MiB
+write 1M direct x4                     8.7 (8.7-8.7) MiB           1.7 (1.7-1.7) MiB           2.2 (2.2-2.2) MiB
+randread 4k direct QD1                 8.7 (8.7-8.7) MiB           1.7 (1.7-1.7) MiB           2.2 (2.2-2.2) MiB
+median (min-max) of 1 runs
+
+workload (server anon RSS after)                    io_uring                 io_uring zc        io_uring zc adaptive
+read 4k direct x1                      0.6 (0.6-0.6) MiB           0.6 (0.6-0.6) MiB           0.6 (0.6-0.6) MiB
+write 4k direct x1                     0.6 (0.6-0.6) MiB           0.6 (0.6-0.6) MiB           0.6 (0.6-0.6) MiB
+write 128k direct x1                   0.8 (0.8-0.8) MiB           0.6 (0.6-0.6) MiB           0.6 (0.6-0.6) MiB
+write 1M direct x1                     2.6 (2.6-2.6) MiB           0.6 (0.6-0.6) MiB           0.6 (0.6-0.6) MiB
+write 1M direct x4                     7.5 (7.5-7.5) MiB           0.6 (0.6-0.6) MiB           0.6 (0.6-0.6) MiB
+randread 4k direct QD1                 7.5 (7.5-7.5) MiB           0.6 (0.6-0.6) MiB           0.6 (0.6-0.6) MiB
+median (min-max) of 1 runs
+
+load per repetition, mean (max) over its runs: guest busy % and steal % of all vCPUs during each run, guest load1 at each run's start; host busy % of all CPUs and 'other', host busy minus this VM's container
+ rep   seconds      guest busy     guest steal   guest load1    host load1       host busy      host other
+   1       131     10.3 (22.1)       1.4 (4.6)     0.9 (1.1)   46.1 (61.2)     45.5 (72.1)     44.0 (70.1)
+
