@@ -1,0 +1,66 @@
+downloading kernel v6.18.68
+6.18.68-061868-generic
+ Automatic IBRS; IBPB: conditional; STIBP: disabled; PBRSB-eIBRS: Not affected; BHI: Not affected
+indirect_target_selection:Not affected
+itlb_multihit:Not affected
+ghostwrite:Not affected
+vmscape:Not affected
+mmio_stale_data:Not affected
+mds:Not affected
+reg_file_data_sampling:Not affected
+tsa:Vulnerable: No microcode
+l1tf:Not affected
+spec_store_bypass:Mitigation: Speculative Store Bypass disabled via prctl
+tsx_async_abort:Not affected
+old_microcode:Not affected
+swapgs barriers and __user pointer sanitization
+gather_data_sampling:Not affected
+retbleed:Not affected
+spec_rstack_overflow:Mitigation: IBPB on VMEXIT only
+srbds:Not affected
+meltdown:Not affected
+virtme_hostname=virtme-ng nr_open=1048576 virtme_link_mods=/root/.cache/virtme-ng/v6.18.68/amd64/lib/modules/6.18.68-061868-generic virtme_initmount0=/var/out virtme_rw_overlay0=/etc virtme_rw_overlay1=/lib virtme_rw_overlay2=/home virtme_rw_overlay3=/opt virtme_rw_overlay4=/srv virtme_rw_overlay5=/usr virtme_rw_overlay6=/var virtme_rw_overlay7=/tmp console=ttyS0 earlyprintk=serial,ttyS0,115200 quiet loglevel=0 panic=-1 virtme.exec=`L3Zhci9vdXQvZTZlMi1wcm9iZS5zaA==` virtme_chdir=work virtme_root_user=1 quiet loglevel=1 fuse.enable_uring=1 init=/usr/lib/python3/dist-packages/virtme/guest/virtme-init
+always [madvise] never
+alu chain x100                127.82 ns
+lock pair                      12.71 ns
+Arc clone+drop                 12.87 ns
+dyn call (alternating)          1.93 ns
+4 KiB copy                     26.00 ns
+thread::current                 1.52 ns
+getppid syscall                71.49 ns
+alu chain x100                132.19 ns
+lock pair                      13.19 ns
+Arc clone+drop                 13.27 ns
+dyn call (alternating)          2.00 ns
+4 KiB copy                     27.47 ns
+thread::current                 1.54 ns
+getppid syscall                71.41 ns
+ring path: 521 ns per 4 KiB READ (round 3)
+ring path: 520 ns per 4 KiB READ (round 4)
+ring path: 496 ns per 4 KiB READ (round 3)
+ring path: 490 ns per 4 KiB READ (round 4)
+    16.31%  [k] clear_page_rep                                                                        -      -            
+    12.72%  [.] _ZN5fuser5uring4ring4Ring5queue17hc73322c9c2daa85fE.llvm.10452363328970486786         -      -            
+    10.96%  [.] fuser::uring::ring::Ring::flush_pending                                               -      -            
+    10.24%  [.] fuser::uring::ring::Ring::handle_fetch                                                -      -            
+     7.53%  [.] fuser::uring::ring::RingCommit::begin                                                 -      -            
+     7.32%  [.] fuser::uring::ring::test::RingHooks::flushed                                          -      -            
+     5.13%  [.] <F as fuser::uring::ring::FetchHandler>::handle                                       -      -            
+     3.64%  [.] fuser::uring::ring::test::RingHooks::inject                                           -      -            
+     3.56%  [.] fuser::uring::ring::Ring::finish_dispatch                                             -      -            
+     2.55%  [.] fuser::ll::request::AnyRequest::operation                                             -      -            
+     2.39%  [.] fuser::uring::ring::RingIo::push_or_submit                                            -      -            
+     2.15%  [.] fuser::uring::ring::RingCommit::fill_as                                               -      -            
+     1.81%  [.] 0x000000000017b91f                                                                    -      -            
+     1.70%  [.] 0x000000000017b92f                                                                    -      -            
+     1.54%  [.] std::thread::current::current                                                         -      -            
+     1.06%  [k] vm_notify                                                                             -      -            
+     0.93%  [.] 0x000000000017b743                                                                    -      -            
+     0.82%  [.] <fuser::ll::fuse_abi::fuse_opcode as num_enum::TryFromPrimitive>::try_from_primitive  -      -            
+     0.74%  [.] fuser::ll::request::op::parse                                                         -      -            
+     0.59%  [k] finish_task_switch.isra.0                                                             -      -            
+     0.53%  [.] fuser::uring::ring::test::ring_path_cost                                              -      -            
+     0.37%  [k] do_user_addr_fault                                                                    -      -            
+     0.37%  [.] fuser::uring::fetch::SplitRequest::parse                                              -      -            
+     0.37%  [.] 0x000000000017b8dd                                                                    -      -            
+     0.29%  [.] fuser::uring::fetch::fetch                                                            -      -            

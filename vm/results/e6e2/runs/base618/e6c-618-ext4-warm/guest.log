@@ -1,0 +1,441 @@
+kernel=6.18.68-061868-generic cpus=4 possible=0-3
+enable_uring=Y io_uring_disabled=0
+uid=0 memlock=8192 mem=5029864 kB
+backing: ext4 on /dev/vda (3072 MiB, scheduler [none] mq-deadline ), /dev/vda /tmp/bench-disk ext4 rw,relatime 0 0
+disk O_DIRECT 1M sequential read x1: 655 MB/s
+disk O_DIRECT 1M sequential read x4: 794 MB/s
+guest clock minus last host sample: -259 ms (sampled at 1 Hz)
+note: unpinned; on multi-socket hosts the scheduler spreads client and filesystem over the nodes, which makes the numbers noisy and can reverse the ordering. Pin both, e.g. --client-cpus 8-15 --server-cpus 16-31 on one node
+mounting io_uring entry
+Waiting for mount...
+Running: mount
+Running: mount
+mounting libfuse io_uring
+Waiting for mount...
+Running: mount
+Running: mount
+mounting /dev/fuse
+Waiting for mount...
+Running: mount
+Running: mount
+mounting libfuse /dev/fuse
+Waiting for mount...
+Running: mount
+Running: mount
+mounting libfuse nosplice
+Waiting for mount...
+Running: mount
+Running: mount
+mounting io_uring entry (B)
+Waiting for mount...
+Running: mount
+Running: mount
+rep 1/7 read 4k direct x1            io_uring entry           107 MB/s
+rep 1/7 read 4k direct x1            libfuse io_uring         124 MB/s
+rep 1/7 read 4k direct x1            io_uring entry (B)         32 MB/s
+rep 1/7 read 4k direct x1            /dev/fuse                 25 MB/s
+rep 1/7 read 4k direct x1            libfuse nosplice          23 MB/s
+rep 1/7 read 4k direct x1            libfuse /dev/fuse         24 MB/s
+rep 1/7 read 128k direct x1          libfuse io_uring        1680 MB/s
+rep 1/7 read 128k direct x1          /dev/fuse                731 MB/s
+rep 1/7 read 128k direct x1          io_uring entry          1696 MB/s
+rep 1/7 read 128k direct x1          libfuse /dev/fuse        696 MB/s
+rep 1/7 read 128k direct x1          io_uring entry (B)       1146 MB/s
+rep 1/7 read 128k direct x1          libfuse nosplice         589 MB/s
+rep 1/7 write 128k buffered x1       /dev/fuse                 52 MB/s
+rep 1/7 write 128k buffered x1       libfuse /dev/fuse         55 MB/s
+rep 1/7 write 128k buffered x1       libfuse io_uring          56 MB/s
+rep 1/7 write 128k buffered x1       libfuse nosplice          50 MB/s
+rep 1/7 write 128k buffered x1       io_uring entry           134 MB/s
+rep 1/7 write 128k buffered x1       io_uring entry (B)        790 MB/s
+rep 1/7 read 1M direct x1            libfuse /dev/fuse       3948 MB/s
+rep 1/7 read 1M direct x1            libfuse nosplice        1672 MB/s
+rep 1/7 read 1M direct x1            /dev/fuse               4512 MB/s
+rep 1/7 read 1M direct x1            io_uring entry (B)       3555 MB/s
+rep 1/7 read 1M direct x1            libfuse io_uring        4668 MB/s
+rep 1/7 read 1M direct x1            io_uring entry          4772 MB/s
+rep 1/7 read 1M buffered x1          libfuse nosplice        1281 MB/s
+rep 1/7 read 1M buffered x1          io_uring entry (B)       2402 MB/s
+rep 1/7 read 1M buffered x1          libfuse /dev/fuse       1793 MB/s
+rep 1/7 read 1M buffered x1          io_uring entry          2011 MB/s
+rep 1/7 read 1M buffered x1          /dev/fuse               2863 MB/s
+rep 1/7 read 1M buffered x1          libfuse io_uring        2999 MB/s
+rep 1/7 write 1M direct x1           io_uring entry (B)       3464 MB/s
+rep 1/7 write 1M direct x1           io_uring entry          5017 MB/s
+rep 1/7 write 1M direct x1           libfuse nosplice        3196 MB/s
+rep 1/7 write 1M direct x1           libfuse io_uring        4881 MB/s
+rep 1/7 write 1M direct x1           libfuse /dev/fuse       2126 MB/s
+rep 1/7 write 1M direct x1           /dev/fuse               2725 MB/s
+rep 1/7 write 1M buffered x1         io_uring entry          1796 MB/s
+rep 1/7 write 1M buffered x1         libfuse io_uring        3149 MB/s
+rep 1/7 write 1M buffered x1         io_uring entry (B)       2355 MB/s
+rep 1/7 write 1M buffered x1         /dev/fuse               2011 MB/s
+rep 1/7 write 1M buffered x1         libfuse nosplice        1799 MB/s
+rep 1/7 write 1M buffered x1         libfuse /dev/fuse       1784 MB/s
+rep 1/7 randread 4k direct QD1       libfuse io_uring       28864 ops/s
+rep 1/7 randread 4k direct QD1       /dev/fuse               8044 ops/s
+rep 1/7 randread 4k direct QD1       io_uring entry         26533 ops/s
+rep 1/7 randread 4k direct QD1       libfuse /dev/fuse       6869 ops/s
+rep 1/7 randread 4k direct QD1       io_uring entry (B)       9221 ops/s
+rep 1/7 randread 4k direct QD1       libfuse nosplice        6379 ops/s
+rep 2/7 read 4k direct x1            libfuse io_uring         106 MB/s
+rep 2/7 read 4k direct x1            /dev/fuse                 26 MB/s
+rep 2/7 read 4k direct x1            io_uring entry           107 MB/s
+rep 2/7 read 4k direct x1            libfuse /dev/fuse         25 MB/s
+rep 2/7 read 4k direct x1            io_uring entry (B)         36 MB/s
+rep 2/7 read 4k direct x1            libfuse nosplice          26 MB/s
+rep 2/7 read 128k direct x1          /dev/fuse                777 MB/s
+rep 2/7 read 128k direct x1          libfuse /dev/fuse        776 MB/s
+rep 2/7 read 128k direct x1          libfuse io_uring        2304 MB/s
+rep 2/7 read 128k direct x1          libfuse nosplice         775 MB/s
+rep 2/7 read 128k direct x1          io_uring entry          2118 MB/s
+rep 2/7 read 128k direct x1          io_uring entry (B)       1044 MB/s
+rep 2/7 write 128k buffered x1       libfuse /dev/fuse        659 MB/s
+rep 2/7 write 128k buffered x1       libfuse nosplice         585 MB/s
+rep 2/7 write 128k buffered x1       /dev/fuse                616 MB/s
+rep 2/7 write 128k buffered x1       io_uring entry (B)        909 MB/s
+rep 2/7 write 128k buffered x1       libfuse io_uring        1357 MB/s
+rep 2/7 write 128k buffered x1       io_uring entry           944 MB/s
+rep 2/7 read 1M direct x1            libfuse nosplice         493 MB/s
+rep 2/7 read 1M direct x1            io_uring entry (B)       2811 MB/s
+rep 2/7 read 1M direct x1            libfuse /dev/fuse       3077 MB/s
+rep 2/7 read 1M direct x1            io_uring entry          3520 MB/s
+rep 2/7 read 1M direct x1            /dev/fuse               4295 MB/s
+rep 2/7 read 1M direct x1            libfuse io_uring        4178 MB/s
+rep 2/7 read 1M buffered x1          io_uring entry (B)       1880 MB/s
+rep 2/7 read 1M buffered x1          io_uring entry          2974 MB/s
+rep 2/7 read 1M buffered x1          libfuse nosplice        1858 MB/s
+rep 2/7 read 1M buffered x1          libfuse io_uring        2991 MB/s
+rep 2/7 read 1M buffered x1          libfuse /dev/fuse       2000 MB/s
+rep 2/7 read 1M buffered x1          /dev/fuse               2557 MB/s
+rep 2/7 write 1M direct x1           io_uring entry          4146 MB/s
+rep 2/7 write 1M direct x1           libfuse io_uring        4531 MB/s
+rep 2/7 write 1M direct x1           io_uring entry (B)       3652 MB/s
+rep 2/7 write 1M direct x1           /dev/fuse               2991 MB/s
+rep 2/7 write 1M direct x1           libfuse nosplice        2775 MB/s
+rep 2/7 write 1M direct x1           libfuse /dev/fuse       2376 MB/s
+rep 2/7 write 1M buffered x1         libfuse io_uring        2105 MB/s
+rep 2/7 write 1M buffered x1         /dev/fuse               1349 MB/s
+rep 2/7 write 1M buffered x1         io_uring entry          2209 MB/s
+rep 2/7 write 1M buffered x1         libfuse /dev/fuse       2130 MB/s
+rep 2/7 write 1M buffered x1         io_uring entry (B)       2376 MB/s
+rep 2/7 write 1M buffered x1         libfuse nosplice        1538 MB/s
+rep 2/7 randread 4k direct QD1       /dev/fuse               7901 ops/s
+rep 2/7 randread 4k direct QD1       libfuse /dev/fuse       6833 ops/s
+rep 2/7 randread 4k direct QD1       libfuse io_uring       29514 ops/s
+rep 2/7 randread 4k direct QD1       libfuse nosplice        7378 ops/s
+rep 2/7 randread 4k direct QD1       io_uring entry         26906 ops/s
+rep 2/7 randread 4k direct QD1       io_uring entry (B)       9328 ops/s
+rep 3/7 read 4k direct x1            /dev/fuse                 34 MB/s
+rep 3/7 read 4k direct x1            libfuse /dev/fuse         27 MB/s
+rep 3/7 read 4k direct x1            libfuse io_uring         124 MB/s
+rep 3/7 read 4k direct x1            libfuse nosplice          30 MB/s
+rep 3/7 read 4k direct x1            io_uring entry           122 MB/s
+rep 3/7 read 4k direct x1            io_uring entry (B)         39 MB/s
+rep 3/7 read 128k direct x1          libfuse /dev/fuse        928 MB/s
+rep 3/7 read 128k direct x1          libfuse nosplice         898 MB/s
+rep 3/7 read 128k direct x1          /dev/fuse                938 MB/s
+rep 3/7 read 128k direct x1          io_uring entry (B)       1238 MB/s
+rep 3/7 read 128k direct x1          libfuse io_uring        2563 MB/s
+rep 3/7 read 128k direct x1          io_uring entry          2424 MB/s
+rep 3/7 write 128k buffered x1       libfuse nosplice         680 MB/s
+rep 3/7 write 128k buffered x1       io_uring entry (B)        716 MB/s
+rep 3/7 write 128k buffered x1       libfuse /dev/fuse        674 MB/s
+rep 3/7 write 128k buffered x1       io_uring entry          1823 MB/s
+rep 3/7 write 128k buffered x1       /dev/fuse                791 MB/s
+rep 3/7 write 128k buffered x1       libfuse io_uring        1740 MB/s
+rep 3/7 read 1M direct x1            io_uring entry (B)       4178 MB/s
+rep 3/7 read 1M direct x1            io_uring entry          4925 MB/s
+rep 3/7 read 1M direct x1            libfuse nosplice        1880 MB/s
+rep 3/7 read 1M direct x1            libfuse io_uring        4859 MB/s
+rep 3/7 read 1M direct x1            libfuse /dev/fuse       3441 MB/s
+rep 3/7 read 1M direct x1            /dev/fuse               4244 MB/s
+rep 3/7 read 1M buffered x1          io_uring entry          2950 MB/s
+rep 3/7 read 1M buffered x1          libfuse io_uring        3112 MB/s
+rep 3/7 read 1M buffered x1          io_uring entry (B)       2544 MB/s
+rep 3/7 read 1M buffered x1          /dev/fuse               2902 MB/s
+rep 3/7 read 1M buffered x1          libfuse nosplice        2557 MB/s
+rep 3/7 read 1M buffered x1          libfuse /dev/fuse       1949 MB/s
+rep 3/7 write 1M direct x1           libfuse io_uring        4589 MB/s
+rep 3/7 write 1M direct x1           /dev/fuse               3919 MB/s
+rep 3/7 write 1M direct x1           io_uring entry          4837 MB/s
+rep 3/7 write 1M direct x1           libfuse /dev/fuse       2600 MB/s
+rep 3/7 write 1M direct x1           io_uring entry (B)       3808 MB/s
+rep 3/7 write 1M direct x1           libfuse nosplice        2645 MB/s
+rep 3/7 write 1M buffered x1         /dev/fuse               2391 MB/s
+rep 3/7 write 1M buffered x1         libfuse /dev/fuse       2246 MB/s
+rep 3/7 write 1M buffered x1         libfuse io_uring        3284 MB/s
+rep 3/7 write 1M buffered x1         libfuse nosplice        2214 MB/s
+rep 3/7 write 1M buffered x1         io_uring entry          2926 MB/s
+rep 3/7 write 1M buffered x1         io_uring entry (B)       2160 MB/s
+rep 3/7 randread 4k direct QD1       libfuse /dev/fuse       6758 ops/s
+rep 3/7 randread 4k direct QD1       libfuse nosplice        6712 ops/s
+rep 3/7 randread 4k direct QD1       /dev/fuse               7811 ops/s
+rep 3/7 randread 4k direct QD1       io_uring entry (B)       8614 ops/s
+rep 3/7 randread 4k direct QD1       libfuse io_uring       28417 ops/s
+rep 3/7 randread 4k direct QD1       io_uring entry         27635 ops/s
+rep 4/7 read 4k direct x1            libfuse /dev/fuse         30 MB/s
+rep 4/7 read 4k direct x1            libfuse nosplice          31 MB/s
+rep 4/7 read 4k direct x1            /dev/fuse                 32 MB/s
+rep 4/7 read 4k direct x1            io_uring entry (B)         39 MB/s
+rep 4/7 read 4k direct x1            libfuse io_uring         126 MB/s
+rep 4/7 read 4k direct x1            io_uring entry           107 MB/s
+rep 4/7 read 128k direct x1          libfuse nosplice         707 MB/s
+rep 4/7 read 128k direct x1          io_uring entry (B)        962 MB/s
+rep 4/7 read 128k direct x1          libfuse /dev/fuse        821 MB/s
+rep 4/7 read 128k direct x1          io_uring entry          1858 MB/s
+rep 4/7 read 128k direct x1          /dev/fuse                886 MB/s
+rep 4/7 read 128k direct x1          libfuse io_uring        2360 MB/s
+rep 4/7 write 128k buffered x1       io_uring entry (B)        797 MB/s
+rep 4/7 write 128k buffered x1       io_uring entry          1757 MB/s
+rep 4/7 write 128k buffered x1       libfuse nosplice         738 MB/s
+rep 4/7 write 128k buffered x1       libfuse io_uring        1530 MB/s
+rep 4/7 write 128k buffered x1       libfuse /dev/fuse        580 MB/s
+rep 4/7 write 128k buffered x1       /dev/fuse                656 MB/s
+rep 4/7 read 1M direct x1            io_uring entry          4550 MB/s
+rep 4/7 read 1M direct x1            libfuse io_uring        4925 MB/s
+rep 4/7 read 1M direct x1            io_uring entry (B)       3628 MB/s
+rep 4/7 read 1M direct x1            /dev/fuse               4531 MB/s
+rep 4/7 read 1M direct x1            libfuse nosplice        1525 MB/s
+rep 4/7 read 1M direct x1            libfuse /dev/fuse       3324 MB/s
+rep 4/7 read 1M buffered x1          libfuse io_uring        2826 MB/s
+rep 4/7 read 1M buffered x1          /dev/fuse               2160 MB/s
+rep 4/7 read 1M buffered x1          io_uring entry          2678 MB/s
+rep 4/7 read 1M buffered x1          libfuse /dev/fuse       1897 MB/s
+rep 4/7 read 1M buffered x1          io_uring entry (B)       2497 MB/s
+rep 4/7 read 1M buffered x1          libfuse nosplice        2503 MB/s
+rep 4/7 write 1M direct x1           /dev/fuse               2739 MB/s
+rep 4/7 write 1M direct x1           libfuse /dev/fuse       2256 MB/s
+rep 4/7 write 1M direct x1           libfuse io_uring        4278 MB/s
+rep 4/7 write 1M direct x1           libfuse nosplice        2958 MB/s
+rep 4/7 write 1M direct x1           io_uring entry          4512 MB/s
+rep 4/7 write 1M direct x1           io_uring entry (B)       3640 MB/s
+rep 4/7 write 1M buffered x1         libfuse /dev/fuse       1884 MB/s
+rep 4/7 write 1M buffered x1         libfuse nosplice        2049 MB/s
+rep 4/7 write 1M buffered x1         /dev/fuse               1845 MB/s
+rep 4/7 write 1M buffered x1         io_uring entry (B)       1938 MB/s
+rep 4/7 write 1M buffered x1         libfuse io_uring        3033 MB/s
+rep 4/7 write 1M buffered x1         io_uring entry          2871 MB/s
+rep 4/7 randread 4k direct QD1       libfuse nosplice        7408 ops/s
+rep 4/7 randread 4k direct QD1       io_uring entry (B)      10624 ops/s
+rep 4/7 randread 4k direct QD1       libfuse /dev/fuse       6545 ops/s
+rep 4/7 randread 4k direct QD1       io_uring entry         26769 ops/s
+rep 4/7 randread 4k direct QD1       /dev/fuse               7733 ops/s
+rep 4/7 randread 4k direct QD1       libfuse io_uring       30066 ops/s
+rep 5/7 read 4k direct x1            libfuse nosplice          29 MB/s
+rep 5/7 read 4k direct x1            io_uring entry (B)         37 MB/s
+rep 5/7 read 4k direct x1            libfuse /dev/fuse         26 MB/s
+rep 5/7 read 4k direct x1            io_uring entry           111 MB/s
+rep 5/7 read 4k direct x1            /dev/fuse                 33 MB/s
+rep 5/7 read 4k direct x1            libfuse io_uring         130 MB/s
+rep 5/7 read 128k direct x1          io_uring entry (B)       1003 MB/s
+rep 5/7 read 128k direct x1          io_uring entry          2270 MB/s
+rep 5/7 read 128k direct x1          libfuse nosplice         788 MB/s
+rep 5/7 read 128k direct x1          libfuse io_uring        2463 MB/s
+rep 5/7 read 128k direct x1          libfuse /dev/fuse        748 MB/s
+rep 5/7 read 128k direct x1          /dev/fuse                815 MB/s
+rep 5/7 write 128k buffered x1       io_uring entry          1361 MB/s
+rep 5/7 write 128k buffered x1       libfuse io_uring        2003 MB/s
+rep 5/7 write 128k buffered x1       io_uring entry (B)        737 MB/s
+rep 5/7 write 128k buffered x1       /dev/fuse                669 MB/s
+rep 5/7 write 128k buffered x1       libfuse nosplice         726 MB/s
+rep 5/7 write 128k buffered x1       libfuse /dev/fuse        585 MB/s
+rep 5/7 read 1M direct x1            libfuse io_uring        4772 MB/s
+rep 5/7 read 1M direct x1            /dev/fuse               4312 MB/s
+rep 5/7 read 1M direct x1            io_uring entry          4512 MB/s
+rep 5/7 read 1M direct x1            libfuse /dev/fuse       3603 MB/s
+rep 5/7 read 1M direct x1            io_uring entry (B)       3324 MB/s
+rep 5/7 read 1M direct x1            libfuse nosplice        1787 MB/s
+rep 5/7 read 1M buffered x1          /dev/fuse               2289 MB/s
+rep 5/7 read 1M buffered x1          libfuse /dev/fuse       1740 MB/s
+rep 5/7 read 1M buffered x1          libfuse io_uring        3140 MB/s
+rep 5/7 read 1M buffered x1          libfuse nosplice        1938 MB/s
+rep 5/7 read 1M buffered x1          io_uring entry          2879 MB/s
+rep 5/7 read 1M buffered x1          io_uring entry (B)       3077 MB/s
+rep 5/7 write 1M direct x1           libfuse /dev/fuse       2446 MB/s
+rep 5/7 write 1M direct x1           libfuse nosplice        2424 MB/s
+rep 5/7 write 1M direct x1           /dev/fuse               2600 MB/s
+rep 5/7 write 1M direct x1           io_uring entry (B)       3835 MB/s
+rep 5/7 write 1M direct x1           libfuse io_uring        4295 MB/s
+rep 5/7 write 1M direct x1           io_uring entry          3715 MB/s
+rep 5/7 write 1M buffered x1         libfuse nosplice        1805 MB/s
+rep 5/7 write 1M buffered x1         io_uring entry (B)       2256 MB/s
+rep 5/7 write 1M buffered x1         libfuse /dev/fuse       2026 MB/s
+rep 5/7 write 1M buffered x1         io_uring entry          2544 MB/s
+rep 5/7 write 1M buffered x1         /dev/fuse               1851 MB/s
+rep 5/7 write 1M buffered x1         libfuse io_uring        2983 MB/s
+rep 5/7 randread 4k direct QD1       io_uring entry (B)       8631 ops/s
+rep 5/7 randread 4k direct QD1       io_uring entry         26087 ops/s
+rep 5/7 randread 4k direct QD1       libfuse nosplice        7008 ops/s
+rep 5/7 randread 4k direct QD1       libfuse io_uring       30968 ops/s
+rep 5/7 randread 4k direct QD1       libfuse /dev/fuse       5957 ops/s
+rep 5/7 randread 4k direct QD1       /dev/fuse               8404 ops/s
+rep 6/7 read 4k direct x1            io_uring entry (B)         42 MB/s
+rep 6/7 read 4k direct x1            io_uring entry           118 MB/s
+rep 6/7 read 4k direct x1            libfuse nosplice          32 MB/s
+rep 6/7 read 4k direct x1            libfuse io_uring         135 MB/s
+rep 6/7 read 4k direct x1            libfuse /dev/fuse         28 MB/s
+rep 6/7 read 4k direct x1            /dev/fuse                 35 MB/s
+rep 6/7 read 128k direct x1          io_uring entry          2041 MB/s
+rep 6/7 read 128k direct x1          libfuse io_uring        2319 MB/s
+rep 6/7 read 128k direct x1          io_uring entry (B)       1155 MB/s
+rep 6/7 read 128k direct x1          /dev/fuse               1061 MB/s
+rep 6/7 read 128k direct x1          libfuse nosplice         775 MB/s
+rep 6/7 read 128k direct x1          libfuse /dev/fuse        836 MB/s
+rep 6/7 write 128k buffered x1       libfuse io_uring        1686 MB/s
+rep 6/7 write 128k buffered x1       /dev/fuse                654 MB/s
+rep 6/7 write 128k buffered x1       io_uring entry          1647 MB/s
+rep 6/7 write 128k buffered x1       libfuse /dev/fuse        705 MB/s
+rep 6/7 write 128k buffered x1       io_uring entry (B)        926 MB/s
+rep 6/7 write 128k buffered x1       libfuse nosplice         648 MB/s
+rep 6/7 read 1M direct x1            /dev/fuse               4751 MB/s
+rep 6/7 read 1M direct x1            libfuse /dev/fuse       4689 MB/s
+rep 6/7 read 1M direct x1            libfuse io_uring        5396 MB/s
+rep 6/7 read 1M direct x1            libfuse nosplice        2022 MB/s
+rep 6/7 read 1M direct x1            io_uring entry          4751 MB/s
+rep 6/7 read 1M direct x1            io_uring entry (B)       4474 MB/s
+rep 6/7 read 1M buffered x1          libfuse /dev/fuse       2698 MB/s
+rep 6/7 read 1M buffered x1          libfuse nosplice        2093 MB/s
+rep 6/7 read 1M buffered x1          /dev/fuse               2739 MB/s
+rep 6/7 read 1M buffered x1          io_uring entry (B)       3205 MB/s
+rep 6/7 read 1M buffered x1          libfuse io_uring        2958 MB/s
+rep 6/7 read 1M buffered x1          io_uring entry          2826 MB/s
+rep 6/7 write 1M direct x1           libfuse nosplice        3008 MB/s
+rep 6/7 write 1M direct x1           io_uring entry (B)       4006 MB/s
+rep 6/7 write 1M direct x1           libfuse /dev/fuse       2587 MB/s
+rep 6/7 write 1M direct x1           io_uring entry          4512 MB/s
+rep 6/7 write 1M direct x1           /dev/fuse               3244 MB/s
+rep 6/7 write 1M direct x1           libfuse io_uring        4648 MB/s
+rep 6/7 write 1M buffered x1         io_uring entry (B)       2691 MB/s
+rep 6/7 write 1M buffered x1         io_uring entry          3158 MB/s
+rep 6/7 write 1M buffered x1         libfuse nosplice        1829 MB/s
+rep 6/7 write 1M buffered x1         libfuse io_uring        3264 MB/s
+rep 6/7 write 1M buffered x1         libfuse /dev/fuse       2049 MB/s
+rep 6/7 write 1M buffered x1         /dev/fuse               2600 MB/s
+rep 6/7 randread 4k direct QD1       io_uring entry         27034 ops/s
+rep 6/7 randread 4k direct QD1       libfuse io_uring       29809 ops/s
+rep 6/7 randread 4k direct QD1       io_uring entry (B)       9925 ops/s
+rep 6/7 randread 4k direct QD1       /dev/fuse               9351 ops/s
+rep 6/7 randread 4k direct QD1       libfuse nosplice        6953 ops/s
+rep 6/7 randread 4k direct QD1       libfuse /dev/fuse       6374 ops/s
+rep 7/7 read 4k direct x1            io_uring entry           116 MB/s
+rep 7/7 read 4k direct x1            libfuse io_uring         128 MB/s
+rep 7/7 read 4k direct x1            io_uring entry (B)         38 MB/s
+rep 7/7 read 4k direct x1            /dev/fuse                 34 MB/s
+rep 7/7 read 4k direct x1            libfuse nosplice          28 MB/s
+rep 7/7 read 4k direct x1            libfuse /dev/fuse         30 MB/s
+rep 7/7 read 128k direct x1          libfuse io_uring        2418 MB/s
+rep 7/7 read 128k direct x1          /dev/fuse               1030 MB/s
+rep 7/7 read 128k direct x1          io_uring entry          1938 MB/s
+rep 7/7 read 128k direct x1          libfuse /dev/fuse        830 MB/s
+rep 7/7 read 128k direct x1          io_uring entry (B)       1186 MB/s
+rep 7/7 read 128k direct x1          libfuse nosplice         779 MB/s
+rep 7/7 write 128k buffered x1       /dev/fuse                687 MB/s
+rep 7/7 write 128k buffered x1       libfuse /dev/fuse        688 MB/s
+rep 7/7 write 128k buffered x1       libfuse io_uring        1945 MB/s
+rep 7/7 write 128k buffered x1       libfuse nosplice         684 MB/s
+rep 7/7 write 128k buffered x1       io_uring entry          1449 MB/s
+rep 7/7 write 128k buffered x1       io_uring entry (B)        827 MB/s
+rep 7/7 read 1M direct x1            libfuse /dev/fuse       4550 MB/s
+rep 7/7 read 1M direct x1            libfuse nosplice        1935 MB/s
+rep 7/7 read 1M direct x1            /dev/fuse               4098 MB/s
+rep 7/7 read 1M direct x1            io_uring entry (B)       4083 MB/s
+rep 7/7 read 1M direct x1            libfuse io_uring        5113 MB/s
+rep 7/7 read 1M direct x1            io_uring entry          4793 MB/s
+rep 7/7 read 1M buffered x1          libfuse nosplice        2034 MB/s
+rep 7/7 read 1M buffered x1          io_uring entry (B)       2934 MB/s
+rep 7/7 read 1M buffered x1          libfuse /dev/fuse       1945 MB/s
+rep 7/7 read 1M buffered x1          io_uring entry          2958 MB/s
+rep 7/7 read 1M buffered x1          /dev/fuse               2515 MB/s
+rep 7/7 read 1M buffered x1          libfuse io_uring        3016 MB/s
+rep 7/7 write 1M direct x1           io_uring entry (B)       3821 MB/s
+rep 7/7 write 1M direct x1           io_uring entry          4589 MB/s
+rep 7/7 write 1M direct x1           libfuse nosplice        3059 MB/s
+rep 7/7 write 1M direct x1           libfuse io_uring        4859 MB/s
+rep 7/7 write 1M direct x1           libfuse /dev/fuse       2365 MB/s
+rep 7/7 write 1M direct x1           /dev/fuse               3264 MB/s
+rep 7/7 write 1M buffered x1         io_uring entry          3140 MB/s
+rep 7/7 write 1M buffered x1         libfuse io_uring        3196 MB/s
+rep 7/7 write 1M buffered x1         io_uring entry (B)       2429 MB/s
+rep 7/7 write 1M buffered x1         /dev/fuse               1867 MB/s
+rep 7/7 write 1M buffered x1         libfuse nosplice        1072 MB/s
+rep 7/7 write 1M buffered x1         libfuse /dev/fuse       1117 MB/s
+rep 7/7 randread 4k direct QD1       libfuse io_uring       29088 ops/s
+rep 7/7 randread 4k direct QD1       /dev/fuse               8037 ops/s
+rep 7/7 randread 4k direct QD1       io_uring entry         28166 ops/s
+rep 7/7 randread 4k direct QD1       libfuse /dev/fuse       6948 ops/s
+rep 7/7 randread 4k direct QD1       io_uring entry (B)       9316 ops/s
+rep 7/7 randread 4k direct QD1       libfuse nosplice        7211 ops/s
+Running: mount
+Running: umount /tmp/.tmpUzIQO2
+Running: mount
+Running: mount
+Running: umount /tmp/.tmpkuXDsp
+Running: mount
+Running: mount
+Running: umount /tmp/.tmp1JMC80
+Running: mount
+Running: mount
+Running: umount /tmp/.tmp44PAg8
+Running: mount
+Running: mount
+Running: umount /tmp/.tmpTPj3rQ
+Running: mount
+Running: mount
+Running: umount /tmp/.tmpjbQkF2
+Running: mount
+
+workload (rate)                           io_uring entry            libfuse io_uring                   /dev/fuse           libfuse /dev/fuse            libfuse nosplice          io_uring entry (B)
+read 4k direct x1                     111 (107-122) MB/s          126 (106-135) MB/s             33 (25-35) MB/s             27 (24-30) MB/s             29 (23-32) MB/s             38 (32-42) MB/s
+read 128k direct x1                2041 (1696-2424) MB/s       2360 (1680-2563) MB/s         886 (731-1061) MB/s          821 (696-928) MB/s          775 (589-898) MB/s        1146 (962-1238) MB/s
+write 128k buffered x1              1449 (134-1823) MB/s         1686 (56-2003) MB/s           656 (52-791) MB/s           659 (55-705) MB/s           680 (50-738) MB/s          797 (716-926) MB/s
+read 1M direct x1                  4751 (3520-4925) MB/s       4859 (4178-5396) MB/s       4312 (4098-4751) MB/s       3603 (3077-4689) MB/s        1787 (493-2022) MB/s       3628 (2811-4474) MB/s
+read 1M buffered x1                2879 (2011-2974) MB/s       2999 (2826-3140) MB/s       2557 (2160-2902) MB/s       1945 (1740-2698) MB/s       2034 (1281-2557) MB/s       2544 (1880-3205) MB/s
+write 1M direct x1                 4512 (3715-5017) MB/s       4589 (4278-4881) MB/s       2991 (2600-3919) MB/s       2376 (2126-2600) MB/s       2958 (2424-3196) MB/s       3808 (3464-4006) MB/s
+write 1M buffered x1               2871 (1796-3158) MB/s       3149 (2105-3284) MB/s       1867 (1349-2600) MB/s       2026 (1117-2246) MB/s       1805 (1072-2214) MB/s       2355 (1938-2691) MB/s
+randread 4k direct QD1         26906 (26087-28166) ops/s   29514 (28417-30968) ops/s      8037 (7733-9351) ops/s      6758 (5957-6948) ops/s      7008 (6379-7408) ops/s     9316 (8614-10624) ops/s
+median (min-max) of 7 runs
+
+workload (server CPU)                     io_uring entry            libfuse io_uring                   /dev/fuse           libfuse /dev/fuse            libfuse nosplice          io_uring entry (B)
+read 4k direct x1              5.920 (5.330-6.260) s/GiB   4.960 (4.650-5.880) s/GiB  14.595 (14.156-19.044) s/GiB  24.134 (21.348-26.062) s/GiB  20.891 (19.285-25.576) s/GiB  13.152 (11.989-16.067) s/GiB
+read 128k direct x1            0.360 (0.290-0.410) s/GiB   0.300 (0.270-0.390) s/GiB   0.590 (0.530-0.740) s/GiB   0.800 (0.710-0.990) s/GiB   0.860 (0.700-1.650) s/GiB   0.520 (0.490-0.660) s/GiB
+write 128k buffered x1         0.350 (0.300-0.590) s/GiB   0.330 (0.250-0.545) s/GiB   0.740 (0.640-1.287) s/GiB   0.910 (0.840-1.551) s/GiB   0.870 (0.770-1.666) s/GiB   0.620 (0.540-0.720) s/GiB
+read 1M direct x1              0.170 (0.160-0.240) s/GiB   0.160 (0.150-0.180) s/GiB   0.150 (0.140-0.150) s/GiB   0.190 (0.160-0.260) s/GiB   0.630 (0.570-2.750) s/GiB   0.210 (0.170-0.280) s/GiB
+read 1M buffered x1            0.170 (0.160-0.190) s/GiB   0.160 (0.150-0.170) s/GiB   0.230 (0.210-0.300) s/GiB   0.510 (0.350-0.530) s/GiB   0.530 (0.420-0.600) s/GiB   0.280 (0.250-0.290) s/GiB
+write 1M direct x1             0.180 (0.160-0.220) s/GiB   0.170 (0.160-0.180) s/GiB   0.240 (0.180-0.270) s/GiB   0.330 (0.280-0.340) s/GiB   0.240 (0.230-0.310) s/GiB   0.220 (0.200-0.220) s/GiB
+write 1M buffered x1           0.170 (0.140-0.190) s/GiB   0.150 (0.150-0.190) s/GiB   0.250 (0.190-0.390) s/GiB   0.240 (0.230-0.550) s/GiB   0.270 (0.240-0.560) s/GiB   0.220 (0.180-0.250) s/GiB
+randread 4k direct QD1            22.4 (21.4-22.9) us/op      19.7 (18.7-20.3) us/op      57.6 (53.2-60.9) us/op     89.1 (84.0-105.3) us/op      82.2 (77.8-89.1) us/op      52.5 (44.6-59.6) us/op
+median (min-max) of 7 runs
+
+workload (server RSS after)               io_uring entry            libfuse io_uring                   /dev/fuse           libfuse /dev/fuse            libfuse nosplice          io_uring entry (B)
+read 4k direct x1                      2.1 (2.1-2.1) MiB        33.7 (33.7-34.1) MiB           6.4 (2.9-6.4) MiB           1.7 (1.7-2.2) MiB           6.8 (2.2-6.8) MiB           2.6 (2.5-2.6) MiB
+read 128k direct x1                    2.6 (2.4-2.6) MiB        33.7 (33.7-33.7) MiB           6.4 (3.0-6.4) MiB           1.6 (1.6-2.0) MiB           6.8 (1.7-6.8) MiB           2.8 (2.8-2.8) MiB
+write 128k buffered x1                 2.6 (2.4-2.8) MiB        33.7 (33.7-34.1) MiB           6.4 (3.2-6.4) MiB           1.6 (1.6-2.0) MiB           6.8 (2.5-6.8) MiB           3.0 (2.9-3.2) MiB
+read 1M direct x1                      5.1 (4.3-6.1) MiB        33.7 (33.7-33.7) MiB           6.4 (2.9-6.4) MiB           1.6 (1.6-1.6) MiB           6.8 (2.1-6.8) MiB           4.5 (3.7-5.5) MiB
+read 1M buffered x1                    6.3 (5.6-7.1) MiB        33.7 (33.7-33.7) MiB           6.4 (2.9-6.4) MiB           1.6 (1.6-1.9) MiB           6.8 (3.4-6.8) MiB           5.0 (3.8-6.0) MiB
+write 1M direct x1                     7.8 (7.1-8.6) MiB        33.7 (33.7-33.7) MiB           6.4 (6.4-6.4) MiB           1.6 (1.6-1.6) MiB           6.8 (6.8-6.8) MiB           5.0 (4.8-7.0) MiB
+write 1M buffered x1                   7.8 (7.3-9.3) MiB        33.7 (33.7-33.7) MiB           6.4 (6.4-6.4) MiB           1.6 (1.6-1.6) MiB           6.8 (6.8-6.8) MiB           6.5 (4.8-7.0) MiB
+randread 4k direct QD1                 2.1 (2.1-8.6) MiB        33.7 (33.7-33.7) MiB           6.4 (6.4-6.4) MiB           1.7 (1.7-1.7) MiB           6.8 (6.8-6.8) MiB           2.6 (2.5-5.0) MiB
+median (min-max) of 7 runs
+
+workload (server anon RSS after)              io_uring entry            libfuse io_uring                   /dev/fuse           libfuse /dev/fuse            libfuse nosplice          io_uring entry (B)
+read 4k direct x1                      0.6 (0.6-0.6) MiB        32.5 (32.5-32.5) MiB           4.4 (0.9-4.4) MiB           0.4 (0.4-0.4) MiB           5.4 (0.4-5.4) MiB           0.5 (0.5-0.6) MiB
+read 128k direct x1                    1.0 (0.9-1.0) MiB        32.5 (32.5-32.5) MiB           4.4 (0.9-4.4) MiB           0.4 (0.4-0.4) MiB           5.4 (0.4-5.4) MiB           0.8 (0.8-0.8) MiB
+write 128k buffered x1                 1.0 (0.9-1.0) MiB        32.5 (32.5-32.5) MiB           4.4 (0.9-4.4) MiB           0.4 (0.4-0.4) MiB           5.4 (0.8-5.4) MiB           1.0 (0.9-1.2) MiB
+read 1M direct x1                      3.5 (2.8-4.5) MiB        32.5 (32.5-32.5) MiB           4.4 (0.9-4.4) MiB           0.4 (0.4-0.4) MiB           5.4 (0.8-5.4) MiB           2.5 (1.7-3.5) MiB
+read 1M buffered x1                    4.8 (4.0-5.5) MiB        32.5 (32.5-32.5) MiB           4.4 (0.9-4.4) MiB           0.4 (0.4-0.4) MiB           5.4 (1.8-5.4) MiB           3.0 (1.8-4.0) MiB
+write 1M direct x1                     6.3 (5.5-7.0) MiB        32.5 (32.5-32.5) MiB           4.4 (4.4-4.4) MiB           0.4 (0.4-0.4) MiB           5.4 (5.4-5.4) MiB           3.0 (2.8-5.0) MiB
+write 1M buffered x1                   6.3 (5.8-7.8) MiB        32.5 (32.5-32.5) MiB           4.4 (4.4-4.4) MiB           0.4 (0.4-0.4) MiB           5.4 (5.4-5.4) MiB           4.5 (2.8-5.0) MiB
+randread 4k direct QD1                 0.6 (0.6-7.0) MiB        32.5 (32.5-32.5) MiB           4.4 (4.4-4.4) MiB           0.4 (0.4-0.4) MiB           5.4 (5.4-5.4) MiB           0.5 (0.5-3.0) MiB
+median (min-max) of 7 runs
+
+load per repetition, mean (max) over its runs: guest busy % and steal % of all vCPUs during each run, guest load1 at each run's start; host busy % of all CPUs and 'other', host busy minus this VM's container
+ rep   seconds      guest busy     guest steal   guest load1    host load1       host busy      host other
+   1       281     19.2 (28.3)       0.0 (0.2)     1.3 (1.5)   11.2 (21.6)     28.0 (37.4)     24.5 (33.4)
+   2       223     18.7 (29.9)      0.9 (19.2)     1.4 (1.7)   29.5 (39.3)     21.6 (95.2)     18.0 (92.8)
+   3       209     19.0 (28.7)       0.0 (0.3)     1.4 (1.6)     4.6 (8.5)      7.4 (27.1)      3.7 (23.0)
+   4       214     18.9 (28.3)       0.0 (0.3)     1.5 (1.6)   13.6 (14.5)     29.6 (37.6)     25.9 (33.4)
+   5       213     19.0 (27.9)       0.1 (2.0)     1.4 (1.6)   14.2 (14.9)     28.0 (31.3)     24.3 (27.3)
+   6       211     18.2 (28.7)       0.0 (0.3)     1.4 (1.7)    6.9 (11.6)      7.5 (21.0)      3.9 (16.2)
+   7       213     18.6 (28.3)       0.3 (6.6)     1.4 (1.6)     4.6 (8.0)      9.0 (61.4)      5.2 (58.6)
+

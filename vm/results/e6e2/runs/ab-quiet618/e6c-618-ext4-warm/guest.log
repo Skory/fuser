@@ -1,0 +1,152 @@
+kernel=6.18.68-061868-generic cpus=4 possible=0-3
+enable_uring=Y io_uring_disabled=0
+uid=0 memlock=8192 mem=5029864 kB
+backing: ext4 on /dev/vda (3072 MiB, scheduler [none] mq-deadline ), /dev/vda /tmp/bench-disk ext4 rw,relatime 0 0
+disk O_DIRECT 1M sequential read x1: 758 MB/s
+disk O_DIRECT 1M sequential read x4: 796 MB/s
+guest clock minus last host sample: -533 ms (sampled at 1 Hz)
+note: unpinned; on multi-socket hosts the scheduler spreads client and filesystem over the nodes, which makes the numbers noisy and can reverse the ordering. Pin both, e.g. --client-cpus 8-15 --server-cpus 16-31 on one node
+mounting io_uring entry
+Waiting for mount...
+Running: mount
+Running: mount
+mounting libfuse io_uring
+Waiting for mount...
+Running: mount
+Running: mount
+mounting io_uring entry (B)
+Waiting for mount...
+Running: mount
+Running: mount
+rep 1/7 read 4k direct x1            io_uring entry           116 MB/s
+rep 1/7 read 4k direct x1            libfuse io_uring         132 MB/s
+rep 1/7 read 4k direct x1            io_uring entry (B)        116 MB/s
+rep 1/7 read 128k direct x1          libfuse io_uring        2093 MB/s
+rep 1/7 read 128k direct x1          io_uring entry (B)       2319 MB/s
+rep 1/7 read 128k direct x1          io_uring entry          2275 MB/s
+rep 1/7 read 1M buffered x1          io_uring entry (B)         70 MB/s
+rep 1/7 read 1M buffered x1          io_uring entry            64 MB/s
+rep 1/7 read 1M buffered x1          libfuse io_uring          65 MB/s
+rep 1/7 randread 4k direct QD1       io_uring entry (B)      27441 ops/s
+rep 1/7 randread 4k direct QD1       libfuse io_uring       29504 ops/s
+rep 1/7 randread 4k direct QD1       io_uring entry         27112 ops/s
+rep 2/7 read 4k direct x1            libfuse io_uring         127 MB/s
+rep 2/7 read 4k direct x1            io_uring entry (B)        119 MB/s
+rep 2/7 read 4k direct x1            io_uring entry           120 MB/s
+rep 2/7 read 128k direct x1          io_uring entry (B)       2344 MB/s
+rep 2/7 read 128k direct x1          io_uring entry          2418 MB/s
+rep 2/7 read 128k direct x1          libfuse io_uring        2613 MB/s
+rep 2/7 read 1M buffered x1          io_uring entry (B)       1894 MB/s
+rep 2/7 read 1M buffered x1          libfuse io_uring        2902 MB/s
+rep 2/7 read 1M buffered x1          io_uring entry           298 MB/s
+rep 2/7 randread 4k direct QD1       io_uring entry         26633 ops/s
+rep 2/7 randread 4k direct QD1       io_uring entry (B)      26466 ops/s
+rep 2/7 randread 4k direct QD1       libfuse io_uring       27882 ops/s
+rep 3/7 read 4k direct x1            io_uring entry (B)        114 MB/s
+rep 3/7 read 4k direct x1            io_uring entry           116 MB/s
+rep 3/7 read 4k direct x1            libfuse io_uring         129 MB/s
+rep 3/7 read 128k direct x1          io_uring entry (B)       2289 MB/s
+rep 3/7 read 128k direct x1          libfuse io_uring        2355 MB/s
+rep 3/7 read 128k direct x1          io_uring entry          1904 MB/s
+rep 3/7 read 1M buffered x1          io_uring entry          1746 MB/s
+rep 3/7 read 1M buffered x1          io_uring entry (B)       2360 MB/s
+rep 3/7 read 1M buffered x1          libfuse io_uring        2147 MB/s
+rep 3/7 randread 4k direct QD1       libfuse io_uring       26711 ops/s
+rep 3/7 randread 4k direct QD1       io_uring entry         27554 ops/s
+rep 3/7 randread 4k direct QD1       io_uring entry (B)      27151 ops/s
+rep 4/7 read 4k direct x1            io_uring entry (B)        118 MB/s
+rep 4/7 read 4k direct x1            libfuse io_uring         122 MB/s
+rep 4/7 read 4k direct x1            io_uring entry           118 MB/s
+rep 4/7 read 128k direct x1          io_uring entry          2429 MB/s
+rep 4/7 read 128k direct x1          io_uring entry (B)       2130 MB/s
+rep 4/7 read 128k direct x1          libfuse io_uring        2355 MB/s
+rep 4/7 read 1M buffered x1          libfuse io_uring        2974 MB/s
+rep 4/7 read 1M buffered x1          io_uring entry          2894 MB/s
+rep 4/7 read 1M buffered x1          io_uring entry (B)       2999 MB/s
+rep 4/7 randread 4k direct QD1       io_uring entry         26288 ops/s
+rep 4/7 randread 4k direct QD1       libfuse io_uring       27476 ops/s
+rep 4/7 randread 4k direct QD1       io_uring entry (B)      23046 ops/s
+rep 5/7 read 4k direct x1            io_uring entry            93 MB/s
+rep 5/7 read 4k direct x1            io_uring entry (B)        108 MB/s
+rep 5/7 read 4k direct x1            libfuse io_uring         118 MB/s
+rep 5/7 read 128k direct x1          libfuse io_uring        2069 MB/s
+rep 5/7 read 128k direct x1          io_uring entry          2049 MB/s
+rep 5/7 read 128k direct x1          io_uring entry (B)       2130 MB/s
+rep 5/7 read 1M buffered x1          io_uring entry          2569 MB/s
+rep 5/7 read 1M buffered x1          libfuse io_uring        3042 MB/s
+rep 5/7 read 1M buffered x1          io_uring entry (B)       2934 MB/s
+rep 5/7 randread 4k direct QD1       libfuse io_uring       28525 ops/s
+rep 5/7 randread 4k direct QD1       io_uring entry (B)      26367 ops/s
+rep 5/7 randread 4k direct QD1       io_uring entry         26865 ops/s
+rep 6/7 read 4k direct x1            libfuse io_uring         123 MB/s
+rep 6/7 read 4k direct x1            io_uring entry           112 MB/s
+rep 6/7 read 4k direct x1            io_uring entry (B)        121 MB/s
+rep 6/7 read 128k direct x1          io_uring entry          2261 MB/s
+rep 6/7 read 128k direct x1          libfuse io_uring        2246 MB/s
+rep 6/7 read 128k direct x1          io_uring entry (B)       2200 MB/s
+rep 6/7 read 1M buffered x1          libfuse io_uring        3158 MB/s
+rep 6/7 read 1M buffered x1          io_uring entry (B)       3112 MB/s
+rep 6/7 read 1M buffered x1          io_uring entry          3196 MB/s
+rep 6/7 randread 4k direct QD1       io_uring entry (B)      27106 ops/s
+rep 6/7 randread 4k direct QD1       io_uring entry         23689 ops/s
+rep 6/7 randread 4k direct QD1       libfuse io_uring       29840 ops/s
+rep 7/7 read 4k direct x1            io_uring entry           114 MB/s
+rep 7/7 read 4k direct x1            libfuse io_uring         129 MB/s
+rep 7/7 read 4k direct x1            io_uring entry (B)        119 MB/s
+rep 7/7 read 128k direct x1          libfuse io_uring        2344 MB/s
+rep 7/7 read 128k direct x1          io_uring entry (B)       2178 MB/s
+rep 7/7 read 128k direct x1          io_uring entry          2089 MB/s
+rep 7/7 read 1M buffered x1          io_uring entry (B)       3068 MB/s
+rep 7/7 read 1M buffered x1          io_uring entry          3112 MB/s
+rep 7/7 read 1M buffered x1          libfuse io_uring        3314 MB/s
+rep 7/7 randread 4k direct QD1       io_uring entry (B)      27828 ops/s
+rep 7/7 randread 4k direct QD1       libfuse io_uring       30243 ops/s
+rep 7/7 randread 4k direct QD1       io_uring entry         27551 ops/s
+Running: mount
+Running: umount /tmp/.tmpH29qIG
+Running: mount
+Running: mount
+Running: umount /tmp/.tmptRjMTz
+Running: mount
+Running: mount
+Running: umount /tmp/.tmpKoco77
+Running: mount
+
+workload (rate)                           io_uring entry            libfuse io_uring          io_uring entry (B)
+read 4k direct x1                      116 (93-120) MB/s          127 (118-132) MB/s          118 (108-121) MB/s
+read 128k direct x1                2261 (1904-2429) MB/s       2344 (2069-2613) MB/s       2200 (2130-2344) MB/s
+read 1M buffered x1                  2569 (64-3196) MB/s         2974 (65-3314) MB/s         2934 (70-3112) MB/s
+randread 4k direct QD1         26865 (23689-27554) ops/s   28525 (26711-30243) ops/s   27106 (23046-27828) ops/s
+median (min-max) of 7 runs
+
+workload (server CPU)                     io_uring entry            libfuse io_uring          io_uring entry (B)
+read 4k direct x1              5.720 (5.460-7.290) s/GiB   4.950 (4.740-5.360) s/GiB   5.550 (5.420-6.060) s/GiB
+read 128k direct x1            0.330 (0.300-0.390) s/GiB   0.310 (0.260-0.350) s/GiB   0.330 (0.320-0.350) s/GiB
+read 1M buffered x1            0.170 (0.160-0.257) s/GiB   0.160 (0.140-0.231) s/GiB   0.170 (0.150-0.235) s/GiB
+randread 4k direct QD1            22.9 (21.8-25.4) us/op      20.4 (19.6-22.4) us/op      22.5 (21.9-26.7) us/op
+median (min-max) of 7 runs
+
+workload (server RSS after)               io_uring entry            libfuse io_uring          io_uring entry (B)
+read 4k direct x1                      2.6 (2.5-2.6) MiB        33.7 (33.7-34.1) MiB           2.6 (2.6-2.6) MiB
+read 128k direct x1                    2.9 (2.9-3.0) MiB        33.7 (33.7-33.7) MiB           3.1 (2.9-3.1) MiB
+read 1M buffered x1                    4.5 (4.0-4.5) MiB        33.7 (33.7-33.7) MiB           4.6 (4.6-4.6) MiB
+randread 4k direct QD1                 2.6 (2.6-4.5) MiB        33.7 (33.7-33.7) MiB           2.6 (2.6-4.6) MiB
+median (min-max) of 7 runs
+
+workload (server anon RSS after)              io_uring entry            libfuse io_uring          io_uring entry (B)
+read 4k direct x1                      0.6 (0.6-0.6) MiB        32.5 (32.5-32.5) MiB           0.6 (0.6-0.6) MiB
+read 128k direct x1                    0.9 (0.9-1.0) MiB        32.5 (32.5-32.5) MiB           1.0 (0.9-1.0) MiB
+read 1M buffered x1                    2.5 (2.0-2.5) MiB        32.5 (32.5-32.5) MiB           2.5 (2.5-2.5) MiB
+randread 4k direct QD1                 0.6 (0.6-2.5) MiB        32.5 (32.5-32.5) MiB           0.6 (0.6-2.5) MiB
+median (min-max) of 7 runs
+
+load per repetition, mean (max) over its runs: guest busy % and steal % of all vCPUs during each run, guest load1 at each run's start; host busy % of all CPUs and 'other', host busy minus this VM's container
+ rep   seconds      guest busy     guest steal   guest load1    host load1       host busy      host other
+   1       110     21.4 (24.5)       0.0 (0.0)     1.1 (1.3)     3.8 (6.6)     11.4 (26.2)      8.0 (22.0)
+   2        69     20.2 (23.5)       0.0 (0.1)     1.6 (1.6)    8.3 (10.5)     19.8 (37.8)     16.3 (33.6)
+   3        68     19.2 (23.2)       0.0 (0.2)     1.3 (1.4)   13.6 (14.4)     34.7 (37.8)     31.1 (33.7)
+   4        68     19.4 (24.1)       0.1 (0.3)     1.3 (1.4)   14.3 (25.9)     14.7 (58.0)     11.1 (53.8)
+   5        71     19.2 (24.1)       0.0 (0.2)     1.7 (1.8)   34.9 (38.6)     33.9 (58.7)     30.2 (54.5)
+   6        68     18.8 (23.5)       0.2 (2.1)     1.7 (1.8)   29.2 (40.7)     11.5 (56.8)      7.8 (52.9)
+   7        65     18.7 (23.1)       0.0 (0.2)     1.8 (1.9)   14.0 (19.1)      8.6 (10.3)       4.9 (6.1)
+
