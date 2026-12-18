@@ -1,0 +1,57 @@
+
+workload (rate)                                 io_uring                 io_uring zc
+read 4k direct x1                     559 (473-607) MB/s          558 (368-753) MB/s
+read 8k direct x1                    963 (848-1238) MB/s         981 (562-1278) MB/s
+read 16k direct x1                 1510 (1061-1790) MB/s       1574 (1123-1781) MB/s
+read 32k direct x1                 1884 (1790-1988) MB/s       1928 (1842-1942) MB/s
+read 64k direct x1                 1787 (1766-1928) MB/s       1796 (1519-2034) MB/s
+read 128k direct x1                1772 (1743-1867) MB/s       1778 (1766-1977) MB/s
+read 256k direct x1                1796 (1781-2049) MB/s       1802 (1778-1880) MB/s
+read 512k direct x1                1802 (1784-1931) MB/s       1784 (1769-1793) MB/s
+read 1M direct x1                  1887 (1699-1977) MB/s       1802 (1787-1835) MB/s
+median (min-max) of 5 runs
+
+workload (server CPU)                           io_uring                 io_uring zc
+read 4k direct x1              1.100 (0.830-1.300) s/GiB   1.160 (0.860-1.750) s/GiB
+read 8k direct x1              0.680 (0.540-0.780) s/GiB   0.670 (0.540-1.160) s/GiB
+read 16k direct x1             0.470 (0.410-0.680) s/GiB   0.440 (0.370-0.620) s/GiB
+read 32k direct x1             0.380 (0.300-0.410) s/GiB   0.340 (0.260-0.350) s/GiB
+read 64k direct x1             0.340 (0.280-0.370) s/GiB   0.250 (0.220-0.330) s/GiB
+read 128k direct x1            0.310 (0.270-0.480) s/GiB   0.230 (0.210-0.320) s/GiB
+read 256k direct x1            0.310 (0.270-0.360) s/GiB   0.220 (0.200-0.290) s/GiB
+read 512k direct x1            0.330 (0.300-0.350) s/GiB   0.220 (0.200-0.230) s/GiB
+read 1M direct x1              0.400 (0.350-0.460) s/GiB   0.220 (0.210-0.240) s/GiB
+median (min-max) of 5 runs
+
+workload (server RSS after)                     io_uring                 io_uring zc
+read 4k direct x1                      6.0 (2.3-6.0) MiB           2.3 (2.3-2.6) MiB
+read 8k direct x1                      6.0 (2.0-6.0) MiB           2.3 (2.3-2.3) MiB
+read 16k direct x1                     6.0 (2.0-6.0) MiB           2.3 (2.3-2.3) MiB
+read 32k direct x1                     6.0 (2.1-6.0) MiB           2.3 (2.3-2.3) MiB
+read 64k direct x1                     6.0 (2.2-6.0) MiB           2.3 (2.3-2.3) MiB
+read 128k direct x1                    6.0 (2.3-6.0) MiB           2.3 (2.3-2.3) MiB
+read 256k direct x1                    6.0 (2.6-6.0) MiB           2.3 (2.3-2.3) MiB
+read 512k direct x1                    6.0 (3.1-6.0) MiB           2.3 (2.3-2.3) MiB
+read 1M direct x1                      6.0 (4.5-6.0) MiB           2.3 (2.3-2.3) MiB
+median (min-max) of 5 runs
+
+workload (server anon RSS after)                    io_uring                 io_uring zc
+read 4k direct x1                      4.5 (0.5-4.5) MiB           0.5 (0.5-0.5) MiB
+read 8k direct x1                      4.5 (0.6-4.5) MiB           0.5 (0.5-0.5) MiB
+read 16k direct x1                     4.5 (0.6-4.5) MiB           0.5 (0.5-0.5) MiB
+read 32k direct x1                     4.5 (0.6-4.6) MiB           0.5 (0.5-0.5) MiB
+read 64k direct x1                     4.5 (0.8-4.6) MiB           0.5 (0.5-0.5) MiB
+read 128k direct x1                    4.5 (0.9-4.6) MiB           0.5 (0.5-0.5) MiB
+read 256k direct x1                    4.5 (1.2-4.6) MiB           0.5 (0.5-0.5) MiB
+read 512k direct x1                    4.5 (1.7-4.6) MiB           0.5 (0.5-0.5) MiB
+read 1M direct x1                      4.5 (3.1-4.6) MiB           0.5 (0.5-0.5) MiB
+median (min-max) of 5 runs
+
+load per repetition, mean (max) over its runs: guest busy % and steal % of all vCPUs during each run, guest load1 at each run's start; host busy % of all CPUs and 'other', host busy minus this VM's container
+ rep   seconds      guest busy     guest steal   guest load1    host load1       host busy      host other
+   1        19     13.2 (21.5)       0.1 (0.3)     0.9 (1.0)     6.4 (7.2)     12.0 (14.4)       6.7 (9.7)
+   2        21     14.3 (22.5)       0.0 (0.3)     1.2 (1.2)     5.3 (6.0)     12.2 (21.1)      6.5 (15.2)
+   3        21     13.9 (22.4)       0.1 (0.3)     1.2 (1.3)     4.1 (4.5)     11.9 (17.0)      6.3 (11.0)
+   4        22     15.4 (21.9)       0.1 (0.3)     1.3 (1.4)     3.6 (3.9)     15.7 (31.8)      9.6 (24.0)
+   5        24     15.6 (22.5)       0.0 (0.3)     1.4 (1.4)     3.2 (3.3)     18.1 (31.0)     11.8 (24.0)
+

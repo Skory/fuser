@@ -1,0 +1,119 @@
+kernel=7.3.9-070309-generic cpus=4 possible=0-3
+enable_uring=Y io_uring_disabled=0
+uid=0 memlock=8192 mem=5028508 kB
+guest clock minus last host sample: 492 ms (sampled at 1 Hz)
+note: unpinned; on multi-socket hosts the scheduler spreads client and filesystem over the nodes, which makes the numbers noisy and can reverse the ordering. Pin both, e.g. --client-cpus 8-15 --server-cpus 16-31 on one node
+mounting io_uring entry
+Waiting for mount...
+Running: mount
+Running: mount
+mounting io_uring
+Waiting for mount...
+Running: mount
+Running: mount
+mounting io_uring reg
+Waiting for mount...
+Running: mount
+Running: mount
+mounting io_uring zc
+Waiting for mount...
+Running: mount
+Running: mount
+mounting libfuse bufpool
+Waiting for mount...
+Running: mount
+Running: mount
+rep 1/5 stat (lookup+getattr) x1     io_uring entry        136081 ops/s
+rep 1/5 stat (lookup+getattr) x1     io_uring              134582 ops/s
+rep 1/5 stat (lookup+getattr) x1     libfuse bufpool        89147 ops/s
+rep 1/5 stat (lookup+getattr) x1     io_uring reg          113409 ops/s
+rep 1/5 stat (lookup+getattr) x1     io_uring zc            99590 ops/s
+rep 1/5 stat (lookup+getattr) x8     io_uring              260414 ops/s
+rep 1/5 stat (lookup+getattr) x8     io_uring reg          248560 ops/s
+rep 1/5 stat (lookup+getattr) x8     io_uring entry        278496 ops/s
+rep 1/5 stat (lookup+getattr) x8     io_uring zc           277651 ops/s
+rep 1/5 stat (lookup+getattr) x8     libfuse bufpool       194558 ops/s
+rep 2/5 stat (lookup+getattr) x1     io_uring reg          105397 ops/s
+rep 2/5 stat (lookup+getattr) x1     io_uring zc           114109 ops/s
+rep 2/5 stat (lookup+getattr) x1     io_uring              117544 ops/s
+rep 2/5 stat (lookup+getattr) x1     libfuse bufpool        79023 ops/s
+rep 2/5 stat (lookup+getattr) x1     io_uring entry        122912 ops/s
+rep 2/5 stat (lookup+getattr) x8     io_uring zc           296160 ops/s
+rep 2/5 stat (lookup+getattr) x8     libfuse bufpool       196341 ops/s
+rep 2/5 stat (lookup+getattr) x8     io_uring reg          275343 ops/s
+rep 2/5 stat (lookup+getattr) x8     io_uring entry        279409 ops/s
+rep 2/5 stat (lookup+getattr) x8     io_uring              280525 ops/s
+rep 3/5 stat (lookup+getattr) x1     libfuse bufpool        71787 ops/s
+rep 3/5 stat (lookup+getattr) x1     io_uring entry        116845 ops/s
+rep 3/5 stat (lookup+getattr) x1     io_uring zc           120954 ops/s
+rep 3/5 stat (lookup+getattr) x1     io_uring              118044 ops/s
+rep 3/5 stat (lookup+getattr) x1     io_uring reg          115789 ops/s
+rep 3/5 stat (lookup+getattr) x8     io_uring zc           292942 ops/s
+rep 3/5 stat (lookup+getattr) x8     io_uring reg          287250 ops/s
+rep 3/5 stat (lookup+getattr) x8     libfuse bufpool       196325 ops/s
+rep 3/5 stat (lookup+getattr) x8     io_uring              285853 ops/s
+rep 3/5 stat (lookup+getattr) x8     io_uring entry        273308 ops/s
+rep 4/5 stat (lookup+getattr) x1     libfuse bufpool        64181 ops/s
+rep 4/5 stat (lookup+getattr) x1     io_uring zc           104098 ops/s
+rep 4/5 stat (lookup+getattr) x1     io_uring entry        113440 ops/s
+rep 4/5 stat (lookup+getattr) x1     io_uring reg          123325 ops/s
+rep 4/5 stat (lookup+getattr) x1     io_uring              120735 ops/s
+rep 4/5 stat (lookup+getattr) x8     io_uring entry        295766 ops/s
+rep 4/5 stat (lookup+getattr) x8     libfuse bufpool       120608 ops/s
+rep 4/5 stat (lookup+getattr) x8     io_uring              244794 ops/s
+rep 4/5 stat (lookup+getattr) x8     io_uring zc           195322 ops/s
+rep 4/5 stat (lookup+getattr) x8     io_uring reg          239179 ops/s
+rep 5/5 stat (lookup+getattr) x1     io_uring               83873 ops/s
+rep 5/5 stat (lookup+getattr) x1     io_uring entry        113073 ops/s
+rep 5/5 stat (lookup+getattr) x1     io_uring reg          110100 ops/s
+rep 5/5 stat (lookup+getattr) x1     libfuse bufpool        79448 ops/s
+rep 5/5 stat (lookup+getattr) x1     io_uring zc           118539 ops/s
+rep 5/5 stat (lookup+getattr) x8     io_uring reg          292643 ops/s
+rep 5/5 stat (lookup+getattr) x8     io_uring              269470 ops/s
+rep 5/5 stat (lookup+getattr) x8     io_uring zc           278668 ops/s
+rep 5/5 stat (lookup+getattr) x8     io_uring entry        264153 ops/s
+rep 5/5 stat (lookup+getattr) x8     libfuse bufpool       191910 ops/s
+Running: mount
+Running: umount /tmp/.tmpA3echR
+Running: mount
+Running: mount
+Running: umount /tmp/.tmp1fDNAs
+Running: mount
+Running: mount
+Running: umount /tmp/.tmpqMvw1F
+Running: mount
+Running: mount
+Running: umount /tmp/.tmphXCroi
+Running: mount
+Running: mount
+Running: umount /tmp/.tmphMNlpy
+Running: mount
+
+workload (rate)                           io_uring entry                    io_uring                io_uring reg                 io_uring zc             libfuse bufpool
+stat (lookup+getattr) x1      116845 (113073-136081) ops/s  118044 (83873-134582) ops/s  113409 (105397-123325) ops/s  114109 (99590-120954) ops/s   79023 (64181-89147) ops/s
+stat (lookup+getattr) x8      278496 (264153-295766) ops/s  269470 (244794-285853) ops/s  275343 (239179-292643) ops/s  278668 (195322-296160) ops/s  194558 (120608-196341) ops/s
+median (min-max) of 5 runs
+
+workload (server CPU)                     io_uring entry                    io_uring                io_uring reg                 io_uring zc             libfuse bufpool
+stat (lookup+getattr) x1             4.9 (4.1-5.1) us/op         4.8 (4.1-6.8) us/op         5.0 (4.5-5.3) us/op         5.1 (4.7-5.7) us/op         7.5 (6.6-9.3) us/op
+stat (lookup+getattr) x8             8.3 (7.8-8.5) us/op         8.5 (8.1-9.4) us/op         8.2 (7.7-9.3) us/op        8.2 (7.7-11.4) us/op      12.0 (11.8-19.4) us/op
+median (min-max) of 5 runs
+
+workload (server RSS after)               io_uring entry                    io_uring                io_uring reg                 io_uring zc             libfuse bufpool
+stat (lookup+getattr) x1               1.7 (1.7-1.7) MiB           1.7 (1.6-1.7) MiB        33.7 (33.7-33.7) MiB           2.3 (2.3-2.3) MiB        35.5 (35.5-35.5) MiB
+stat (lookup+getattr) x8               1.7 (1.7-1.7) MiB           1.7 (1.7-1.7) MiB        33.7 (33.7-33.7) MiB           2.3 (2.3-2.3) MiB        35.5 (35.5-35.5) MiB
+median (min-max) of 5 runs
+
+workload (server anon RSS after)              io_uring entry                    io_uring                io_uring reg                 io_uring zc             libfuse bufpool
+stat (lookup+getattr) x1               0.6 (0.5-0.6) MiB           0.6 (0.5-0.6) MiB        32.5 (32.5-32.5) MiB           0.6 (0.5-0.6) MiB        32.5 (32.5-32.5) MiB
+stat (lookup+getattr) x8               0.6 (0.6-0.6) MiB           0.6 (0.6-0.6) MiB        32.5 (32.5-32.5) MiB           0.6 (0.6-0.6) MiB        32.5 (32.5-32.5) MiB
+median (min-max) of 5 runs
+
+load per repetition, mean (max) over its runs: guest busy % and steal % of all vCPUs during each run, guest load1 at each run's start; host busy % of all CPUs and 'other', host busy minus this VM's container
+ rep   seconds      guest busy     guest steal   guest load1    host load1       host busy      host other
+   1        21     60.6 (98.9)       0.0 (0.2)     0.4 (1.4)     2.2 (2.5)     18.1 (32.3)       3.6 (7.6)
+   2        20     60.4 (99.0)       0.0 (0.3)     2.3 (3.2)     2.6 (2.6)     17.9 (28.2)       2.4 (4.0)
+   3        20     60.4 (99.6)       0.0 (0.1)     3.7 (4.4)     2.7 (2.8)     17.9 (28.5)       2.3 (3.7)
+   4        25     60.0 (98.8)       0.1 (0.8)     4.8 (4.9)     3.6 (5.0)     24.6 (56.5)      9.0 (32.0)
+   5        21     60.0 (98.6)       0.0 (0.1)     4.9 (5.2)     4.8 (5.0)     20.8 (35.0)      4.2 (10.6)
+
