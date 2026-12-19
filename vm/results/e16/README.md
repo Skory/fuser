@@ -58,3 +58,12 @@ the ring.
   extents at most) fit in one.
 - Buffered 128 KiB rows are the noisiest (the 1-extent row ranges 6141-8763 MiB/s after), so
   differences under about 10% there are not measurable.
+
+## After the review fix (CQ sized for the lanes)
+
+`fix-round.tsv`: the 128 KiB direct rows at 1 and 16 extents, 3 reps, after `ring_sizes` began
+sizing a zero-copy ring's CQ for `1 + LANES` CQEs per entry. Medians: 4317 MiB/s at 1 extent,
+3241 at 16 (−25%). This boot ran in the guest's faster mode (about 30% above the boots above,
+at about 0.07 s/GiB of server CPU per extent-1 read), which the review also saw in 4 of 12
+boots of the earlier head. There the 16-extent row was 22% to 29% below 1 extent, so the CQ
+change costs nothing measurable.
