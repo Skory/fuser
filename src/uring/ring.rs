@@ -170,12 +170,16 @@ pub(crate) fn ring_sizes(entries: usize, zero_copy: bool) -> (u32, u32) {
     (sq as u32, cq as u32)
 }
 
+/// CQEs a ring may owe beside its entries' own ops and lanes: the multishot eventfd poll can
+/// post several before the ring reaps them.
+const CQ_RESERVE: usize = 8;
+
 /// Lanes each entry of a zero-copy ring of `entries` entries may have in flight beside its own
-/// read: what the CQ of `ring_sizes` holds, so that the ring never owes more CQEs than fit,
-/// up to `LANES` and at least 1 (the CQ holds two per entry at the least).
+/// read: what the CQ of `ring_sizes` holds after `CQ_RESERVE`, so that the ring never owes
+/// more CQEs than fit, up to `LANES` and at least 1 (the CQ holds two per entry at the least).
 fn lane_window(entries: usize) -> usize {
     let (_, cq) = ring_sizes(entries, true);
-    (cq as usize / entries.max(1))
+    ((cq as usize).saturating_sub(CQ_RESERVE) / entries.max(1))
         .saturating_sub(1)
         .clamp(1, LANES)
 }
@@ -4498,21 +4502,30 @@ pub(crate) mod test {
         assert_eq!(ring_sizes(64, true), (64, 2048));
     }
 
-    /// An entry's own read and its lanes never owe more CQEs than the CQ holds, at any ring
-    /// size: all `LANES` where the CQ has room for them, fewer on the largest rings
+    /// An entry's own read and its lanes, with the eventfd poll's reserve, never owe more CQEs
+    /// than the CQ holds, at any ring size: all `LANES` where the CQ has room for them, fewer
+    /// on the largest rings
     #[test]
     fn lanes_fit_the_completion_queue() {
-        for entries in (1..=IORING_MAX_ENTRIES)
-            .step_by(97)
-            .chain([IORING_MAX_ENTRIES])
-        {
+        for entries in (1..=IORING_MAX_ENTRIES).step_by(97).chain([
+            15,
+            3855,
+            4096,
+            4369,
+            8192,
+            13107,
+            IORING_MAX_ENTRIES,
+        ]) {
             let (_, cq) = ring_sizes(entries, true);
             let window = lane_window(entries);
             assert!((1..=LANES).contains(&window), "{entries}: {window}");
-            assert!(
-                entries * (1 + window) <= cq as usize,
-                "{entries} entries of {window} lanes overflow a CQ of {cq}"
-            );
+            // The one-lane floor is the CQ of a ring without zero-copy, two per entry
+            if window > 1 {
+                assert!(
+                    entries * (1 + window) + CQ_RESERVE <= cq as usize,
+                    "{entries} entries of {window} lanes and the reserve overflow a CQ of {cq}"
+                );
+            }
         }
         assert_eq!(lane_window(64), LANES);
         assert_eq!(lane_window(IORING_MAX_ENTRIES), 1);
