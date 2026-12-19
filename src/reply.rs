@@ -890,16 +890,18 @@ impl ReplyData {
     /// [`Extent`]'s bytes follow the previous one's in the reply.
     ///
     /// This is [`read_from`](Self::read_from) for data that is split across files, such as a
-    /// file stored as chunks. On a zero-copied request the ring reads each extent straight into
-    /// the reader's pages, at the offset where the extents before it end, and replies once the
-    /// last read is done; on any other request the extents are read with `pread(2)` into the
+    /// file stored as chunks. On a zero-copied request the ring reads the extents at once, each
+    /// straight into the reader's pages at the offset where the extents before it end, and
+    /// replies once the last read is done; on any other request the extents are read with `pread(2)` into the
     /// reply buffer, on every transport, except that a single extent over `/dev/fuse` is
     /// spliced as [`read_from`](Self::read_from) describes.
     ///
     /// The reply ends at the first extent that comes back short (its file ends early) or
     /// fails after earlier bytes, so it is always a contiguous prefix of the extents; an error
-    /// before any byte is the reply. The extents are cut to the READ's `size` in all, and one
-    /// that ends beyond `i64::MAX` is answered `EINVAL`.
+    /// before any byte is the reply. On a zero-copied request the extents after that one may
+    /// still be read into the reader's pages past the end of the reply, since they were in
+    /// flight beside it. The extents are cut to the READ's `size` in all, and one that ends
+    /// beyond `i64::MAX` is answered `EINVAL`.
     ///
     /// # Examples
     ///

@@ -1,0 +1,2060 @@
+docker build -t fuser-uring-vm vm/
+#0 building with "default" instance using docker driver
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 5.60kB done
+#1 DONE 0.2s
+
+#2 [internal] load metadata for docker.io/library/debian:trixie@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2
+#2 DONE 0.2s
+
+#3 [internal] load .dockerignore
+#3 transferring context: 2B done
+#3 DONE 0.1s
+
+#4 [internal] load build context
+#4 DONE 0.0s
+
+#5 [ 1/14] FROM docker.io/library/debian:trixie@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2
+#5 resolve docker.io/library/debian:trixie@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2
+#5 resolve docker.io/library/debian:trixie@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2 0.2s done
+#5 DONE 0.2s
+
+#4 [internal] load build context
+#4 transferring context: 4.44kB done
+#4 DONE 0.1s
+
+#6 [ 2/14] RUN apt-get update && apt-get install -y --no-install-recommends       ca-certificates curl xz-utils zstd git       qemu-system-x86 virtme-ng virtiofsd busybox-static kmod procps iproute2       build-essential flex bison bc libelf-dev libssl-dev dwarves cpio python3 pkg-config       rustc cargo fuse3 libfuse3-dev fio strace bpftrace     && rm -rf /var/lib/apt/lists/*
+#6 CACHED
+
+#7 [10/14] RUN git clone https://github.com/fleetfs/fuse-xfstests /opt/fuse-xfstests     && cd /opt/fuse-xfstests && git checkout "fleetfs-xfs-v2026.03.20" && make -j4
+#7 CACHED
+
+#8 [ 3/14] WORKDIR /work
+#8 CACHED
+
+#9 [ 6/14] RUN git clone https://github.com/fleetfs/pjdfstest /opt/pjdfstest && cd /opt/pjdfstest     && git checkout "d3beed6f5f15c204a8af3df2f518241931a42e94" && autoreconf -ifs && ./configure && make pjdfstest
+#9 CACHED
+
+#10 [12/14] RUN apt-get update && apt-get install -y --no-install-recommends libnuma-dev     && rm -rf /var/lib/apt/lists/*     && git clone https://github.com/joannekoong/libfuse /opt/libfuse-zc && cd /opt/libfuse-zc     && git checkout "42950a86" && python3 /opt/patch_passthrough_hp.py /opt/libfuse-zc     && python3 /opt/patch_libfuse_zc.py /opt/libfuse-zc     && meson setup build --buildtype=release -Denable-io-uring=true -Dexamples=true          -Dtests=false -Dutils=false -Duseroot=false     && grep -q 'HAVE_URING' build/fuse_config.h     && ninja -C build     && ldd build/example/passthrough_hp | grep -q /opt/libfuse-zc/build
+#10 CACHED
+
+#11 [13/14] RUN apt-get update && apt-get install -y --no-install-recommends e2fsprogs     && rm -rf /var/lib/apt/lists/*
+#11 CACHED
+
+#12 [ 4/14] RUN apt-get update && apt-get install -y --no-install-recommends udev && rm -rf /var/lib/apt/lists/*
+#12 CACHED
+
+#13 [ 7/14] COPY libfuse/patch_passthrough_hp.py /opt/patch_passthrough_hp.py
+#13 CACHED
+
+#14 [ 8/14] RUN git clone https://github.com/libfuse/libfuse /opt/libfuse && cd /opt/libfuse     && git checkout "12de0f60f9ab" && python3 /opt/patch_passthrough_hp.py /opt/libfuse     && meson setup build --buildtype=release -Denable-io-uring=true -Dexamples=true          -Dtests=false -Dutils=false -Duseroot=false     && ninja -C build     && grep -q 'HAVE_URING' build/fuse_config.h     && ldd build/example/passthrough_hp | grep -q /opt/libfuse/build
+#14 CACHED
+
+#15 [ 5/14] RUN apt-get update && apt-get install -y --no-install-recommends       meson ninja-build liburing-dev autoconf automake libtool perl     && rm -rf /var/lib/apt/lists/*     && echo user_allow_other >> /etc/fuse.conf
+#15 CACHED
+
+#16 [ 9/14] RUN apt-get update && apt-get install -y --no-install-recommends       xfsprogs xfslibs-dev uuid-dev uuid-runtime libattr1-dev libacl1-dev libaio-dev attr acl       quota bsdextrautils dbench psmisc libcap2-bin acct libgdbm-dev libgdbm-compat-dev       gawk file bc util-linux     && rm -rf /var/lib/apt/lists/*     && useradd -m fsgqa && useradd -m fsgqa2     && mkdir -p /code && ln -s /tmp/xfstests-logs /code/logs
+#16 CACHED
+
+#17 [11/14] COPY libfuse/patch_libfuse_zc.py /opt/patch_libfuse_zc.py
+#17 CACHED
+
+#18 [14/14] RUN apt-get update && apt-get install -y --no-install-recommends linux-perf ltrace     && rm -rf /var/lib/apt/lists/*     && git clone https://github.com/brendangregg/FlameGraph /opt/FlameGraph     && cd /opt/FlameGraph && git checkout "41fee1f99f9276008b7cd112fca19dc3ea84ac32"
+#18 CACHED
+
+#19 exporting to image
+#19 exporting layers done
+#19 exporting manifest sha256:f702771d0c7d90b3706a938aef08f427bd339a2d6dc807ecd00f841dcf4375f4 0.1s done
+#19 exporting config sha256:2c729f856574102888b39b3aa04f32ee0d6f9b94bf6a26fffb3021ba69ca4cba
+#19 exporting config sha256:2c729f856574102888b39b3aa04f32ee0d6f9b94bf6a26fffb3021ba69ca4cba 0.0s done
+#19 exporting attestation manifest sha256:2ae5c2e007083f68ec535af66d4a59de184de8d839dd1389e2ad122166611f67
+#19 exporting attestation manifest sha256:2ae5c2e007083f68ec535af66d4a59de184de8d839dd1389e2ad122166611f67 0.2s done
+#19 exporting manifest list sha256:7306cf74c8964a70adb409be5ad76a3ecd4e95bb9ae8e5a6d6a921184b816db8 0.1s done
+#19 naming to docker.io/library/fuser-uring-vm:latest
+#19 naming to docker.io/library/fuser-uring-vm:latest 0.0s done
+#19 unpacking to docker.io/library/fuser-uring-vm:latest 0.1s done
+#19 DONE 0.8s
+vm/build.sh
+    Updating crates.io index
+ Downloading crates ...
+  Downloaded cfg_aliases v0.2.2
+  Downloaded cfg-if v1.0.5
+  Downloaded autocfg v1.5.2
+  Downloaded anstream v1.0.1
+  Downloaded clap v4.6.10
+  Downloaded anstyle-parse v1.0.1
+  Downloaded anstyle v1.0.15
+  Downloaded anstyle-query v1.1.6
+  Downloaded utf8parse v0.2.2
+  Downloaded page_size v0.6.0
+  Downloaded scopeguard v1.2.0
+  Downloaded proc-macro-crate v3.5.0
+  Downloaded equivalent v1.0.3
+  Downloaded ref-cast-impl v1.0.27
+  Downloaded errno v0.3.15
+  Downloaded strsim v0.11.1
+  Downloaded is_terminal_polyfill v1.70.2
+  Downloaded colorchoice v1.0.6
+  Downloaded clap_lex v1.1.2
+  Downloaded heck v0.5.0
+  Downloaded ref-cast v1.0.27
+  Downloaded env_filter v2.1.0
+  Downloaded memoffset v0.9.1
+  Downloaded bitflags v2.13.2
+  Downloaded toml_datetime v1.1.3+spec-1.1.0
+  Downloaded num_enum_derive v0.7.6
+  Downloaded num_enum v0.7.6
+  Downloaded lock_api v0.4.14
+  Downloaded rustversion v1.0.23
+  Downloaded pkg-config v0.3.34
+  Downloaded quote v1.0.47
+  Downloaded toml_parser v1.1.7+spec-1.1.0
+  Downloaded tempfile v3.27.0
+  Downloaded clap_derive v4.6.9
+  Downloaded once_cell v1.21.4
+  Downloaded unicode-ident v1.0.27
+  Downloaded getrandom v0.4.4
+  Downloaded serde_derive v1.0.230
+  Downloaded proc-macro2 v1.0.107
+  Downloaded serde_core v1.0.230
+  Downloaded parking_lot v0.12.5
+  Downloaded log v0.4.35
+  Downloaded aho-corasick v1.1.5
+  Downloaded toml_edit v0.25.22+spec-1.1.0
+  Downloaded memchr v2.8.4
+  Downloaded serde v1.0.230
+  Downloaded io-uring v0.7.17
+  Downloaded zerocopy-derive v0.8.66
+  Downloaded regex v1.13.2
+  Downloaded winnow v1.0.5
+  Downloaded hashbrown v0.17.2
+  Downloaded jiff-core v1.1.1
+  Downloaded clap_builder v4.6.10
+  Downloaded indexmap v2.15.0
+  Downloaded rmp-serde v1.3.1
+  Downloaded pin-project-lite v0.2.19
+  Downloaded syn v3.0.10
+  Downloaded num-traits v0.2.19
+  Downloaded syn v2.0.119
+  Downloaded zerocopy v0.8.66
+  Downloaded regex-syntax v0.8.12
+  Downloaded nix v0.32.0
+  Downloaded smallvec v1.16.6
+  Downloaded rmp v0.8.15
+  Downloaded rustix v1.1.6
+  Downloaded parking_lot_core v0.9.12
+  Downloaded env_logger v0.11.13
+  Downloaded fastrand v2.5.0
+  Downloaded regex-automata v0.4.19
+  Downloaded jiff v1.1.1
+  Downloaded libc v0.2.191
+  Downloaded tokio v1.54.2
+  Downloaded linux-raw-sys v0.12.1
+   Compiling proc-macro2 v1.0.107
+   Compiling unicode-ident v1.0.27
+   Compiling quote v1.0.47
+   Compiling autocfg v1.5.2
+   Compiling libc v0.2.191
+   Compiling cfg-if v1.0.5
+   Compiling hashbrown v0.17.2
+   Compiling winnow v1.0.5
+   Compiling memchr v2.8.4
+   Compiling equivalent v1.0.3
+   Compiling bitflags v2.13.2
+   Compiling toml_datetime v1.1.3+spec-1.1.0
+   Compiling utf8parse v0.2.2
+   Compiling indexmap v2.15.0
+   Compiling anstyle-parse v1.0.1
+   Compiling aho-corasick v1.1.5
+   Compiling num-traits v0.2.19
+   Compiling memoffset v0.9.1
+   Compiling rustversion v1.0.23
+   Compiling colorchoice v1.0.6
+   Compiling regex-syntax v0.8.12
+   Compiling cfg_aliases v0.2.2
+   Compiling parking_lot_core v0.9.12
+   Compiling serde_core v1.0.230
+   Compiling anstyle v1.0.15
+   Compiling syn v3.0.10
+   Compiling toml_parser v1.1.7+spec-1.1.0
+   Compiling syn v2.0.119
+   Compiling anstyle-query v1.1.6
+   Compiling is_terminal_polyfill v1.70.2
+   Compiling anstream v1.0.1
+   Compiling nix v0.32.0
+   Compiling toml_edit v0.25.22+spec-1.1.0
+   Compiling regex-automata v0.4.19
+   Compiling scopeguard v1.2.0
+   Compiling pkg-config v0.3.34
+   Compiling proc-macro-crate v3.5.0
+   Compiling smallvec v1.16.6
+   Compiling rustix v1.1.6
+   Compiling getrandom v0.4.4
+   Compiling ref-cast v1.0.27
+   Compiling serde v1.0.230
+   Compiling zerocopy v0.8.66
+   Compiling log v0.4.35
+   Compiling io-uring v0.7.17
+   Compiling fuser v0.20.0 (/work)
+   Compiling lock_api v0.4.14
+   Compiling clap_lex v1.1.2
+   Compiling heck v0.5.0
+   Compiling linux-raw-sys v0.12.1
+   Compiling strsim v0.11.1
+   Compiling jiff-core v1.1.1
+   Compiling clap_builder v4.6.10
+   Compiling regex v1.13.2
+   Compiling jiff v1.1.1
+   Compiling ref-cast-impl v1.0.27
+   Compiling serde_derive v1.0.230
+   Compiling clap_derive v4.6.9
+   Compiling env_filter v2.1.0
+   Compiling rmp v0.8.15
+   Compiling parking_lot v0.12.5
+   Compiling num_enum_derive v0.7.6
+   Compiling zerocopy-derive v0.8.66
+   Compiling page_size v0.6.0
+   Compiling once_cell v1.21.4
+   Compiling fastrand v2.5.0
+   Compiling pin-project-lite v0.2.19
+   Compiling tokio v1.54.2
+   Compiling tempfile v3.27.0
+   Compiling num_enum v0.7.6
+   Compiling env_logger v0.11.13
+   Compiling clap v4.6.10
+   Compiling rmp-serde v1.3.1
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 51.67s
+   Compiling fuser v0.20.0 (/work)
+   Compiling tokio v1.54.2
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 16.52s
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.27
+   Compiling libc v0.2.191
+   Compiling autocfg v1.5.2
+   Compiling cfg-if v1.0.5
+   Compiling equivalent v1.0.3
+   Compiling hashbrown v0.17.2
+   Compiling winnow v1.0.5
+   Compiling memchr v2.8.4
+   Compiling bitflags v2.13.2
+   Compiling toml_datetime v1.1.3+spec-1.1.0
+   Compiling utf8parse v0.2.2
+   Compiling num-traits v0.2.19
+   Compiling memoffset v0.9.1
+   Compiling anstyle-parse v1.0.1
+   Compiling indexmap v2.15.0
+   Compiling colorchoice v1.0.6
+   Compiling cfg_aliases v0.2.2
+   Compiling parking_lot_core v0.9.12
+   Compiling regex-syntax v0.8.12
+   Compiling aho-corasick v1.1.5
+   Compiling syn v3.0.10
+   Compiling toml_parser v1.1.7+spec-1.1.0
+   Compiling syn v2.0.119
+   Compiling anstyle-query v1.1.6
+   Compiling toml_edit v0.25.22+spec-1.1.0
+   Compiling is_terminal_polyfill v1.70.2
+   Compiling rustversion v1.0.23
+   Compiling serde_core v1.0.230
+   Compiling anstyle v1.0.15
+   Compiling proc-macro-crate v3.5.0
+   Compiling anstream v1.0.1
+   Compiling nix v0.32.0
+   Compiling serde v1.0.230
+   Compiling getrandom v0.4.4
+   Compiling zerocopy v0.8.66
+   Compiling scopeguard v1.2.0
+   Compiling ref-cast v1.0.27
+   Compiling log v0.4.35
+   Compiling io-uring v0.7.17
+   Compiling regex-automata v0.4.19
+   Compiling rustix v1.1.6
+   Compiling smallvec v1.16.6
+   Compiling pkg-config v0.3.34
+   Compiling lock_api v0.4.14
+   Compiling fuser v0.20.0 (/work)
+   Compiling jiff-core v1.1.1
+   Compiling strsim v0.11.1
+   Compiling ref-cast-impl v1.0.27
+   Compiling serde_derive v1.0.230
+   Compiling linux-raw-sys v0.12.1
+   Compiling regex v1.13.2
+   Compiling heck v0.5.0
+   Compiling clap_lex v1.1.2
+   Compiling env_filter v2.1.0
+   Compiling clap_builder v4.6.10
+   Compiling num_enum_derive v0.7.6
+   Compiling zerocopy-derive v0.8.66
+   Compiling clap_derive v4.6.9
+   Compiling num_enum v0.7.6
+   Compiling jiff v1.1.1
+   Compiling rmp v0.8.15
+   Compiling parking_lot v0.12.5
+   Compiling page_size v0.6.0
+   Compiling once_cell v1.21.4
+   Compiling fastrand v2.5.0
+   Compiling pin-project-lite v0.2.19
+   Compiling tokio v1.54.2
+   Compiling env_logger v0.11.13
+   Compiling tempfile v3.27.0
+   Compiling clap v4.6.10
+   Compiling rmp-serde v1.3.1
+    Finished `release` profile [optimized] target(s) in 51.04s
+   Compiling fuser v0.20.0 (/work)
+   Compiling tokio v1.54.2
+    Finished `release` profile [optimized] target(s) in 22.20s
+ Downloading crates ...
+  Downloaded anyhow v1.0.105
+  Downloaded tokio-macros v2.7.2
+  Downloaded signal-hook-registry v1.4.9
+  Downloaded socket2 v0.6.7
+  Downloaded mio v1.2.6
+  Downloaded bytes v1.12.2
+   Compiling nix v0.32.0
+   Compiling errno v0.3.15
+   Compiling anyhow v1.0.105
+   Compiling tokio-macros v2.7.2
+   Compiling mio v1.2.6
+   Compiling socket2 v0.6.7
+   Compiling bytes v1.12.2
+   Compiling signal-hook-registry v1.4.9
+   Compiling tokio v1.54.2
+   Compiling fuser-tests v0.0.0 (/work/fuser-tests)
+    Finished `release` profile [optimized] target(s) in 18.17s
+   Compiling fuser v0.20.0 (/work)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 40.20s
+   Compiling fuser v0.20.0 (/work)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 21s
+test binaries:
+/work/target/vm/debug/deps/macos_mount_ready-d32251ac048509f8
+/work/target/vm/debug/deps/macos_nfs_interrupt-8005c9420466554c
+/work/target/vm/debug/deps/macos_mount_lifecycle-04d138421879492b
+/work/target/vm/debug/deps/fuser-d289a8dac37b9e31
+/work/target/vm/debug/deps/fuser-216bf4b800f88bad
+KERNEL=v7.3.9 vm/vm.sh /work/vm/guest/test.sh
+=== probe
+kernel=7.3.9-070309-generic cpus=4 possible=0-3
+enable_uring=Y io_uring_disabled=0
+uid=0 memlock=8192 mem=4002468 kB
+--- PASS probe (0 s)
+=== io_uring smoke
+[2026-12-18T23:45:46Z DEBUG fuser::session] capability FUSE_INIT_RESERVED not supported nor requested
+[2026-12-18T23:45:46Z DEBUG fuser::session] INIT response: ABI 7.44, flags 0x20000400021, max readahead 131072, max write 16777216
+[2026-12-18T23:45:46Z DEBUG fuser::uring::ring] io_uring: ring 0 registered 32 entries
+smoke: hello.txt read over io_uring
+--- PASS io_uring smoke (0 s)
+=== cargo test macos_mount_ready-d32251ac048509f8
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+--- PASS cargo test macos_mount_ready-d32251ac048509f8 (0 s)
+=== cargo test macos_nfs_interrupt-8005c9420466554c
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+--- PASS cargo test macos_nfs_interrupt-8005c9420466554c (0 s)
+=== cargo test macos_mount_lifecycle-04d138421879492b
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+--- PASS cargo test macos_mount_lifecycle-04d138421879492b (0 s)
+=== cargo test fuser-d289a8dac37b9e31
+
+running 653 tests
+....................................................................................... 87/653
+....................................................................................... 174/653
+....................................................................................... 261/653
+....................................................................................... 348/653
+....................................................................................... 435/653
+....................................................................................... 522/653
+....................................................................................... 609/653
+.......i....................................
+test result: ok. 652 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 26.18s
+
+--- PASS cargo test fuser-d289a8dac37b9e31 (27 s)
+=== cargo test fuser-216bf4b800f88bad (tokio)
+
+running 663 tests
+....................................................................................... 87/663
+....................................................................................... 174/663
+....................................................................................... 261/663
+....................................................................................... 348/663
+....................................................................................... 435/663
+....................................................................................... 522/663
+....................................................................................... 609/663
+................i.....................................
+test result: ok. 662 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 25.87s
+
+--- PASS cargo test fuser-216bf4b800f88bad (tokio) (26 s)
+=== fuser-tests linux-io-uring
+enable_uring=true kernel_has_bufpool=true
+Starting hello --io-uring  on /tmp/.tmpsddb3g
+Waiting for mount...
+Running: mount
+Running: mount
+[32mOK read hello.txt[39m
+Running: mount
+Running: umount /tmp/.tmpsddb3g
+Running: mount
+[32mOK read served over io_uring, queue depth 2, mode Bufpool, registered pools false[39m
+Starting hello --io-uring --no-io-uring-bufpool on /tmp/.tmphSpSuZ
+Waiting for mount...
+Running: mount
+Running: mount
+[32mOK read hello.txt[39m
+Running: mount
+Running: umount /tmp/.tmphSpSuZ
+Running: mount
+[32mOK read served over io_uring, queue depth 2, mode PerEntry, registered pools false[39m
+Waiting for mount...
+Running: mount
+Running: mount
+Running: mount
+Running: umount /tmp/.tmpIqyF1B
+Running: mount
+[32mOK 8 concurrent 1 MiB writes with one pool buffer per queue[39m
+Waiting for mount...
+Running: mount
+Running: mount
+Running: mount
+Running: umount /tmp/.tmpKTNRw2
+Running: mount
+[32mOK 8 concurrent 1 MiB reads back with one pool buffer per queue[39m
+Waiting for mount...
+Running: mount
+Running: mount
+Running: mount
+Running: umount /tmp/.tmpd2rZRW
+Running: mount
+[32mOK 8 concurrent creators over --n-threads 4 --io-uring[39m
+Waiting for mount...
+Running: mount
+Running: mount
+Running: mount
+Running: umount /tmp/.tmpdZzvJa
+Running: mount
+[32mOK 8 concurrent creators over --n-threads 4 --io-uring --no-io-uring-bufpool[39m
+Starting hello --io-uring --io-uring-register-bufpool on /tmp/.tmpmMoJ0v
+Waiting for mount...
+Running: mount
+Running: mount
+[32mOK read hello.txt[39m
+Running: mount
+Running: umount /tmp/.tmpmMoJ0v
+Running: mount
+[32mOK read served over io_uring, queue depth 2, mode Bufpool, registered pools true[39m
+Waiting for mount...
+Running: mount
+Running: mount
+Running: mount
+Running: umount /tmp/.tmpk0xwuc
+Running: mount
+[32mOK 8 concurrent 1 MiB writes with one registered pool buffer per queue[39m
+Waiting for mount...
+Running: mount
+Running: mount
+Running: mount
+Running: umount /tmp/.tmpRtaqKz
+Running: mount
+[32mOK 8 concurrent 1 MiB reads back with one registered pool buffer per queue[39m
+Starting simple --io-uring-register-bufpool  with RLIMIT_MEMLOCK 64 KiB as uid 65534
+[32mOK registered pools beyond a 64 KiB RLIMIT_MEMLOCK refused: [2026-12-18T23:46:43.098081553Z ERROR fuser::session] io_uring: registered buffer pools would pin 536870912 bytes (4 queues x 8 buffers x 16777216 bytes), but RLIMIT_MEMLOCK is 65536 bytes; raise it (ulimit -l, LimitMEMLOCK=), grant CAP_IPC_LOCK, or lower max_write or io_uring_bufpool_buffers, or turn off io_uring_register_bufpool[39m
+Starting simple --io-uring-register-bufpool --io-uring-bufpool-buffers 1 with RLIMIT_MEMLOCK 24576 KiB as uid 65534
+[32mOK registered pools beyond a 24576 KiB RLIMIT_MEMLOCK refused: [2026-12-18T23:46:43.139576614Z ERROR fuser::session] io_uring: registered buffer pools would pin 67108864 bytes (4 queues x 1 buffers x 16777216 bytes), but RLIMIT_MEMLOCK is 25165824 bytes; raise it (ulimit -l, LimitMEMLOCK=), grant CAP_IPC_LOCK, or lower max_write or io_uring_bufpool_buffers, or turn off io_uring_register_bufpool[39m
+Starting simple --io-uring-register-bufpool with 4 queues x 31 buffers of 16 MiB
+[32mOK registered pools of more than half of memory refused: [2026-12-18T23:46:43.162306306Z ERROR fuser::session] io_uring: registered buffer pools would pin 2080374784 bytes (4 queues x 31 buffers x 16777216 bytes), more than half of the 4098527232 bytes of memory; lower max_write or io_uring_bufpool_buffers, or turn off io_uring_register_bufpool[39m
+Waiting for mount...
+Running: mount
+Running: mount
+Running: mount
+Running: umount /tmp/.tmpxtGC7E
+Running: mount
+Waiting for mount...
+Running: mount
+Running: mount
+Running: mount
+Running: umount /tmp/.tmpPh6MFf
+Running: mount
+Waiting for mount...
+Running: mount
+Running: mount
+Running: mount
+Running: umount /tmp/.tmpiuBJAu
+Running: mount
+Waiting for mount...
+Running: mount
+Running: mount
+Running: mount
+Running: umount /tmp/.tmpPaJ1Tv
+Running: mount
+ring memory after the metadata workload (depth 8), resident kB:
+  mode                 ring mapping  process
+  PerEntry                       84     5984
+  Bufpool                        84     6060
+  Bufpool, 2 buffers             48     6092
+  Bufpool, registered        524304   531212
+[32mAll io_uring tests passed![39m
+--- PASS fuser-tests linux-io-uring (9 s)
+=== fuser-tests simple
+Data dir: "/tmp/.tmpijTZSk"
+Mount dir: "/tmp/.tmpvilzNC"
+Starting simple filesystem...
+Waiting for mount...
+[2026-12-18T23:46:48.428905949Z INFO  fuser::session] Mounting /tmp/.tmpvilzNC
+[2026-12-18T23:46:48.430363382Z DEBUG fuser::session] capability FUSE_ASYNC_READ enabled
+[2026-12-18T23:46:48.430400037Z DEBUG fuser::session] capability FUSE_POSIX_LOCKS not requested by client
+[2026-12-18T23:46:48.430418850Z DEBUG fuser::session] capability FUSE_FILE_OPS not supported nor requested
+[2026-12-18T23:46:48.430437980Z DEBUG fuser::session] capability FUSE_ATOMIC_O_TRUNC not requested by client
+[2026-12-18T23:46:48.430455843Z DEBUG fuser::session] capability FUSE_EXPORT_SUPPORT not requested by client
+[2026-12-18T23:46:48.430474846Z DEBUG fuser::session] capability FUSE_BIG_WRITES enabled
+[2026-12-18T23:46:48.430491007Z DEBUG fuser::session] capability FUSE_DONT_MASK not requested by client
+[2026-12-18T23:46:48.430504942Z DEBUG fuser::session] capability FUSE_SPLICE_WRITE not requested by client
+[2026-12-18T23:46:48.430522590Z DEBUG fuser::session] capability FUSE_SPLICE_MOVE not requested by client
+[2026-12-18T23:46:48.430538674Z DEBUG fuser::session] capability FUSE_SPLICE_READ not requested by client
+[2026-12-18T23:46:48.430552962Z DEBUG fuser::session] capability FUSE_FLOCK_LOCKS not requested by client
+[2026-12-18T23:46:48.430570462Z DEBUG fuser::session] capability FUSE_HAS_IOCTL_DIR not requested by client
+[2026-12-18T23:46:48.430586869Z DEBUG fuser::session] capability FUSE_AUTO_INVAL_DATA not requested by client
+[2026-12-18T23:46:48.430601662Z DEBUG fuser::session] capability FUSE_DO_READDIRPLUS not requested by client
+[2026-12-18T23:46:48.430619551Z DEBUG fuser::session] capability FUSE_READDIRPLUS_AUTO not requested by client
+[2026-12-18T23:46:48.430636414Z DEBUG fuser::session] capability FUSE_ASYNC_DIO not requested by client
+[2026-12-18T23:46:48.430654047Z DEBUG fuser::session] capability FUSE_WRITEBACK_CACHE not requested by client
+[2026-12-18T23:46:48.430674040Z DEBUG fuser::session] capability FUSE_NO_OPEN_SUPPORT not requested by client
+[2026-12-18T23:46:48.430690857Z DEBUG fuser::session] capability FUSE_PARALLEL_DIROPS not requested by client
+[2026-12-18T23:46:48.430705711Z DEBUG fuser::session] capability FUSE_HANDLE_KILLPRIV not requested by client
+[2026-12-18T23:46:48.430724140Z DEBUG fuser::session] capability FUSE_POSIX_ACL not requested by client
+[2026-12-18T23:46:48.430740376Z DEBUG fuser::session] capability FUSE_ABORT_ERROR not requested by client
+[2026-12-18T23:46:48.430755153Z DEBUG fuser::session] capability FUSE_MAX_PAGES enabled
+[2026-12-18T23:46:48.430771353Z DEBUG fuser::session] capability FUSE_CACHE_SYMLINKS not requested by client
+[2026-12-18T23:46:48.430796740Z DEBUG fuser::session] capability FUSE_NO_OPENDIR_SUPPORT not requested by client
+[2026-12-18T23:46:48.430818482Z DEBUG fuser::session] capability FUSE_EXPLICIT_INVAL_DATA not requested by client
+[2026-12-18T23:46:48.430836481Z DEBUG fuser::session] capability FUSE_MAP_ALIGNMENT not supported nor requested
+[2026-12-18T23:46:48.430852224Z DEBUG fuser::session] capability FUSE_SUBMOUNTS not supported nor requested
+[2026-12-18T23:46:48.430871004Z DEBUG fuser::session] capability FUSE_HANDLE_KILLPRIV_V2 enabled
+[2026-12-18T23:46:48.430887454Z DEBUG fuser::session] capability FUSE_SETXATTR_EXT not requested by client
+[2026-12-18T23:46:48.430906091Z DEBUG fuser::session] capability FUSE_INIT_RESERVED not supported nor requested
+[2026-12-18T23:46:48.430936942Z DEBUG fuser::session] capability FUSE_SECURITY_CTX not requested by client
+[2026-12-18T23:46:48.430958375Z DEBUG fuser::session] capability FUSE_HAS_INODE_DAX not requested by client
+[2026-12-18T23:46:48.430975594Z DEBUG fuser::session] capability FUSE_CREATE_SUPP_GROUP not requested by client
+[2026-12-18T23:46:48.430994450Z DEBUG fuser::session] capability FUSE_HAS_EXPIRE_ONLY not requested by client
+[2026-12-18T23:46:48.431015041Z DEBUG fuser::session] capability FUSE_DIRECT_IO_ALLOW_MMAP not requested by client
+[2026-12-18T23:46:48.431033108Z DEBUG fuser::session] capability FUSE_PASSTHROUGH not requested by client
+[2026-12-18T23:46:48.431048323Z DEBUG fuser::session] capability FUSE_NO_EXPORT_SUPPORT not requested by client
+[2026-12-18T23:46:48.431071359Z DEBUG fuser::session] capability FUSE_HAS_RESEND not requested by client
+[2026-12-18T23:46:48.431088903Z DEBUG fuser::session] capability FUSE_ALLOW_IDMAP not requested by client
+[2026-12-18T23:46:48.431107835Z DEBUG fuser::session] capability FUSE_OVER_IO_URING not requested by client
+[2026-12-18T23:46:48.431125821Z DEBUG fuser::session] capability FUSE_REQUEST_TIMEOUT not requested by client
+[2026-12-18T23:46:48.431142036Z DEBUG fuser::session] capability FUSE_HAS_IO_URING_BUFPOOL not requested by client
+[2026-12-18T23:46:48.431193723Z DEBUG fuser::session] INIT response: ABI 7.44, flags 0x10400021, max readahead 131072, max write 16777216
+Running: mount
+Mount verified successfully
+Testing touch file operations...
+[2026-12-18T23:46:50.433527770Z DEBUG fuser::request] FUSE(  4) ino 0x0000000000000001 LOOKUP name "a" thread=fuser-0
+[2026-12-18T23:46:50.434237357Z DEBUG fuser::request] FUSE(  6) ino 0x0000000000000001 CREATE name "a", mode 0o100644, flags 0x8241 thread=fuser-0
+[2026-12-18T23:46:50.434287151Z DEBUG simple] create() called with INodeNo(1) "a"
+[2026-12-18T23:46:50.434614570Z DEBUG fuser::request] FUSE(  8) ino 0x0000000000000002 FLUSH fh FileHandle(4611686018427387905), lock owner LockOwner(11113841856638997022) thread=fuser-0
+[2026-12-18T23:46:50.434668614Z WARN  fuser] [Not Implemented] flush(ino: INodeNo(
+        0x2,
+    ), fh: 4611686018427387905, lock_owner: LockOwner(11113841856638997022))
+[2026-12-18T23:46:50.434731797Z DEBUG fuser::request] FUSE( 10) ino 0x0000000000000002 RELEASE fh FileHandle(4611686018427387905), flags 0x8001, flush false, lock owner None thread=fuser-0
+[2026-12-18T23:46:50.434886041Z DEBUG fuser::request] FUSE( 12) ino 0x0000000000000001 LOOKUP name "b" thread=fuser-0
+[2026-12-18T23:46:50.434983654Z DEBUG fuser::request] FUSE( 14) ino 0x0000000000000001 CREATE name "b", mode 0o100644, flags 0x8241 thread=fuser-0
+[2026-12-18T23:46:50.435019922Z DEBUG simple] create() called with INodeNo(1) "b"
+[32mOK touch file[39m
+Running: mount
+[2026-12-18T23:46:50.435194464Z DEBUG fuser::request] FUSE( 16) ino 0x0000000000000003 RELEASE fh FileHandle(4611686018427387906), flags 0x8001, flush false, lock owner None thread=fuser-0
+Running: umount /tmp/.tmpvilzNC
+Running: mount
+Waiting for mount...
+Running: mount
+Running: mount
+Running: mount
+Running: umount /tmp/.tmpTGodWs
+Running: mount
+[32mOK 8 concurrent creators over --n-threads 4 [39m
+[32mAll simple tests passed![39m
+--- PASS fuser-tests simple (4 s)
+=== spliced reads over /dev/fuse
+ok   tmpfs bs=4k iflag=direct
+ok   tmpfs bs=4k buffered
+ok   tmpfs bs=8k iflag=direct
+ok   tmpfs bs=8k buffered
+ok   tmpfs bs=64k iflag=direct
+ok   tmpfs bs=64k buffered
+ok   tmpfs bs=128k iflag=direct
+ok   tmpfs bs=128k buffered
+ok   tmpfs bs=1M iflag=direct
+ok   tmpfs bs=1M buffered
+ok   tmpfs: 32 splices for 16 1M reads
+ok   tmpfs cached bs=4k iflag=direct
+ok   tmpfs cached bs=4k buffered
+ok   tmpfs cached bs=8k iflag=direct
+ok   tmpfs cached bs=8k buffered
+ok   tmpfs cached bs=64k iflag=direct
+ok   tmpfs cached bs=64k buffered
+ok   tmpfs cached bs=128k iflag=direct
+ok   tmpfs cached bs=128k buffered
+ok   tmpfs cached bs=1M iflag=direct
+ok   tmpfs cached bs=1M buffered
+ok   tmpfs cached: backing file still cached after a buffered read (67125248 of 67121209)
+ok   tmpfs cached: 32 splices for 16 1M reads
+ok   ext4 bs=4k iflag=direct
+ok   ext4 bs=4k buffered
+ok   ext4 bs=8k iflag=direct
+ok   ext4 bs=8k buffered
+ok   ext4 bs=64k iflag=direct
+ok   ext4 bs=64k buffered
+ok   ext4 bs=128k iflag=direct
+ok   ext4 bs=128k buffered
+ok   ext4 bs=1M iflag=direct
+ok   ext4 bs=1M buffered
+ok   ext4: 32 splices for 16 1M reads
+ok   ext4 cached bs=4k iflag=direct
+ok   ext4 cached bs=4k buffered
+ok   ext4 cached bs=8k iflag=direct
+ok   ext4 cached bs=8k buffered
+ok   ext4 cached bs=64k iflag=direct
+ok   ext4 cached bs=64k buffered
+ok   ext4 cached bs=128k iflag=direct
+ok   ext4 cached bs=128k buffered
+ok   ext4 cached bs=1M iflag=direct
+ok   ext4 cached bs=1M buffered
+ok   ext4 cached: backing file still cached after a buffered read (67125248 of 67121209)
+ok   ext4 cached: 32 splices for 16 1M reads
+ok   ext4 small pipes bs=4k iflag=direct
+ok   ext4 small pipes bs=4k buffered
+ok   ext4 small pipes bs=8k iflag=direct
+ok   ext4 small pipes bs=8k buffered
+ok   ext4 small pipes bs=64k iflag=direct
+ok   ext4 small pipes bs=64k buffered
+ok   ext4 small pipes bs=128k iflag=direct
+ok   ext4 small pipes bs=128k buffered
+ok   ext4 small pipes bs=1M iflag=direct
+ok   ext4 small pipes bs=1M buffered
+ok   ext4 small pipes: 0 splices for 16 1M reads
+splice_check: all ok
+--- PASS spliced reads over /dev/fuse (10 s)
+=== cargo test macos_mount_ready-d32251ac048509f8 (registered pools)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+--- PASS cargo test macos_mount_ready-d32251ac048509f8 (registered pools) (0 s)
+=== cargo test macos_nfs_interrupt-8005c9420466554c (registered pools)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+--- PASS cargo test macos_nfs_interrupt-8005c9420466554c (registered pools) (0 s)
+=== cargo test macos_mount_lifecycle-04d138421879492b (registered pools)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+--- PASS cargo test macos_mount_lifecycle-04d138421879492b (registered pools) (0 s)
+=== cargo test fuser-d289a8dac37b9e31 (registered pools)
+
+running 653 tests
+....................................................................................... 87/653
+....................................................................................... 174/653
+....................................................................................... 261/653
+....................................................................................... 348/653
+....................................................................................... 435/653
+....................................................................................... 522/653
+....................................................................................... 609/653
+......i.....................................
+test result: ok. 652 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 28.89s
+
+--- PASS cargo test fuser-d289a8dac37b9e31 (registered pools) (29 s)
+=== zero-copy reads and writes (zc_passthrough)
+=== zc4: root, --zero-copy --n-threads 4
+ok f0 (0 bytes)
+ok f1 (1 bytes)
+ok f1048577 (1048577 bytes)
+ok f4095 (4095 bytes)
+ok f4096 (4096 bytes)
+ok f4097 (4097 bytes)
+ok f67108864 (67108864 bytes)
+ok hole (3145728 bytes)
+ok sparse (8388608 bytes)
+ok dir/nested (300001 bytes)
+zc_check: 10 files identical through /tmp/zc/mnt/files
+ok fio v4k bs=4k direct=0:   read: IOPS=213k, BW=831MiB/s (872MB/s)(64.0MiB/77msec)
+ok fio v4k bs=4k direct=1:   read: IOPS=224k, BW=877MiB/s (919MB/s)(64.0MiB/73msec)
+ok fio v1m bs=1M direct=0:   read: IOPS=5818, BW=5818MiB/s (6101MB/s)(128MiB/22msec)
+ok fio v1m bs=1M direct=1:   read: IOPS=9142, BW=9143MiB/s (9587MB/s)(128MiB/14msec)
+zc_write_check: 30 files identical in /tmp/zc/backing/writes
+ok fio randwrite bs=4k direct=0:   write: IOPS=110k, BW=430MiB/s (450MB/s)(64.0MiB/149msec); 0 zone resets
+ok fio randwrite bs=4k direct=1:   write: IOPS=118k, BW=460MiB/s (483MB/s)(64.0MiB/139msec); 0 zone resets
+ok fio randwrite bs=1M direct=0:   write: IOPS=3764, BW=3765MiB/s (3948MB/s)(64.0MiB/17msec); 0 zone resets
+ok fio randwrite bs=1M direct=1:   write: IOPS=4000, BW=4000MiB/s (4194MB/s)(64.0MiB/16msec); 0 zone resets
+zc_passthrough: buffered writes to /tmp/zc/backing go to io-wq: zero-copied writes gain only when large
+zc_passthrough: io_uring mode ZeroCopy on 4 rings
+zc_passthrough: 68200 reads, 68200 zero-copied; 0 writes, 33846 zero-copied
+=== zc1: root, --zero-copy --n-threads 1
+ok f0 (0 bytes)
+ok f1 (1 bytes)
+ok f1048577 (1048577 bytes)
+ok f4095 (4095 bytes)
+ok f4096 (4096 bytes)
+ok f4097 (4097 bytes)
+ok f67108864 (67108864 bytes)
+ok hole (3145728 bytes)
+ok sparse (8388608 bytes)
+ok dir/nested (300001 bytes)
+zc_check: 10 files identical through /tmp/zc/mnt/files
+ok fio v4k bs=4k direct=0:   read: IOPS=66.9k, BW=261MiB/s (274MB/s)(64.0MiB/245msec)
+ok fio v4k bs=4k direct=1:   read: IOPS=70.0k, BW=274MiB/s (287MB/s)(64.0MiB/234msec)
+ok fio v1m bs=1M direct=0:   read: IOPS=3368, BW=3368MiB/s (3532MB/s)(128MiB/38msec)
+ok fio v1m bs=1M direct=1:   read: IOPS=6400, BW=6400MiB/s (6711MB/s)(128MiB/20msec)
+zc_write_check: 30 files identical in /tmp/zc/backing/writes
+ok fio randwrite bs=4k direct=0:   write: IOPS=33.2k, BW=130MiB/s (136MB/s)(64.0MiB/494msec); 0 zone resets
+ok fio randwrite bs=4k direct=1:   write: IOPS=34.0k, BW=133MiB/s (139MB/s)(64.0MiB/482msec); 0 zone resets
+ok fio randwrite bs=1M direct=0:   write: IOPS=2133, BW=2133MiB/s (2237MB/s)(64.0MiB/30msec); 0 zone resets
+ok fio randwrite bs=1M direct=1:   write: IOPS=3368, BW=3368MiB/s (3532MB/s)(64.0MiB/19msec); 0 zone resets
+zc_passthrough: buffered writes to /tmp/zc/backing go to io-wq: zero-copied writes gain only when large
+zc_passthrough: io_uring mode ZeroCopy on 1 rings
+zc_passthrough: 68200 reads, 68200 zero-copied; 0 writes, 33841 zero-copied
+=== zc2-128k: root, --zero-copy --n-threads 2 --max-write 131072
+ok f0 (0 bytes)
+ok f1 (1 bytes)
+ok f1048577 (1048577 bytes)
+ok f4095 (4095 bytes)
+ok f4096 (4096 bytes)
+ok f4097 (4097 bytes)
+ok f67108864 (67108864 bytes)
+ok hole (3145728 bytes)
+ok sparse (8388608 bytes)
+ok dir/nested (300001 bytes)
+zc_check: 10 files identical through /tmp/zc/mnt/files
+ok fio v4k bs=4k direct=0:   read: IOPS=71.9k, BW=281MiB/s (294MB/s)(64.0MiB/228msec)
+ok fio v4k bs=4k direct=1:   read: IOPS=87.6k, BW=342MiB/s (359MB/s)(64.0MiB/187msec)
+ok fio v1m bs=1M direct=0:   read: IOPS=3121, BW=3122MiB/s (3274MB/s)(128MiB/41msec)
+ok fio v1m bs=1M direct=1:   read: IOPS=4413, BW=4414MiB/s (4628MB/s)(128MiB/29msec)
+zc_write_check: 30 files identical in /tmp/zc/backing/writes
+ok fio randwrite bs=4k direct=0:   write: IOPS=36.1k, BW=141MiB/s (148MB/s)(64.0MiB/454msec); 0 zone resets
+ok fio randwrite bs=4k direct=1:   write: IOPS=35.5k, BW=139MiB/s (145MB/s)(64.0MiB/462msec); 0 zone resets
+ok fio randwrite bs=1M direct=0:   write: IOPS=2370, BW=2370MiB/s (2486MB/s)(64.0MiB/27msec); 0 zone resets
+ok fio randwrite bs=1M direct=1:   write: IOPS=2782, BW=2783MiB/s (2918MB/s)(64.0MiB/23msec); 0 zone resets
+zc_passthrough: buffered writes to /tmp/zc/backing go to io-wq: zero-copied writes gain only when large
+zc_passthrough: io_uring mode ZeroCopy on 2 rings
+zc_passthrough: 74580 reads, 74580 zero-copied; 0 writes, 36627 zero-copied
+=== zc4-reg: root, --zero-copy --io-uring-register-bufpool --n-threads 4 --max-write 1048576
+ok f0 (0 bytes)
+ok f1 (1 bytes)
+ok f1048577 (1048577 bytes)
+ok f4095 (4095 bytes)
+ok f4096 (4096 bytes)
+ok f4097 (4097 bytes)
+ok f67108864 (67108864 bytes)
+ok hole (3145728 bytes)
+ok sparse (8388608 bytes)
+ok dir/nested (300001 bytes)
+zc_check: 10 files identical through /tmp/zc/mnt/files
+ok fio v4k bs=4k direct=0:   read: IOPS=131k, BW=512MiB/s (537MB/s)(64.0MiB/125msec)
+ok fio v4k bs=4k direct=1:   read: IOPS=164k, BW=640MiB/s (671MB/s)(64.0MiB/100msec)
+ok fio v1m bs=1M direct=0:   read: IOPS=5333, BW=5333MiB/s (5592MB/s)(128MiB/24msec)
+ok fio v1m bs=1M direct=1:   read: IOPS=9142, BW=9143MiB/s (9587MB/s)(128MiB/14msec)
+zc_write_check: 30 files identical in /tmp/zc/backing/writes
+ok fio randwrite bs=4k direct=0:   write: IOPS=98.7k, BW=386MiB/s (404MB/s)(64.0MiB/166msec); 0 zone resets
+ok fio randwrite bs=4k direct=1:   write: IOPS=98.1k, BW=383MiB/s (402MB/s)(64.0MiB/167msec); 0 zone resets
+ok fio randwrite bs=1M direct=0:   write: IOPS=2909, BW=2909MiB/s (3050MB/s)(64.0MiB/22msec); 0 zone resets
+ok fio randwrite bs=1M direct=1:   write: IOPS=4571, BW=4571MiB/s (4793MB/s)(64.0MiB/14msec); 0 zone resets
+zc_passthrough: buffered writes to /tmp/zc/backing go to io-wq: zero-copied writes gain only when large
+zc_passthrough: io_uring mode ZeroCopy on 4 rings
+zc_passthrough: 68200 reads, 68200 zero-copied; 0 writes, 33845 zero-copied
+=== zc4-wb: root, --zero-copy --writeback --n-threads 4
+ok f0 (0 bytes)
+ok f1 (1 bytes)
+ok f1048577 (1048577 bytes)
+ok f4095 (4095 bytes)
+ok f4096 (4096 bytes)
+ok f4097 (4097 bytes)
+ok f67108864 (67108864 bytes)
+ok hole (3145728 bytes)
+ok sparse (8388608 bytes)
+ok dir/nested (300001 bytes)
+zc_check: 10 files identical through /tmp/zc/mnt/files
+ok fio v4k bs=4k direct=0:   read: IOPS=197k, BW=771MiB/s (809MB/s)(64.0MiB/83msec)
+ok fio v4k bs=4k direct=1:   read: IOPS=193k, BW=753MiB/s (790MB/s)(64.0MiB/85msec)
+ok fio v1m bs=1M direct=0:   read: IOPS=4923, BW=4923MiB/s (5162MB/s)(128MiB/26msec)
+ok fio v1m bs=1M direct=1:   read: IOPS=9142, BW=9143MiB/s (9587MB/s)(128MiB/14msec)
+zc_write_check: 30 files identical in /tmp/zc/backing/writes
+ok fio randwrite bs=4k direct=0:   write: IOPS=102k, BW=398MiB/s (417MB/s)(64.0MiB/161msec); 0 zone resets
+ok fio randwrite bs=4k direct=1:   write: IOPS=99.9k, BW=390MiB/s (409MB/s)(64.0MiB/164msec); 0 zone resets
+ok fio randwrite bs=1M direct=0:   write: IOPS=1207, BW=1208MiB/s (1266MB/s)(64.0MiB/53msec); 0 zone resets
+ok fio randwrite bs=1M direct=1:   write: IOPS=4000, BW=4000MiB/s (4194MB/s)(64.0MiB/16msec); 0 zone resets
+zc_passthrough: buffered writes to /tmp/zc/backing go to io-wq: zero-copied writes gain only when large
+zc_passthrough: io_uring mode ZeroCopy on 4 rings
+zc_passthrough: 68233 reads, 68233 zero-copied; 0 writes, 29957 zero-copied
+=== zc4-adaptive: root, --zero-copy --io-uring-zero-copy-adaptive --n-threads 4
+ok f0 (0 bytes)
+ok f1 (1 bytes)
+ok f1048577 (1048577 bytes)
+ok f4095 (4095 bytes)
+ok f4096 (4096 bytes)
+ok f4097 (4097 bytes)
+ok f67108864 (67108864 bytes)
+ok hole (3145728 bytes)
+ok sparse (8388608 bytes)
+ok dir/nested (300001 bytes)
+zc_check: 10 files identical through /tmp/zc/mnt/files
+ok fio v4k bs=4k direct=0:   read: IOPS=228k, BW=889MiB/s (932MB/s)(64.0MiB/72msec)
+ok fio v4k bs=4k direct=1:   read: IOPS=231k, BW=901MiB/s (945MB/s)(64.0MiB/71msec)
+ok fio v1m bs=1M direct=0:   read: IOPS=4923, BW=4923MiB/s (5162MB/s)(128MiB/26msec)
+ok fio v1m bs=1M direct=1:   read: IOPS=9846, BW=9846MiB/s (10.3GB/s)(128MiB/13msec)
+zc_write_check: 30 files identical in /tmp/zc/backing/writes
+ok fio randwrite bs=4k direct=0:   write: IOPS=99.3k, BW=388MiB/s (407MB/s)(64.0MiB/165msec); 0 zone resets
+ok fio randwrite bs=4k direct=1:   write: IOPS=102k, BW=398MiB/s (417MB/s)(64.0MiB/161msec); 0 zone resets
+ok fio randwrite bs=1M direct=0:   write: IOPS=3555, BW=3556MiB/s (3728MB/s)(64.0MiB/18msec); 0 zone resets
+ok fio randwrite bs=1M direct=1:   write: IOPS=3764, BW=3765MiB/s (3948MB/s)(64.0MiB/17msec); 0 zone resets
+zc_passthrough: buffered writes to /tmp/zc/backing go to io-wq: zero-copied writes gain only when large
+zc_passthrough: io_uring mode ZeroCopy on 4 rings
+zc_passthrough: 68200 reads, 68200 zero-copied; 0 writes, 33848 zero-copied
+=== zc2-128k-adaptive: root, --zero-copy --io-uring-zero-copy-adaptive --n-threads 2 --max-write 131072
+ok f0 (0 bytes)
+ok f1 (1 bytes)
+ok f1048577 (1048577 bytes)
+ok f4095 (4095 bytes)
+ok f4096 (4096 bytes)
+ok f4097 (4097 bytes)
+ok f67108864 (67108864 bytes)
+ok hole (3145728 bytes)
+ok sparse (8388608 bytes)
+ok dir/nested (300001 bytes)
+zc_check: 10 files identical through /tmp/zc/mnt/files
+ok fio v4k bs=4k direct=0:   read: IOPS=94.2k, BW=368MiB/s (386MB/s)(64.0MiB/174msec)
+ok fio v4k bs=4k direct=1:   read: IOPS=113k, BW=441MiB/s (463MB/s)(64.0MiB/145msec)
+ok fio v1m bs=1M direct=0:   read: IOPS=3200, BW=3200MiB/s (3355MB/s)(128MiB/40msec)
+ok fio v1m bs=1M direct=1:   read: IOPS=4571, BW=4571MiB/s (4793MB/s)(128MiB/28msec)
+zc_write_check: 30 files identical in /tmp/zc/backing/writes
+ok fio randwrite bs=4k direct=0:   write: IOPS=44.2k, BW=173MiB/s (181MB/s)(64.0MiB/371msec); 0 zone resets
+ok fio randwrite bs=4k direct=1:   write: IOPS=36.8k, BW=144MiB/s (151MB/s)(64.0MiB/445msec); 0 zone resets
+ok fio randwrite bs=1M direct=0:   write: IOPS=1939, BW=1939MiB/s (2034MB/s)(64.0MiB/33msec); 0 zone resets
+ok fio randwrite bs=1M direct=1:   write: IOPS=2560, BW=2560MiB/s (2684MB/s)(64.0MiB/25msec); 0 zone resets
+zc_passthrough: buffered writes to /tmp/zc/backing go to io-wq: zero-copied writes gain only when large
+zc_passthrough: io_uring mode ZeroCopy on 2 rings
+zc_passthrough: 74576 reads, 74576 zero-copied; 0 writes, 36617 zero-copied
+=== zc4-data: root, --zero-copy --reply-data --bounce-writes --n-threads 4
+ok f0 (0 bytes)
+ok f1 (1 bytes)
+ok f1048577 (1048577 bytes)
+ok f4095 (4095 bytes)
+ok f4096 (4096 bytes)
+ok f4097 (4097 bytes)
+ok f67108864 (67108864 bytes)
+ok hole (3145728 bytes)
+ok sparse (8388608 bytes)
+ok dir/nested (300001 bytes)
+zc_check: 10 files identical through /tmp/zc/mnt/files
+ok fio v4k bs=4k direct=0:   read: IOPS=159k, BW=621MiB/s (652MB/s)(64.0MiB/103msec)
+ok fio v4k bs=4k direct=1:   read: IOPS=197k, BW=771MiB/s (809MB/s)(64.0MiB/83msec)
+ok fio v1m bs=1M direct=0:   read: IOPS=3200, BW=3200MiB/s (3355MB/s)(128MiB/40msec)
+ok fio v1m bs=1M direct=1:   read: IOPS=6736, BW=6737MiB/s (7064MB/s)(128MiB/19msec)
+zc_write_check: 30 files identical in /tmp/zc/backing/writes
+ok fio randwrite bs=4k direct=0:   write: IOPS=87.6k, BW=342MiB/s (359MB/s)(64.0MiB/187msec); 0 zone resets
+ok fio randwrite bs=4k direct=1:   write: IOPS=85.3k, BW=333MiB/s (350MB/s)(64.0MiB/192msec); 0 zone resets
+ok fio randwrite bs=1M direct=0:   write: IOPS=3047, BW=3048MiB/s (3196MB/s)(64.0MiB/21msec); 0 zone resets
+ok fio randwrite bs=1M direct=1:   write: IOPS=3368, BW=3368MiB/s (3532MB/s)(64.0MiB/19msec); 0 zone resets
+zc_passthrough: buffered writes to /tmp/zc/backing go to io-wq: zero-copied writes gain only when large
+zc_passthrough: io_uring mode ZeroCopy on 4 rings
+[2026-12-18T23:48:17Z WARN  fuser::uring::ring] io_uring: a zero-copied read was answered with bytes, not ReplyData::read_from; they are copied through ring 1's bounce file
+[2026-12-18T23:48:17Z WARN  fuser::uring::ring] io_uring: a zero-copied read was answered with bytes, not ReplyData::read_from; they are copied through ring 3's bounce file
+[2026-12-18T23:48:18Z WARN  fuser::uring::ring] io_uring: a zero-copied read was answered with bytes, not ReplyData::read_from; they are copied through ring 0's bounce file
+[2026-12-18T23:48:18Z WARN  fuser::uring::ring] io_uring: a zero-copied read was answered with bytes, not ReplyData::read_from; they are copied through ring 2's bounce file
+[2026-12-18T23:48:20Z WARN  fuser::uring::ring] io_uring: a zero-copied write was answered without write_zero_copy writing it; its pages are copied through ring 2's bounce file for Filesystem::write
+[2026-12-18T23:48:20Z WARN  fuser::uring::ring] io_uring: a zero-copied write was answered without write_zero_copy writing it; its pages are copied through ring 0's bounce file for Filesystem::write
+[2026-12-18T23:48:21Z WARN  fuser::uring::ring] io_uring: a zero-copied write was answered without write_zero_copy writing it; its pages are copied through ring 1's bounce file for Filesystem::write
+[2026-12-18T23:48:21Z WARN  fuser::uring::ring] io_uring: a zero-copied write was answered without write_zero_copy writing it; its pages are copied through ring 3's bounce file for Filesystem::write
+zc_passthrough: 68200 reads, 68200 zero-copied; 33852 writes, 33852 zero-copied
+=== zc4-noopt: root, --zero-copy --no-zero-copy-writes --n-threads 4
+ok f0 (0 bytes)
+ok f1 (1 bytes)
+ok f1048577 (1048577 bytes)
+ok f4095 (4095 bytes)
+ok f4096 (4096 bytes)
+ok f4097 (4097 bytes)
+ok f67108864 (67108864 bytes)
+ok hole (3145728 bytes)
+ok sparse (8388608 bytes)
+ok dir/nested (300001 bytes)
+zc_check: 10 files identical through /tmp/zc/mnt/files
+ok fio v4k bs=4k direct=0:   read: IOPS=195k, BW=762MiB/s (799MB/s)(64.0MiB/84msec)
+ok fio v4k bs=4k direct=1:   read: IOPS=216k, BW=842MiB/s (883MB/s)(64.0MiB/76msec)
+ok fio v1m bs=1M direct=0:   read: IOPS=5120, BW=5120MiB/s (5369MB/s)(128MiB/25msec)
+ok fio v1m bs=1M direct=1:   read: IOPS=9142, BW=9143MiB/s (9587MB/s)(128MiB/14msec)
+zc_write_check: 30 files identical in /tmp/zc/backing/writes
+ok fio randwrite bs=4k direct=0:   write: IOPS=124k, BW=485MiB/s (508MB/s)(64.0MiB/132msec); 0 zone resets
+ok fio randwrite bs=4k direct=1:   write: IOPS=131k, BW=512MiB/s (537MB/s)(64.0MiB/125msec); 0 zone resets
+ok fio randwrite bs=1M direct=0:   write: IOPS=2782, BW=2783MiB/s (2918MB/s)(64.0MiB/23msec); 0 zone resets
+ok fio randwrite bs=1M direct=1:   write: IOPS=3200, BW=3200MiB/s (3355MB/s)(64.0MiB/20msec); 0 zone resets
+zc_passthrough: buffered writes to /tmp/zc/backing go to io-wq: zero-copied writes gain only when large
+zc_passthrough: io_uring mode ZeroCopy on 4 rings
+zc_passthrough: 68200 reads, 34779 zero-copied; 33847 writes, 0 zero-copied
+=== zc4-dio: root, --zero-copy --direct-io --n-threads 4
+ok f0 (0 bytes)
+ok f1 (1 bytes)
+ok f1048577 (1048577 bytes)
+ok f4095 (4095 bytes)
+ok f4096 (4096 bytes)
+ok f4097 (4097 bytes)
+ok f67108864 (67108864 bytes)
+ok hole (3145728 bytes)
+ok sparse (8388608 bytes)
+ok dir/nested (300001 bytes)
+zc_check: 10 files identical through /tmp/zc/mnt/files
+ok fio v4k bs=4k direct=0:   read: IOPS=202k, BW=790MiB/s (829MB/s)(64.0MiB/81msec)
+ok fio v4k bs=4k direct=1:   read: IOPS=218k, BW=853MiB/s (895MB/s)(64.0MiB/75msec)
+ok fio v1m bs=1M direct=0:   read: IOPS=5565, BW=5565MiB/s (5836MB/s)(128MiB/23msec)
+ok fio v1m bs=1M direct=1:   read: IOPS=10.7k, BW=10.4GiB/s (11.2GB/s)(128MiB/12msec)
+zc_write_check: 30 files identical in /tmp/zc/backing/writes
+ok fio randwrite bs=4k direct=0:   write: IOPS=93.6k, BW=366MiB/s (383MB/s)(64.0MiB/175msec); 0 zone resets
+ok fio randwrite bs=4k direct=1:   write: IOPS=176k, BW=688MiB/s (722MB/s)(64.0MiB/93msec); 0 zone resets
+ok fio randwrite bs=1M direct=0:   write: IOPS=3368, BW=3368MiB/s (3532MB/s)(64.0MiB/19msec); 0 zone resets
+ok fio randwrite bs=1M direct=1:   write: IOPS=4571, BW=4571MiB/s (4793MB/s)(64.0MiB/14msec); 0 zone resets
+zc_passthrough: buffered writes to /tmp/zc/backing go to io-wq: zero-copied writes gain only when large
+zc_passthrough: io_uring mode ZeroCopy on 4 rings
+zc_passthrough: 68524 reads, 68524 zero-copied; 0 writes, 33843 zero-copied
+=== user: nobody, --zero-copy --n-threads 4
+ok f0 (0 bytes)
+ok f1 (1 bytes)
+ok f1048577 (1048577 bytes)
+ok f4095 (4095 bytes)
+ok f4096 (4096 bytes)
+ok f4097 (4097 bytes)
+ok f67108864 (67108864 bytes)
+ok hole (3145728 bytes)
+ok sparse (8388608 bytes)
+ok dir/nested (300001 bytes)
+zc_check: 10 files identical through /tmp/zc/mnt/files
+ok fio v4k bs=4k direct=0:   read: IOPS=282k, BW=1103MiB/s (1157MB/s)(64.0MiB/58msec)
+ok fio v4k bs=4k direct=1:   read: IOPS=241k, BW=941MiB/s (987MB/s)(64.0MiB/68msec)
+ok fio v1m bs=1M direct=0:   read: IOPS=3764, BW=3765MiB/s (3948MB/s)(128MiB/34msec)
+ok fio v1m bs=1M direct=1:   read: IOPS=6400, BW=6400MiB/s (6711MB/s)(128MiB/20msec)
+zc_write_check: 30 files identical in /tmp/zc/backing/writes
+ok fio randwrite bs=4k direct=0:   write: IOPS=128k, BW=500MiB/s (524MB/s)(64.0MiB/128msec); 0 zone resets
+ok fio randwrite bs=4k direct=1:   write: IOPS=126k, BW=492MiB/s (516MB/s)(64.0MiB/130msec); 0 zone resets
+ok fio randwrite bs=1M direct=0:   write: IOPS=3200, BW=3200MiB/s (3355MB/s)(64.0MiB/20msec); 0 zone resets
+ok fio randwrite bs=1M direct=1:   write: IOPS=4266, BW=4267MiB/s (4474MB/s)(64.0MiB/15msec); 0 zone resets
+zc_passthrough: cannot probe buffered writes to /tmp/zc/backing: Permission denied (os error 13)
+[2026-12-18T23:48:35Z WARN  fuser::uring::ring] io_uring: zero-copy needs CAP_SYS_ADMIN; using buffer pools
+zc_passthrough: io_uring mode Bufpool on 4 rings
+zc_passthrough: 68200 reads, 0 zero-copied; 33848 writes, 0 zero-copied
+=== user-data: nobody, --zero-copy --reply-data --bounce-writes --n-threads 4
+ok f0 (0 bytes)
+ok f1 (1 bytes)
+ok f1048577 (1048577 bytes)
+ok f4095 (4095 bytes)
+ok f4096 (4096 bytes)
+ok f4097 (4097 bytes)
+ok f67108864 (67108864 bytes)
+ok hole (3145728 bytes)
+ok sparse (8388608 bytes)
+ok dir/nested (300001 bytes)
+zc_check: 10 files identical through /tmp/zc/mnt/files
+ok fio v4k bs=4k direct=0:   read: IOPS=256k, BW=1000MiB/s (1049MB/s)(64.0MiB/64msec)
+ok fio v4k bs=4k direct=1:   read: IOPS=293k, BW=1143MiB/s (1198MB/s)(64.0MiB/56msec)
+ok fio v1m bs=1M direct=0:   read: IOPS=3368, BW=3368MiB/s (3532MB/s)(128MiB/38msec)
+ok fio v1m bs=1M direct=1:   read: IOPS=5565, BW=5565MiB/s (5836MB/s)(128MiB/23msec)
+zc_write_check: 30 files identical in /tmp/zc/backing/writes
+ok fio randwrite bs=4k direct=0:   write: IOPS=127k, BW=496MiB/s (520MB/s)(64.0MiB/129msec); 0 zone resets
+ok fio randwrite bs=4k direct=1:   write: IOPS=125k, BW=489MiB/s (512MB/s)(64.0MiB/131msec); 0 zone resets
+ok fio randwrite bs=1M direct=0:   write: IOPS=3368, BW=3368MiB/s (3532MB/s)(64.0MiB/19msec); 0 zone resets
+ok fio randwrite bs=1M direct=1:   write: IOPS=3368, BW=3368MiB/s (3532MB/s)(64.0MiB/19msec); 0 zone resets
+zc_passthrough: cannot probe buffered writes to /tmp/zc/backing: Permission denied (os error 13)
+[2026-12-18T23:48:41Z WARN  fuser::uring::ring] io_uring: zero-copy needs CAP_SYS_ADMIN; using buffer pools
+zc_passthrough: io_uring mode Bufpool on 4 rings
+zc_passthrough: 68200 reads, 0 zero-copied; 33850 writes, 0 zero-copied
+=== pool: root, --io-uring --n-threads 4
+ok f0 (0 bytes)
+ok f1 (1 bytes)
+ok f1048577 (1048577 bytes)
+ok f4095 (4095 bytes)
+ok f4096 (4096 bytes)
+ok f4097 (4097 bytes)
+ok f67108864 (67108864 bytes)
+ok hole (3145728 bytes)
+ok sparse (8388608 bytes)
+ok dir/nested (300001 bytes)
+zc_check: 10 files identical through /tmp/zc/mnt/files
+ok fio v4k bs=4k direct=0:   read: IOPS=278k, BW=1085MiB/s (1137MB/s)(64.0MiB/59msec)
+ok fio v4k bs=4k direct=1:   read: IOPS=309k, BW=1208MiB/s (1266MB/s)(64.0MiB/53msec)
+ok fio v1m bs=1M direct=0:   read: IOPS=4000, BW=4000MiB/s (4194MB/s)(128MiB/32msec)
+ok fio v1m bs=1M direct=1:   read: IOPS=7529, BW=7529MiB/s (7895MB/s)(128MiB/17msec)
+zc_write_check: 30 files identical in /tmp/zc/backing/writes
+ok fio randwrite bs=4k direct=0:   write: IOPS=120k, BW=467MiB/s (490MB/s)(64.0MiB/137msec); 0 zone resets
+ok fio randwrite bs=4k direct=1:   write: IOPS=78.4k, BW=306MiB/s (321MB/s)(64.0MiB/209msec); 0 zone resets
+ok fio randwrite bs=1M direct=0:   write: IOPS=2370, BW=2370MiB/s (2486MB/s)(64.0MiB/27msec); 0 zone resets
+ok fio randwrite bs=1M direct=1:   write: IOPS=2909, BW=2909MiB/s (3050MB/s)(64.0MiB/22msec); 0 zone resets
+zc_passthrough: io_uring mode Bufpool on 4 rings
+zc_passthrough: 68200 reads, 0 zero-copied; 33845 writes, 0 zero-copied
+=== entry: root, --io-uring --no-io-uring-bufpool --n-threads 4
+ok f0 (0 bytes)
+ok f1 (1 bytes)
+ok f1048577 (1048577 bytes)
+ok f4095 (4095 bytes)
+ok f4096 (4096 bytes)
+ok f4097 (4097 bytes)
+ok f67108864 (67108864 bytes)
+ok hole (3145728 bytes)
+ok sparse (8388608 bytes)
+ok dir/nested (300001 bytes)
+zc_check: 10 files identical through /tmp/zc/mnt/files
+ok fio v4k bs=4k direct=0:   read: IOPS=231k, BW=901MiB/s (945MB/s)(64.0MiB/71msec)
+ok fio v4k bs=4k direct=1:   read: IOPS=224k, BW=877MiB/s (919MB/s)(64.0MiB/73msec)
+ok fio v1m bs=1M direct=0:   read: IOPS=3657, BW=3657MiB/s (3835MB/s)(128MiB/35msec)
+ok fio v1m bs=1M direct=1:   read: IOPS=7529, BW=7529MiB/s (7895MB/s)(128MiB/17msec)
+zc_write_check: 30 files identical in /tmp/zc/backing/writes
+ok fio randwrite bs=4k direct=0:   write: IOPS=118k, BW=460MiB/s (483MB/s)(64.0MiB/139msec); 0 zone resets
+ok fio randwrite bs=4k direct=1:   write: IOPS=133k, BW=520MiB/s (546MB/s)(64.0MiB/123msec); 0 zone resets
+ok fio randwrite bs=1M direct=0:   write: IOPS=3368, BW=3368MiB/s (3532MB/s)(64.0MiB/19msec); 0 zone resets
+ok fio randwrite bs=1M direct=1:   write: IOPS=4000, BW=4000MiB/s (4194MB/s)(64.0MiB/16msec); 0 zone resets
+zc_passthrough: io_uring mode PerEntry on 4 rings
+zc_passthrough: 68200 reads, 0 zero-copied; 33849 writes, 0 zero-copied
+zc passed on 7.3.9-070309-generic
+--- PASS zero-copy reads and writes (zc_passthrough) (89 s)
+=== zero-copy reads and writes (async_zc_passthrough)
+=== zc4: root, --zero-copy --n-threads 4
+ok f0 (0 bytes)
+ok f1 (1 bytes)
+ok f1048577 (1048577 bytes)
+ok f4095 (4095 bytes)
+ok f4096 (4096 bytes)
+ok f4097 (4097 bytes)
+ok f67108864 (67108864 bytes)
+ok hole (3145728 bytes)
+ok sparse (8388608 bytes)
+ok dir/nested (300001 bytes)
+zc_check: 10 files identical through /tmp/zc/mnt/files
+ok fio v4k bs=4k direct=0:   read: IOPS=174k, BW=681MiB/s (714MB/s)(64.0MiB/94msec)
+ok fio v4k bs=4k direct=1:   read: IOPS=184k, BW=719MiB/s (754MB/s)(64.0MiB/89msec)
+ok fio v1m bs=1M direct=0:   read: IOPS=5120, BW=5120MiB/s (5369MB/s)(128MiB/25msec)
+ok fio v1m bs=1M direct=1:   read: IOPS=8533, BW=8533MiB/s (8948MB/s)(128MiB/15msec)
+zc_write_check: 30 files identical in /tmp/zc/backing/writes
+ok fio randwrite bs=4k direct=0:   write: IOPS=169k, BW=660MiB/s (692MB/s)(64.0MiB/97msec); 0 zone resets
+ok fio randwrite bs=4k direct=1:   write: IOPS=158k, BW=615MiB/s (645MB/s)(64.0MiB/104msec); 0 zone resets
+ok fio randwrite bs=1M direct=0:   write: IOPS=3555, BW=3556MiB/s (3728MB/s)(64.0MiB/18msec); 0 zone resets
+ok fio randwrite bs=1M direct=1:   write: IOPS=4923, BW=4923MiB/s (5162MB/s)(64.0MiB/13msec); 0 zone resets
+async_zc_passthrough: io_uring mode ZeroCopy on 4 rings
+[2026-12-18T23:49:01Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae2,
+    ), fh: 9, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:01Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae6,
+    ), fh: 15, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:01Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae3,
+    ), fh: 21, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:01Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae4,
+    ), fh: 27, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:01Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae5,
+    ), fh: 33, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:01Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae7,
+    ), fh: 39, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:01Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae9,
+    ), fh: 45, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:01Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae8,
+    ), fh: 51, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:01Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7aea,
+    ), fh: 57, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:03Z WARN  fuser::asynchronous] [Not Implemented] getxattr(ino: INodeNo(
+        0x7af8,
+    ), name: "security.capability")
+[2026-12-18T23:49:05Z WARN  fuser::asynchronous] [Not Implemented] fallocate(ino: INodeNo(
+        0x7b13,
+    ), fh: 138, offset: 0, length: 16777216, mode: FallocateFlags(0x0))
+async_zc_passthrough: 68200 reads, 68200 zero-copied; 0 writes, 33845 zero-copied
+=== zc1: root, --zero-copy --n-threads 1
+ok f0 (0 bytes)
+ok f1 (1 bytes)
+ok f1048577 (1048577 bytes)
+ok f4095 (4095 bytes)
+ok f4096 (4096 bytes)
+ok f4097 (4097 bytes)
+ok f67108864 (67108864 bytes)
+ok hole (3145728 bytes)
+ok sparse (8388608 bytes)
+ok dir/nested (300001 bytes)
+zc_check: 10 files identical through /tmp/zc/mnt/files
+ok fio v4k bs=4k direct=0:   read: IOPS=47.5k, BW=186MiB/s (195MB/s)(64.0MiB/345msec)
+ok fio v4k bs=4k direct=1:   read: IOPS=49.3k, BW=193MiB/s (202MB/s)(64.0MiB/332msec)
+ok fio v1m bs=1M direct=0:   read: IOPS=3121, BW=3122MiB/s (3274MB/s)(128MiB/41msec)
+ok fio v1m bs=1M direct=1:   read: IOPS=6736, BW=6737MiB/s (7064MB/s)(128MiB/19msec)
+zc_write_check: 30 files identical in /tmp/zc/backing/writes
+ok fio randwrite bs=4k direct=0:   write: IOPS=49.8k, BW=195MiB/s (204MB/s)(64.0MiB/329msec); 0 zone resets
+ok fio randwrite bs=4k direct=1:   write: IOPS=53.4k, BW=208MiB/s (219MB/s)(64.0MiB/307msec); 0 zone resets
+ok fio randwrite bs=1M direct=0:   write: IOPS=2461, BW=2462MiB/s (2581MB/s)(64.0MiB/26msec); 0 zone resets
+ok fio randwrite bs=1M direct=1:   write: IOPS=2909, BW=2909MiB/s (3050MB/s)(64.0MiB/22msec); 0 zone resets
+async_zc_passthrough: io_uring mode ZeroCopy on 1 rings
+[2026-12-18T23:49:07Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae2,
+    ), fh: 9, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:07Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae6,
+    ), fh: 15, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:07Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae3,
+    ), fh: 21, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:07Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae4,
+    ), fh: 27, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:07Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae5,
+    ), fh: 33, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:07Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae7,
+    ), fh: 39, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:07Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae9,
+    ), fh: 45, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:07Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae8,
+    ), fh: 51, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:07Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7aea,
+    ), fh: 57, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:09Z WARN  fuser::asynchronous] [Not Implemented] getxattr(ino: INodeNo(
+        0x7b20,
+    ), name: "security.capability")
+[2026-12-18T23:49:11Z WARN  fuser::asynchronous] [Not Implemented] fallocate(ino: INodeNo(
+        0x7b3b,
+    ), fh: 138, offset: 0, length: 16777216, mode: FallocateFlags(0x0))
+async_zc_passthrough: 68200 reads, 68200 zero-copied; 0 writes, 33846 zero-copied
+=== zc2-128k: root, --zero-copy --n-threads 2 --max-write 131072
+ok f0 (0 bytes)
+ok f1 (1 bytes)
+ok f1048577 (1048577 bytes)
+ok f4095 (4095 bytes)
+ok f4096 (4096 bytes)
+ok f4097 (4097 bytes)
+ok f67108864 (67108864 bytes)
+ok hole (3145728 bytes)
+ok sparse (8388608 bytes)
+ok dir/nested (300001 bytes)
+zc_check: 10 files identical through /tmp/zc/mnt/files
+ok fio v4k bs=4k direct=0:   read: IOPS=60.7k, BW=237MiB/s (249MB/s)(64.0MiB/270msec)
+ok fio v4k bs=4k direct=1:   read: IOPS=65.0k, BW=254MiB/s (266MB/s)(64.0MiB/252msec)
+ok fio v1m bs=1M direct=0:   read: IOPS=2723, BW=2723MiB/s (2856MB/s)(128MiB/47msec)
+ok fio v1m bs=1M direct=1:   read: IOPS=4266, BW=4267MiB/s (4474MB/s)(128MiB/30msec)
+zc_write_check: 30 files identical in /tmp/zc/backing/writes
+ok fio randwrite bs=4k direct=0:   write: IOPS=56.1k, BW=219MiB/s (230MB/s)(64.0MiB/292msec); 0 zone resets
+ok fio randwrite bs=4k direct=1:   write: IOPS=55.7k, BW=218MiB/s (228MB/s)(64.0MiB/294msec); 0 zone resets
+ok fio randwrite bs=1M direct=0:   write: IOPS=2000, BW=2000MiB/s (2097MB/s)(64.0MiB/32msec); 0 zone resets
+ok fio randwrite bs=1M direct=1:   write: IOPS=3047, BW=3048MiB/s (3196MB/s)(64.0MiB/21msec); 0 zone resets
+async_zc_passthrough: io_uring mode ZeroCopy on 2 rings
+[2026-12-18T23:49:14Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae2,
+    ), fh: 9, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:14Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae6,
+    ), fh: 15, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:14Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae3,
+    ), fh: 21, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:14Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae4,
+    ), fh: 27, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:14Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae5,
+    ), fh: 33, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:15Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae7,
+    ), fh: 39, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:15Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae9,
+    ), fh: 45, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:15Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae8,
+    ), fh: 51, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:15Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7aea,
+    ), fh: 57, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:17Z WARN  fuser::asynchronous] [Not Implemented] getxattr(ino: INodeNo(
+        0x7b48,
+    ), name: "security.capability")
+[2026-12-18T23:49:19Z WARN  fuser::asynchronous] [Not Implemented] fallocate(ino: INodeNo(
+        0x7b63,
+    ), fh: 138, offset: 0, length: 16777216, mode: FallocateFlags(0x0))
+async_zc_passthrough: 74580 reads, 74580 zero-copied; 0 writes, 36620 zero-copied
+=== zc4-reg: root, --zero-copy --io-uring-register-bufpool --n-threads 4 --max-write 1048576
+ok f0 (0 bytes)
+ok f1 (1 bytes)
+ok f1048577 (1048577 bytes)
+ok f4095 (4095 bytes)
+ok f4096 (4096 bytes)
+ok f4097 (4097 bytes)
+ok f67108864 (67108864 bytes)
+ok hole (3145728 bytes)
+ok sparse (8388608 bytes)
+ok dir/nested (300001 bytes)
+zc_check: 10 files identical through /tmp/zc/mnt/files
+ok fio v4k bs=4k direct=0:   read: IOPS=148k, BW=577MiB/s (605MB/s)(64.0MiB/111msec)
+ok fio v4k bs=4k direct=1:   read: IOPS=178k, BW=696MiB/s (729MB/s)(64.0MiB/92msec)
+ok fio v1m bs=1M direct=0:   read: IOPS=4571, BW=4571MiB/s (4793MB/s)(128MiB/28msec)
+ok fio v1m bs=1M direct=1:   read: IOPS=8000, BW=8000MiB/s (8389MB/s)(128MiB/16msec)
+zc_write_check: 30 files identical in /tmp/zc/backing/writes
+ok fio randwrite bs=4k direct=0:   write: IOPS=150k, BW=587MiB/s (616MB/s)(64.0MiB/109msec); 0 zone resets
+ok fio randwrite bs=4k direct=1:   write: IOPS=178k, BW=696MiB/s (729MB/s)(64.0MiB/92msec); 0 zone resets
+ok fio randwrite bs=1M direct=0:   write: IOPS=3200, BW=3200MiB/s (3355MB/s)(64.0MiB/20msec); 0 zone resets
+ok fio randwrite bs=1M direct=1:   write: IOPS=4571, BW=4571MiB/s (4793MB/s)(64.0MiB/14msec); 0 zone resets
+async_zc_passthrough: io_uring mode ZeroCopy on 4 rings
+[2026-12-18T23:49:21Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae2,
+    ), fh: 9, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:21Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae6,
+    ), fh: 15, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:21Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae3,
+    ), fh: 21, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:21Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae4,
+    ), fh: 27, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:21Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae5,
+    ), fh: 33, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:22Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae7,
+    ), fh: 39, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:22Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae9,
+    ), fh: 45, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:22Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae8,
+    ), fh: 51, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:22Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7aea,
+    ), fh: 57, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:24Z WARN  fuser::asynchronous] [Not Implemented] getxattr(ino: INodeNo(
+        0x7b70,
+    ), name: "security.capability")
+[2026-12-18T23:49:25Z WARN  fuser::asynchronous] [Not Implemented] fallocate(ino: INodeNo(
+        0x7b8b,
+    ), fh: 138, offset: 0, length: 16777216, mode: FallocateFlags(0x0))
+async_zc_passthrough: 68200 reads, 68200 zero-copied; 0 writes, 33844 zero-copied
+=== zc4-wb: root, --zero-copy --writeback --n-threads 4
+ok f0 (0 bytes)
+ok f1 (1 bytes)
+ok f1048577 (1048577 bytes)
+ok f4095 (4095 bytes)
+ok f4096 (4096 bytes)
+ok f4097 (4097 bytes)
+ok f67108864 (67108864 bytes)
+ok hole (3145728 bytes)
+ok sparse (8388608 bytes)
+ok dir/nested (300001 bytes)
+zc_check: 10 files identical through /tmp/zc/mnt/files
+ok fio v4k bs=4k direct=0:   read: IOPS=178k, BW=696MiB/s (729MB/s)(64.0MiB/92msec)
+ok fio v4k bs=4k direct=1:   read: IOPS=191k, BW=744MiB/s (780MB/s)(64.0MiB/86msec)
+ok fio v1m bs=1M direct=0:   read: IOPS=4413, BW=4414MiB/s (4628MB/s)(128MiB/29msec)
+ok fio v1m bs=1M direct=1:   read: IOPS=7111, BW=7111MiB/s (7457MB/s)(128MiB/18msec)
+zc_write_check: 30 files identical in /tmp/zc/backing/writes
+ok fio randwrite bs=4k direct=0:   write: IOPS=77.3k, BW=302MiB/s (317MB/s)(64.0MiB/212msec); 0 zone resets
+ok fio randwrite bs=4k direct=1:   write: IOPS=167k, BW=653MiB/s (685MB/s)(64.0MiB/98msec); 0 zone resets
+ok fio randwrite bs=1M direct=0:   write: IOPS=1084, BW=1085MiB/s (1137MB/s)(64.0MiB/59msec); 0 zone resets
+ok fio randwrite bs=1M direct=1:   write: IOPS=4923, BW=4923MiB/s (5162MB/s)(64.0MiB/13msec); 0 zone resets
+async_zc_passthrough: io_uring mode ZeroCopy on 4 rings
+[2026-12-18T23:49:28Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae2,
+    ), fh: 9, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:28Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae6,
+    ), fh: 15, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:28Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae3,
+    ), fh: 21, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:28Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae4,
+    ), fh: 27, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:28Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae5,
+    ), fh: 33, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:28Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae7,
+    ), fh: 39, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:28Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae9,
+    ), fh: 45, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:28Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae8,
+    ), fh: 51, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:28Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7aea,
+    ), fh: 57, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:30Z WARN  fuser::asynchronous] [Not Implemented] getxattr(ino: INodeNo(
+        0x7b98,
+    ), name: "security.capability")
+[2026-12-18T23:49:31Z WARN  fuser::asynchronous] [Not Implemented] fallocate(ino: INodeNo(
+        0x7bb3,
+    ), fh: 138, offset: 0, length: 16777216, mode: FallocateFlags(0x0))
+async_zc_passthrough: 68233 reads, 68233 zero-copied; 0 writes, 29668 zero-copied
+=== zc4-adaptive: root, --zero-copy --io-uring-zero-copy-adaptive --n-threads 4
+ok f0 (0 bytes)
+ok f1 (1 bytes)
+ok f1048577 (1048577 bytes)
+ok f4095 (4095 bytes)
+ok f4096 (4096 bytes)
+ok f4097 (4097 bytes)
+ok f67108864 (67108864 bytes)
+ok hole (3145728 bytes)
+ok sparse (8388608 bytes)
+ok dir/nested (300001 bytes)
+zc_check: 10 files identical through /tmp/zc/mnt/files
+ok fio v4k bs=4k direct=0:   read: IOPS=178k, BW=696MiB/s (729MB/s)(64.0MiB/92msec)
+ok fio v4k bs=4k direct=1:   read: IOPS=141k, BW=552MiB/s (579MB/s)(64.0MiB/116msec)
+ok fio v1m bs=1M direct=0:   read: IOPS=5333, BW=5333MiB/s (5592MB/s)(128MiB/24msec)
+ok fio v1m bs=1M direct=1:   read: IOPS=8533, BW=8533MiB/s (8948MB/s)(128MiB/15msec)
+zc_write_check: 30 files identical in /tmp/zc/backing/writes
+ok fio randwrite bs=4k direct=0:   write: IOPS=165k, BW=646MiB/s (678MB/s)(64.0MiB/99msec); 0 zone resets
+ok fio randwrite bs=4k direct=1:   write: IOPS=180k, BW=703MiB/s (737MB/s)(64.0MiB/91msec); 0 zone resets
+ok fio randwrite bs=1M direct=0:   write: IOPS=2370, BW=2370MiB/s (2486MB/s)(64.0MiB/27msec); 0 zone resets
+ok fio randwrite bs=1M direct=1:   write: IOPS=4000, BW=4000MiB/s (4194MB/s)(64.0MiB/16msec); 0 zone resets
+async_zc_passthrough: io_uring mode ZeroCopy on 4 rings
+[2026-12-18T23:49:34Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae2,
+    ), fh: 9, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:34Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae6,
+    ), fh: 15, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:34Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae3,
+    ), fh: 21, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:34Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae4,
+    ), fh: 27, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:34Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae5,
+    ), fh: 33, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:34Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae7,
+    ), fh: 39, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:34Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae9,
+    ), fh: 45, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:34Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae8,
+    ), fh: 51, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:34Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7aea,
+    ), fh: 57, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:36Z WARN  fuser::asynchronous] [Not Implemented] getxattr(ino: INodeNo(
+        0x7bc0,
+    ), name: "security.capability")
+[2026-12-18T23:49:37Z WARN  fuser::asynchronous] [Not Implemented] fallocate(ino: INodeNo(
+        0x7bdb,
+    ), fh: 138, offset: 0, length: 16777216, mode: FallocateFlags(0x0))
+async_zc_passthrough: 68200 reads, 68200 zero-copied; 0 writes, 33844 zero-copied
+=== zc2-128k-adaptive: root, --zero-copy --io-uring-zero-copy-adaptive --n-threads 2 --max-write 131072
+ok f0 (0 bytes)
+ok f1 (1 bytes)
+ok f1048577 (1048577 bytes)
+ok f4095 (4095 bytes)
+ok f4096 (4096 bytes)
+ok f4097 (4097 bytes)
+ok f67108864 (67108864 bytes)
+ok hole (3145728 bytes)
+ok sparse (8388608 bytes)
+ok dir/nested (300001 bytes)
+zc_check: 10 files identical through /tmp/zc/mnt/files
+ok fio v4k bs=4k direct=0:   read: IOPS=82.7k, BW=323MiB/s (339MB/s)(64.0MiB/198msec)
+ok fio v4k bs=4k direct=1:   read: IOPS=101k, BW=393MiB/s (412MB/s)(64.0MiB/163msec)
+ok fio v1m bs=1M direct=0:   read: IOPS=3657, BW=3657MiB/s (3835MB/s)(128MiB/35msec)
+ok fio v1m bs=1M direct=1:   read: IOPS=4266, BW=4267MiB/s (4474MB/s)(128MiB/30msec)
+zc_write_check: 30 files identical in /tmp/zc/backing/writes
+ok fio randwrite bs=4k direct=0:   write: IOPS=66.3k, BW=259MiB/s (272MB/s)(64.0MiB/247msec); 0 zone resets
+ok fio randwrite bs=4k direct=1:   write: IOPS=53.7k, BW=210MiB/s (220MB/s)(64.0MiB/305msec); 0 zone resets
+ok fio randwrite bs=1M direct=0:   write: IOPS=1777, BW=1778MiB/s (1864MB/s)(64.0MiB/36msec); 0 zone resets
+ok fio randwrite bs=1M direct=1:   write: IOPS=2370, BW=2370MiB/s (2486MB/s)(64.0MiB/27msec); 0 zone resets
+async_zc_passthrough: io_uring mode ZeroCopy on 2 rings
+[2026-12-18T23:49:39Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae2,
+    ), fh: 9, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:39Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae6,
+    ), fh: 15, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:39Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae3,
+    ), fh: 21, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:39Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae4,
+    ), fh: 27, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:39Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae5,
+    ), fh: 33, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:40Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae7,
+    ), fh: 39, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:40Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae9,
+    ), fh: 45, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:40Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae8,
+    ), fh: 51, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:40Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7aea,
+    ), fh: 57, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:42Z WARN  fuser::asynchronous] [Not Implemented] getxattr(ino: INodeNo(
+        0x7be8,
+    ), name: "security.capability")
+[2026-12-18T23:49:44Z WARN  fuser::asynchronous] [Not Implemented] fallocate(ino: INodeNo(
+        0x7c03,
+    ), fh: 138, offset: 0, length: 16777216, mode: FallocateFlags(0x0))
+async_zc_passthrough: 74576 reads, 74576 zero-copied; 0 writes, 36619 zero-copied
+=== zc4-data: root, --zero-copy --reply-data --bounce-writes --n-threads 4
+ok f0 (0 bytes)
+ok f1 (1 bytes)
+ok f1048577 (1048577 bytes)
+ok f4095 (4095 bytes)
+ok f4096 (4096 bytes)
+ok f4097 (4097 bytes)
+ok f67108864 (67108864 bytes)
+ok hole (3145728 bytes)
+ok sparse (8388608 bytes)
+ok dir/nested (300001 bytes)
+zc_check: 10 files identical through /tmp/zc/mnt/files
+ok fio v4k bs=4k direct=0:   read: IOPS=161k, BW=627MiB/s (658MB/s)(64.0MiB/102msec)
+ok fio v4k bs=4k direct=1:   read: IOPS=152k, BW=593MiB/s (621MB/s)(64.0MiB/108msec)
+ok fio v1m bs=1M direct=0:   read: IOPS=3047, BW=3048MiB/s (3196MB/s)(128MiB/42msec)
+ok fio v1m bs=1M direct=1:   read: IOPS=4740, BW=4741MiB/s (4971MB/s)(128MiB/27msec)
+zc_write_check: 30 files identical in /tmp/zc/backing/writes
+ok fio randwrite bs=4k direct=0:   write: IOPS=122k, BW=478MiB/s (501MB/s)(64.0MiB/134msec); 0 zone resets
+ok fio randwrite bs=4k direct=1:   write: IOPS=123k, BW=481MiB/s (505MB/s)(64.0MiB/133msec); 0 zone resets
+ok fio randwrite bs=1M direct=0:   write: IOPS=2666, BW=2667MiB/s (2796MB/s)(64.0MiB/24msec); 0 zone resets
+ok fio randwrite bs=1M direct=1:   write: IOPS=3555, BW=3556MiB/s (3728MB/s)(64.0MiB/18msec); 0 zone resets
+async_zc_passthrough: io_uring mode ZeroCopy on 4 rings
+[2026-12-18T23:49:46Z WARN  fuser::uring::ring] io_uring: a zero-copied read was answered with bytes, not ReplyData::read_from; they are copied through ring 0's bounce file
+[2026-12-18T23:49:46Z WARN  fuser::uring::ring] io_uring: a zero-copied read was answered with bytes, not ReplyData::read_from; they are copied through ring 3's bounce file
+[2026-12-18T23:49:46Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae2,
+    ), fh: 9, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:46Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae6,
+    ), fh: 15, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:46Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae3,
+    ), fh: 21, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:46Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae4,
+    ), fh: 27, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:46Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae5,
+    ), fh: 33, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:47Z WARN  fuser::uring::ring] io_uring: a zero-copied read was answered with bytes, not ReplyData::read_from; they are copied through ring 2's bounce file
+[2026-12-18T23:49:47Z WARN  fuser::uring::ring] io_uring: a zero-copied read was answered with bytes, not ReplyData::read_from; they are copied through ring 1's bounce file
+[2026-12-18T23:49:47Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae7,
+    ), fh: 39, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:47Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae9,
+    ), fh: 45, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:47Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae8,
+    ), fh: 51, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:47Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7aea,
+    ), fh: 57, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:49Z WARN  fuser::asynchronous] [Not Implemented] getxattr(ino: INodeNo(
+        0x7c10,
+    ), name: "security.capability")
+[2026-12-18T23:49:49Z WARN  fuser::uring::ring] io_uring: a zero-copied write was answered without write_zero_copy writing it; its pages are copied through ring 2's bounce file for Filesystem::write
+[2026-12-18T23:49:49Z WARN  fuser::uring::ring] io_uring: a zero-copied write was answered without write_zero_copy writing it; its pages are copied through ring 1's bounce file for Filesystem::write
+[2026-12-18T23:49:50Z WARN  fuser::uring::ring] io_uring: a zero-copied write was answered without write_zero_copy writing it; its pages are copied through ring 3's bounce file for Filesystem::write
+[2026-12-18T23:49:50Z WARN  fuser::uring::ring] io_uring: a zero-copied write was answered without write_zero_copy writing it; its pages are copied through ring 0's bounce file for Filesystem::write
+[2026-12-18T23:49:50Z WARN  fuser::asynchronous] [Not Implemented] fallocate(ino: INodeNo(
+        0x7c2b,
+    ), fh: 138, offset: 0, length: 16777216, mode: FallocateFlags(0x0))
+async_zc_passthrough: 68200 reads, 68200 zero-copied; 33852 writes, 33852 zero-copied
+=== zc4-noopt: root, --zero-copy --no-zero-copy-writes --n-threads 4
+ok f0 (0 bytes)
+ok f1 (1 bytes)
+ok f1048577 (1048577 bytes)
+ok f4095 (4095 bytes)
+ok f4096 (4096 bytes)
+ok f4097 (4097 bytes)
+ok f67108864 (67108864 bytes)
+ok hole (3145728 bytes)
+ok sparse (8388608 bytes)
+ok dir/nested (300001 bytes)
+zc_check: 10 files identical through /tmp/zc/mnt/files
+ok fio v4k bs=4k direct=0:   read: IOPS=164k, BW=640MiB/s (671MB/s)(64.0MiB/100msec)
+ok fio v4k bs=4k direct=1:   read: IOPS=184k, BW=719MiB/s (754MB/s)(64.0MiB/89msec)
+ok fio v1m bs=1M direct=0:   read: IOPS=4923, BW=4923MiB/s (5162MB/s)(128MiB/26msec)
+ok fio v1m bs=1M direct=1:   read: IOPS=9142, BW=9143MiB/s (9587MB/s)(128MiB/14msec)
+zc_write_check: 30 files identical in /tmp/zc/backing/writes
+ok fio randwrite bs=4k direct=0:   write: IOPS=186k, BW=727MiB/s (763MB/s)(64.0MiB/88msec); 0 zone resets
+ok fio randwrite bs=4k direct=1:   write: IOPS=132k, BW=516MiB/s (541MB/s)(64.0MiB/124msec); 0 zone resets
+ok fio randwrite bs=1M direct=0:   write: IOPS=2666, BW=2667MiB/s (2796MB/s)(64.0MiB/24msec); 0 zone resets
+ok fio randwrite bs=1M direct=1:   write: IOPS=4000, BW=4000MiB/s (4194MB/s)(64.0MiB/16msec); 0 zone resets
+async_zc_passthrough: io_uring mode ZeroCopy on 4 rings
+[2026-12-18T23:49:53Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae2,
+    ), fh: 9, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:53Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae6,
+    ), fh: 15, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:53Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae3,
+    ), fh: 21, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:53Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae4,
+    ), fh: 27, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:53Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae5,
+    ), fh: 33, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:53Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae7,
+    ), fh: 39, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:53Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae9,
+    ), fh: 45, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:53Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae8,
+    ), fh: 51, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:53Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7aea,
+    ), fh: 57, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:55Z WARN  fuser::asynchronous] [Not Implemented] getxattr(ino: INodeNo(
+        0x7c38,
+    ), name: "security.capability")
+[2026-12-18T23:49:57Z WARN  fuser::asynchronous] [Not Implemented] fallocate(ino: INodeNo(
+        0x7c53,
+    ), fh: 138, offset: 0, length: 16777216, mode: FallocateFlags(0x0))
+async_zc_passthrough: 68200 reads, 34779 zero-copied; 33848 writes, 0 zero-copied
+=== zc4-dio: root, --zero-copy --direct-io --n-threads 4
+ok f0 (0 bytes)
+ok f1 (1 bytes)
+ok f1048577 (1048577 bytes)
+ok f4095 (4095 bytes)
+ok f4096 (4096 bytes)
+ok f4097 (4097 bytes)
+ok f67108864 (67108864 bytes)
+ok hole (3145728 bytes)
+ok sparse (8388608 bytes)
+ok dir/nested (300001 bytes)
+zc_check: 10 files identical through /tmp/zc/mnt/files
+ok fio v4k bs=4k direct=0:   read: IOPS=149k, BW=582MiB/s (610MB/s)(64.0MiB/110msec)
+ok fio v4k bs=4k direct=1:   read: IOPS=176k, BW=688MiB/s (722MB/s)(64.0MiB/93msec)
+ok fio v1m bs=1M direct=0:   read: IOPS=4571, BW=4571MiB/s (4793MB/s)(128MiB/28msec)
+ok fio v1m bs=1M direct=1:   read: IOPS=7529, BW=7529MiB/s (7895MB/s)(128MiB/17msec)
+zc_write_check: 30 files identical in /tmp/zc/backing/writes
+ok fio randwrite bs=4k direct=0:   write: IOPS=137k, BW=533MiB/s (559MB/s)(64.0MiB/120msec); 0 zone resets
+ok fio randwrite bs=4k direct=1:   write: IOPS=174k, BW=681MiB/s (714MB/s)(64.0MiB/94msec); 0 zone resets
+ok fio randwrite bs=1M direct=0:   write: IOPS=2909, BW=2909MiB/s (3050MB/s)(64.0MiB/22msec); 0 zone resets
+ok fio randwrite bs=1M direct=1:   write: IOPS=5333, BW=5333MiB/s (5592MB/s)(64.0MiB/12msec); 0 zone resets
+async_zc_passthrough: io_uring mode ZeroCopy on 4 rings
+[2026-12-18T23:49:59Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae2,
+    ), fh: 9, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:59Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae6,
+    ), fh: 15, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:59Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae3,
+    ), fh: 21, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:59Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae4,
+    ), fh: 27, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:59Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae5,
+    ), fh: 33, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:59Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae7,
+    ), fh: 39, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:59Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae9,
+    ), fh: 45, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:59Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae8,
+    ), fh: 51, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:49:59Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7aea,
+    ), fh: 57, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:50:01Z WARN  fuser::asynchronous] [Not Implemented] getxattr(ino: INodeNo(
+        0x7c60,
+    ), name: "security.capability")
+[2026-12-18T23:50:03Z WARN  fuser::asynchronous] [Not Implemented] fallocate(ino: INodeNo(
+        0x7c7b,
+    ), fh: 138, offset: 0, length: 16777216, mode: FallocateFlags(0x0))
+async_zc_passthrough: 68524 reads, 68524 zero-copied; 0 writes, 33845 zero-copied
+=== user: nobody, --zero-copy --n-threads 4
+ok f0 (0 bytes)
+ok f1 (1 bytes)
+ok f1048577 (1048577 bytes)
+ok f4095 (4095 bytes)
+ok f4096 (4096 bytes)
+ok f4097 (4097 bytes)
+ok f67108864 (67108864 bytes)
+ok hole (3145728 bytes)
+ok sparse (8388608 bytes)
+ok dir/nested (300001 bytes)
+zc_check: 10 files identical through /tmp/zc/mnt/files
+ok fio v4k bs=4k direct=0:   read: IOPS=210k, BW=821MiB/s (860MB/s)(64.0MiB/78msec)
+ok fio v4k bs=4k direct=1:   read: IOPS=252k, BW=985MiB/s (1032MB/s)(64.0MiB/65msec)
+ok fio v1m bs=1M direct=0:   read: IOPS=3764, BW=3765MiB/s (3948MB/s)(128MiB/34msec)
+ok fio v1m bs=1M direct=1:   read: IOPS=7111, BW=7111MiB/s (7457MB/s)(128MiB/18msec)
+zc_write_check: 30 files identical in /tmp/zc/backing/writes
+ok fio randwrite bs=4k direct=0:   write: IOPS=210k, BW=821MiB/s (860MB/s)(64.0MiB/78msec); 0 zone resets
+ok fio randwrite bs=4k direct=1:   write: IOPS=200k, BW=780MiB/s (818MB/s)(64.0MiB/82msec); 0 zone resets
+ok fio randwrite bs=1M direct=0:   write: IOPS=2782, BW=2783MiB/s (2918MB/s)(64.0MiB/23msec); 0 zone resets
+ok fio randwrite bs=1M direct=1:   write: IOPS=3200, BW=3200MiB/s (3355MB/s)(64.0MiB/20msec); 0 zone resets
+[2026-12-18T23:50:05Z WARN  fuser::uring::ring] io_uring: zero-copy needs CAP_SYS_ADMIN; using buffer pools
+async_zc_passthrough: io_uring mode Bufpool on 4 rings
+[2026-12-18T23:50:05Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae2,
+    ), fh: 9, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:50:05Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae6,
+    ), fh: 15, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:50:05Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae3,
+    ), fh: 21, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:50:05Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae4,
+    ), fh: 27, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:50:05Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae5,
+    ), fh: 33, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:50:05Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae7,
+    ), fh: 39, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:50:05Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae9,
+    ), fh: 45, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:50:05Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae8,
+    ), fh: 51, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:50:05Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7aea,
+    ), fh: 57, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:50:07Z WARN  fuser::asynchronous] [Not Implemented] getxattr(ino: INodeNo(
+        0x7c88,
+    ), name: "security.capability")
+[2026-12-18T23:50:09Z WARN  fuser::asynchronous] [Not Implemented] fallocate(ino: INodeNo(
+        0x7ca3,
+    ), fh: 138, offset: 0, length: 16777216, mode: FallocateFlags(0x0))
+async_zc_passthrough: 68200 reads, 0 zero-copied; 33848 writes, 0 zero-copied
+=== user-data: nobody, --zero-copy --reply-data --bounce-writes --n-threads 4
+ok f0 (0 bytes)
+ok f1 (1 bytes)
+ok f1048577 (1048577 bytes)
+ok f4095 (4095 bytes)
+ok f4096 (4096 bytes)
+ok f4097 (4097 bytes)
+ok f67108864 (67108864 bytes)
+ok hole (3145728 bytes)
+ok sparse (8388608 bytes)
+ok dir/nested (300001 bytes)
+zc_check: 10 files identical through /tmp/zc/mnt/files
+ok fio v4k bs=4k direct=0:   read: IOPS=237k, BW=928MiB/s (973MB/s)(64.0MiB/69msec)
+ok fio v4k bs=4k direct=1:   read: IOPS=264k, BW=1032MiB/s (1082MB/s)(64.0MiB/62msec)
+ok fio v1m bs=1M direct=0:   read: IOPS=3368, BW=3368MiB/s (3532MB/s)(128MiB/38msec)
+ok fio v1m bs=1M direct=1:   read: IOPS=5818, BW=5818MiB/s (6101MB/s)(128MiB/22msec)
+zc_write_check: 30 files identical in /tmp/zc/backing/writes
+ok fio randwrite bs=4k direct=0:   write: IOPS=213k, BW=831MiB/s (872MB/s)(64.0MiB/77msec); 0 zone resets
+ok fio randwrite bs=4k direct=1:   write: IOPS=205k, BW=800MiB/s (839MB/s)(64.0MiB/80msec); 0 zone resets
+ok fio randwrite bs=1M direct=0:   write: IOPS=2666, BW=2667MiB/s (2796MB/s)(64.0MiB/24msec); 0 zone resets
+ok fio randwrite bs=1M direct=1:   write: IOPS=4266, BW=4267MiB/s (4474MB/s)(64.0MiB/15msec); 0 zone resets
+[2026-12-18T23:50:11Z WARN  fuser::uring::ring] io_uring: zero-copy needs CAP_SYS_ADMIN; using buffer pools
+async_zc_passthrough: io_uring mode Bufpool on 4 rings
+[2026-12-18T23:50:11Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae2,
+    ), fh: 9, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:50:11Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae6,
+    ), fh: 15, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:50:11Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae3,
+    ), fh: 21, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:50:11Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae4,
+    ), fh: 27, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:50:11Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae5,
+    ), fh: 33, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:50:11Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae7,
+    ), fh: 39, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:50:11Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae9,
+    ), fh: 45, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:50:11Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae8,
+    ), fh: 51, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:50:11Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7aea,
+    ), fh: 57, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:50:13Z WARN  fuser::asynchronous] [Not Implemented] getxattr(ino: INodeNo(
+        0x7cb0,
+    ), name: "security.capability")
+[2026-12-18T23:50:15Z WARN  fuser::asynchronous] [Not Implemented] fallocate(ino: INodeNo(
+        0x7ccb,
+    ), fh: 138, offset: 0, length: 16777216, mode: FallocateFlags(0x0))
+async_zc_passthrough: 68200 reads, 0 zero-copied; 33847 writes, 0 zero-copied
+=== pool: root, --io-uring --n-threads 4
+ok f0 (0 bytes)
+ok f1 (1 bytes)
+ok f1048577 (1048577 bytes)
+ok f4095 (4095 bytes)
+ok f4096 (4096 bytes)
+ok f4097 (4097 bytes)
+ok f67108864 (67108864 bytes)
+ok hole (3145728 bytes)
+ok sparse (8388608 bytes)
+ok dir/nested (300001 bytes)
+zc_check: 10 files identical through /tmp/zc/mnt/files
+ok fio v4k bs=4k direct=0:   read: IOPS=241k, BW=941MiB/s (987MB/s)(64.0MiB/68msec)
+ok fio v4k bs=4k direct=1:   read: IOPS=273k, BW=1067MiB/s (1118MB/s)(64.0MiB/60msec)
+ok fio v1m bs=1M direct=0:   read: IOPS=3878, BW=3879MiB/s (4067MB/s)(128MiB/33msec)
+ok fio v1m bs=1M direct=1:   read: IOPS=7529, BW=7529MiB/s (7895MB/s)(128MiB/17msec)
+zc_write_check: 30 files identical in /tmp/zc/backing/writes
+ok fio randwrite bs=4k direct=0:   write: IOPS=213k, BW=831MiB/s (872MB/s)(64.0MiB/77msec); 0 zone resets
+ok fio randwrite bs=4k direct=1:   write: IOPS=186k, BW=727MiB/s (763MB/s)(64.0MiB/88msec); 0 zone resets
+ok fio randwrite bs=1M direct=0:   write: IOPS=2461, BW=2462MiB/s (2581MB/s)(64.0MiB/26msec); 0 zone resets
+ok fio randwrite bs=1M direct=1:   write: IOPS=3047, BW=3048MiB/s (3196MB/s)(64.0MiB/21msec); 0 zone resets
+async_zc_passthrough: io_uring mode Bufpool on 4 rings
+[2026-12-18T23:50:17Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae2,
+    ), fh: 9, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:50:17Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae6,
+    ), fh: 15, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:50:17Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae3,
+    ), fh: 21, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:50:17Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae4,
+    ), fh: 27, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:50:17Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae5,
+    ), fh: 33, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:50:17Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae7,
+    ), fh: 39, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:50:17Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae9,
+    ), fh: 45, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:50:18Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae8,
+    ), fh: 51, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:50:18Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7aea,
+    ), fh: 57, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:50:19Z WARN  fuser::asynchronous] [Not Implemented] getxattr(ino: INodeNo(
+        0x7cd8,
+    ), name: "security.capability")
+[2026-12-18T23:50:21Z WARN  fuser::asynchronous] [Not Implemented] fallocate(ino: INodeNo(
+        0x7cf3,
+    ), fh: 138, offset: 0, length: 16777216, mode: FallocateFlags(0x0))
+async_zc_passthrough: 68200 reads, 0 zero-copied; 33847 writes, 0 zero-copied
+=== entry: root, --io-uring --no-io-uring-bufpool --n-threads 4
+ok f0 (0 bytes)
+ok f1 (1 bytes)
+ok f1048577 (1048577 bytes)
+ok f4095 (4095 bytes)
+ok f4096 (4096 bytes)
+ok f4097 (4097 bytes)
+ok f67108864 (67108864 bytes)
+ok hole (3145728 bytes)
+ok sparse (8388608 bytes)
+ok dir/nested (300001 bytes)
+zc_check: 10 files identical through /tmp/zc/mnt/files
+ok fio v4k bs=4k direct=0:   read: IOPS=248k, BW=970MiB/s (1017MB/s)(64.0MiB/66msec)
+ok fio v4k bs=4k direct=1:   read: IOPS=278k, BW=1085MiB/s (1137MB/s)(64.0MiB/59msec)
+ok fio v1m bs=1M direct=0:   read: IOPS=4129, BW=4129MiB/s (4330MB/s)(128MiB/31msec)
+ok fio v1m bs=1M direct=1:   read: IOPS=6095, BW=6095MiB/s (6391MB/s)(128MiB/21msec)
+zc_write_check: 30 files identical in /tmp/zc/backing/writes
+ok fio randwrite bs=4k direct=0:   write: IOPS=184k, BW=719MiB/s (754MB/s)(64.0MiB/89msec); 0 zone resets
+ok fio randwrite bs=4k direct=1:   write: IOPS=205k, BW=800MiB/s (839MB/s)(64.0MiB/80msec); 0 zone resets
+ok fio randwrite bs=1M direct=0:   write: IOPS=2064, BW=2065MiB/s (2165MB/s)(64.0MiB/31msec); 0 zone resets
+ok fio randwrite bs=1M direct=1:   write: IOPS=2560, BW=2560MiB/s (2684MB/s)(64.0MiB/25msec); 0 zone resets
+async_zc_passthrough: io_uring mode PerEntry on 4 rings
+[2026-12-18T23:50:23Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae2,
+    ), fh: 9, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:50:23Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae6,
+    ), fh: 15, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:50:23Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae3,
+    ), fh: 21, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:50:23Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae4,
+    ), fh: 27, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:50:23Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae5,
+    ), fh: 33, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:50:23Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae7,
+    ), fh: 39, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:50:23Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae9,
+    ), fh: 45, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:50:23Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7ae8,
+    ), fh: 51, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:50:23Z WARN  fuser::asynchronous] [Not Implemented] ioctl(ino: INodeNo(
+        0x7aea,
+    ), fh: 57, flags: 0, command: 21505, in_data.len(): 0, out_size: 0)
+[2026-12-18T23:50:25Z WARN  fuser::asynchronous] [Not Implemented] getxattr(ino: INodeNo(
+        0x7d00,
+    ), name: "security.capability")
+[2026-12-18T23:50:27Z WARN  fuser::asynchronous] [Not Implemented] fallocate(ino: INodeNo(
+        0x7d1b,
+    ), fh: 138, offset: 0, length: 16777216, mode: FallocateFlags(0x0))
+async_zc_passthrough: 68200 reads, 0 zero-copied; 33849 writes, 0 zero-copied
+zc passed on 7.3.9-070309-generic
+--- PASS zero-copy reads and writes (async_zc_passthrough) (89 s)
+=== zero-copy reads across the end of a file and from a failing one (zc_passthrough)
+ok f1 buffered pread(8192, 0) = 1
+ok f1 buffered pread(1048576, 0) = 1
+ok f1 O_DIRECT pread(8192, 0) = 1
+ok f1 O_DIRECT pread(1048576, 0) = 1
+ok f1048577 buffered pread(8192, 1048477) = 100
+ok f1048577 buffered pread(1048576, 1048477) = 100
+ok f1048577 O_DIRECT pread(8192, 1044480) = 4097
+ok f1048577 O_DIRECT pread(1048576, 1044480) = 4097
+ok f4095 buffered pread(8192, 3995) = 100
+ok f4095 buffered pread(1048576, 3995) = 100
+ok f4095 O_DIRECT pread(8192, 0) = 4095
+ok f4095 O_DIRECT pread(1048576, 0) = 4095
+ok f4097 buffered pread(8192, 3997) = 100
+ok f4097 buffered pread(1048576, 3997) = 100
+ok f4097 O_DIRECT pread(8192, 0) = 4097
+ok f4097 O_DIRECT pread(1048576, 0) = 4097
+ok buffered read: EIO
+ok O_DIRECT read: EIO
+zc_read_edges passed on 7.3.9-070309-generic
+--- PASS zero-copy reads across the end of a file and from a failing one (zc_passthrough) (1 s)
+=== zero-copy reads across the end of a file and from a failing one (async_zc_passthrough)
+ok f1 buffered pread(8192, 0) = 1
+ok f1 buffered pread(1048576, 0) = 1
+ok f1 O_DIRECT pread(8192, 0) = 1
+ok f1 O_DIRECT pread(1048576, 0) = 1
+ok f1048577 buffered pread(8192, 1048477) = 100
+ok f1048577 buffered pread(1048576, 1048477) = 100
+ok f1048577 O_DIRECT pread(8192, 1044480) = 4097
+ok f1048577 O_DIRECT pread(1048576, 1044480) = 4097
+ok f4095 buffered pread(8192, 3995) = 100
+ok f4095 buffered pread(1048576, 3995) = 100
+ok f4095 O_DIRECT pread(8192, 0) = 4095
+ok f4095 O_DIRECT pread(1048576, 0) = 4095
+ok f4097 buffered pread(8192, 3997) = 100
+ok f4097 buffered pread(1048576, 3997) = 100
+ok f4097 O_DIRECT pread(8192, 0) = 4097
+ok f4097 O_DIRECT pread(1048576, 0) = 4097
+ok buffered read: EIO
+ok O_DIRECT read: EIO
+zc_read_edges passed on 7.3.9-070309-generic
+--- PASS zero-copy reads across the end of a file and from a failing one (async_zc_passthrough) (1 s)
+=== read_from_extents (extents)
+=== zc4: root, --io-uring-zero-copy --n-threads 4
+ok j0: [4095, 1, 4097]
+ok j1: [4096, 4096, 4096]
+ok j2: [1048577, 0, 4097]
+ok j3: [1, 1048577, 4095]
+ok j4: [0, 0, 1]
+ok j5: [4097, 1048577, 1]
+ok j6: [1048577, 1048577, 1048577]
+ok empty: [0, 0, 0]
+ok gap: [4097, 4096, 4096] (short chunk)
+ok gapbig: [1048577, 1048577, 1] (short chunk)
+extents: io_uring mode ZeroCopy on 4 rings
+extents: 2035 reads, 2035 zero-copied
+=== zc1: root, --io-uring-zero-copy --n-threads 1
+ok j0: [4095, 1, 4097]
+ok j1: [4096, 4096, 4096]
+ok j2: [1048577, 0, 4097]
+ok j3: [1, 1048577, 4095]
+ok j4: [0, 0, 1]
+ok j5: [4097, 1048577, 1]
+ok j6: [1048577, 1048577, 1048577]
+ok empty: [0, 0, 0]
+ok gap: [4097, 4096, 4096] (short chunk)
+ok gapbig: [1048577, 1048577, 1] (short chunk)
+extents: io_uring mode ZeroCopy on 1 rings
+extents: 2035 reads, 2035 zero-copied
+=== zc4-adaptive: root, --io-uring-zero-copy --io-uring-zero-copy-adaptive --n-threads 4
+ok j0: [4095, 1, 4097]
+ok j1: [4096, 4096, 4096]
+ok j2: [1048577, 0, 4097]
+ok j3: [1, 1048577, 4095]
+ok j4: [0, 0, 1]
+ok j5: [4097, 1048577, 1]
+ok j6: [1048577, 1048577, 1048577]
+ok empty: [0, 0, 0]
+ok gap: [4097, 4096, 4096] (short chunk)
+ok gapbig: [1048577, 1048577, 1] (short chunk)
+extents: io_uring mode ZeroCopy on 4 rings
+extents: 2035 reads, 2035 zero-copied
+=== zc4-reg: root, --io-uring-zero-copy --io-uring-register-bufpool --n-threads 4
+ok j0: [4095, 1, 4097]
+ok j1: [4096, 4096, 4096]
+ok j2: [1048577, 0, 4097]
+ok j3: [1, 1048577, 4095]
+ok j4: [0, 0, 1]
+ok j5: [4097, 1048577, 1]
+ok j6: [1048577, 1048577, 1048577]
+ok empty: [0, 0, 0]
+ok gap: [4097, 4096, 4096] (short chunk)
+ok gapbig: [1048577, 1048577, 1] (short chunk)
+extents: io_uring mode ZeroCopy on 4 rings
+extents: 2035 reads, 2035 zero-copied
+=== pool: root, --io-uring --n-threads 4
+ok j0: [4095, 1, 4097]
+ok j1: [4096, 4096, 4096]
+ok j2: [1048577, 0, 4097]
+ok j3: [1, 1048577, 4095]
+ok j4: [0, 0, 1]
+ok j5: [4097, 1048577, 1]
+ok j6: [1048577, 1048577, 1048577]
+ok empty: [0, 0, 0]
+ok gap: [4097, 4096, 4096] (short chunk)
+ok gapbig: [1048577, 1048577, 1] (short chunk)
+extents: io_uring mode Bufpool on 4 rings
+extents: 2035 reads, 0 zero-copied
+=== midchain-late
+=== midchain-kill9
+=== midchain-abort
+=== user: nobody, --io-uring-zero-copy --n-threads 4
+ok j0: [4095, 1, 4097]
+ok j1: [4096, 4096, 4096]
+ok j2: [1048577, 0, 4097]
+ok j3: [1, 1048577, 4095]
+ok j4: [0, 0, 1]
+ok j5: [4097, 1048577, 1]
+ok j6: [1048577, 1048577, 1048577]
+ok empty: [0, 0, 0]
+ok gap: [4097, 4096, 4096] (short chunk)
+ok gapbig: [1048577, 1048577, 1] (short chunk)
+[2026-12-18T23:50:38Z WARN  fuser::uring::ring] io_uring: zero-copy needs CAP_SYS_ADMIN; using buffer pools
+extents: io_uring mode Bufpool on 4 rings
+extents: 2035 reads, 0 zero-copied
+=== entry: root, --io-uring --no-io-uring-bufpool --n-threads 4
+ok j0: [4095, 1, 4097]
+ok j1: [4096, 4096, 4096]
+ok j2: [1048577, 0, 4097]
+ok j3: [1, 1048577, 4095]
+ok j4: [0, 0, 1]
+ok j5: [4097, 1048577, 1]
+ok j6: [1048577, 1048577, 1048577]
+ok empty: [0, 0, 0]
+ok gap: [4097, 4096, 4096] (short chunk)
+ok gapbig: [1048577, 1048577, 1] (short chunk)
+extents: io_uring mode PerEntry on 4 rings
+extents: 2035 reads, 0 zero-copied
+=== dev: root, --n-threads 4
+ok j0: [4095, 1, 4097]
+ok j1: [4096, 4096, 4096]
+ok j2: [1048577, 0, 4097]
+ok j3: [1, 1048577, 4095]
+ok j4: [0, 0, 1]
+ok j5: [4097, 1048577, 1]
+ok j6: [1048577, 1048577, 1048577]
+ok empty: [0, 0, 0]
+ok gap: [4097, 4096, 4096] (short chunk)
+ok gapbig: [1048577, 1048577, 1] (short chunk)
+extents: io_uring mode Off on 0 rings
+extents: 2035 reads, 0 zero-copied
+extents passed on 7.3.9-070309-generic
+--- PASS read_from_extents (extents) (8 s)
+=== abort and teardown (teardown.sh)
+=== PerEntry kill9-read
+=== PerEntry kill9-write
+=== PerEntry umount-load
+=== PerEntry fusermount
+=== PerEntry abort-held
+=== Bufpool kill9-read
+=== Bufpool kill9-write
+=== Bufpool umount-load
+=== Bufpool fusermount
+=== Bufpool abort-held
+=== Registered kill9-read
+=== Registered kill9-write
+=== Registered umount-load
+=== Registered fusermount
+=== Registered abort-held
+=== ZeroCopy kill9-read
+=== ZeroCopy kill9-write
+=== ZeroCopy umount-load
+=== ZeroCopy fusermount
+=== ZeroCopy abort-held
+
+PASS PerEntry kill9-read
+PASS PerEntry kill9-write
+PASS PerEntry umount-load
+PASS PerEntry fusermount
+PASS PerEntry abort-held
+PASS Bufpool kill9-read
+PASS Bufpool kill9-write
+PASS Bufpool umount-load
+PASS Bufpool fusermount
+PASS Bufpool abort-held
+PASS Registered kill9-read
+PASS Registered kill9-write
+PASS Registered umount-load
+PASS Registered fusermount
+PASS Registered abort-held
+PASS ZeroCopy kill9-read
+PASS ZeroCopy kill9-write
+PASS ZeroCopy umount-load
+PASS ZeroCopy fusermount
+PASS ZeroCopy abort-held
+--- PASS abort and teardown (teardown.sh) (281 s)
+=== copy_file_range (simple, zc_passthrough)
+=== simple, /dev/fuse
+large copies ok
+simple, /dev/fuse: 64-bit copies of 5 GiB 1, of 8 KiB past 4 GiB 1, 32-bit 0
+=== simple, io_uring
+large copies ok
+simple, io_uring: 64-bit copies of 5 GiB 1, of 8 KiB past 4 GiB 1, 32-bit 0
+=== simple, async, io_uring
+large copies ok
+simple, async, io_uring: 64-bit copies of 5 GiB 1, of 8 KiB past 4 GiB 1, 32-bit 0
+=== zc_passthrough, no copy_file_range
+fallback copies ok
+zc_passthrough: 64-bit requests 1, 32-bit 1 over three copies
+copy_range passed on 7.3.9-070309-generic
+--- PASS copy_file_range (simple, zc_passthrough) (1 s)
+=== pjdfstest over io_uring (Bufpool)
+pjdfs: io_uring mode Bufpool
+/opt/pjdfstest/tests/utimensat/08.t ........ ok
+/opt/pjdfstest/tests/utimensat/09.t ........ ok
+All tests successful.
+Files=205, Tests=2732, 126 wallclock secs ( 0.74 usr  0.45 sys + 12.59 cusr 31.56 csys = 45.34 CPU)
+Result: PASS
+--- PASS pjdfstest over io_uring (Bufpool) (127 s)
+=== pjdfstest over io_uring (PerEntry)
+pjdfs: io_uring mode PerEntry
+/opt/pjdfstest/tests/utimensat/08.t ........ ok
+/opt/pjdfstest/tests/utimensat/09.t ........ ok
+All tests successful.
+Files=205, Tests=2732, 130 wallclock secs ( 0.76 usr  0.49 sys + 12.82 cusr 33.96 csys = 48.03 CPU)
+Result: PASS
+--- PASS pjdfstest over io_uring (PerEntry) (130 s)
+=== pjdfstest over io_uring (Bufpool, registered)
+pjdfs: io_uring mode Bufpool
+pjdfs: registered pools
+/opt/pjdfstest/tests/utimensat/08.t ........ ok
+/opt/pjdfstest/tests/utimensat/09.t ........ ok
+All tests successful.
+Files=205, Tests=2732, 129 wallclock secs ( 0.76 usr  0.49 sys + 12.76 cusr 33.22 csys = 47.23 CPU)
+Result: PASS
+--- PASS pjdfstest over io_uring (Bufpool, registered) (130 s)
+vm_test passed on 7.3.9-070309-generic
+exit 0
