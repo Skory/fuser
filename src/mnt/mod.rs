@@ -557,7 +557,6 @@ pub(crate) fn fusermount_unmount(fusermount_bin: &str, mountpoint: &CStr) -> io:
         .stderr(std::process::Stdio::piped());
     builder
         .arg("-u")
-        .arg("-q")
         .arg("-z")
         .arg("--")
         .arg(std::ffi::OsStr::from_bytes(mountpoint.to_bytes()));
