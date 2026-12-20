@@ -721,7 +721,13 @@ mod test {
         .unwrap();
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mountpoint = CString::new("/mnt/x").unwrap();
-        let err = fusermount_unmount(helper.to_str().unwrap(), &mountpoint).unwrap_err();
+        let err = loop {
+            match fusermount_unmount(helper.to_str().unwrap(), &mountpoint) {
+                // Another test's child holds the helper open for writing until it execs
+                Err(err) if err.kind() == io::ErrorKind::ExecutableFileBusy => {}
+                unmounted => break unmounted.unwrap_err(),
+            }
+        };
         assert!(err.to_string().contains("Permission denied"), "{err}");
     }
 
