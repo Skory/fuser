@@ -702,6 +702,30 @@ mod test {
         assert!(fusermount_unmount("/bin/true", &mountpoint).is_ok());
     }
 
+    /// The helper's reason for a failed unmount, such as an AppArmor profile's "Permission
+    /// denied", reaches the error; `fusermount3 -q` leaves it out.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn fusermount_unmount_reports_the_helpers_reason() {
+        use std::ffi::CString;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let helper = dir.path().join("fusermount3");
+        std::fs::write(
+            &helper,
+            "#!/bin/sh\n\
+             for arg; do [ \"$arg\" = -q ] && exit 1; done\n\
+             echo \"fusermount3: failed to unmount /mnt/x: Permission denied\" >&2\n\
+             exit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mountpoint = CString::new("/mnt/x").unwrap();
+        let err = fusermount_unmount(helper.to_str().unwrap(), &mountpoint).unwrap_err();
+        assert!(err.to_string().contains("Permission denied"), "{err}");
+    }
+
     /// A mount touches the mountpoint, the FUSE device and the mount helper, so "No such
     /// file or directory" on its own does not say which one is missing (issue #250)
     #[test]
