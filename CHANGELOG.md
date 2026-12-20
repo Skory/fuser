@@ -254,6 +254,9 @@ Bug fixes:
 * A mount through fusermount receives the `/dev/fuse` descriptor close-on-exec on Linux, Android
   and the BSDs. A process that another thread of the program started while fusermount ran used
   to inherit the device, and kept the connection open
+* An unmount that fusermount refuses reports fusermount's reason, such as `failed to unmount
+  <dir>: Permission denied`. It used to end in `fusermount failed to unmount (exit status: 1): `
+  with nothing after it, as fusermount was told to be quiet
 
 ## 0.20.0 - 2026-12-13
 

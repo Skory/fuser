@@ -557,7 +557,6 @@ pub(crate) fn fusermount_unmount(fusermount_bin: &str, mountpoint: &CStr) -> io:
         .stderr(std::process::Stdio::piped());
     builder
         .arg("-u")
-        .arg("-q")
         .arg("-z")
         .arg("--")
         .arg(std::ffi::OsStr::from_bytes(mountpoint.to_bytes()));
@@ -700,6 +699,36 @@ mod test {
         assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
         // Helper reports success
         assert!(fusermount_unmount("/bin/true", &mountpoint).is_ok());
+    }
+
+    /// The helper's reason for a failed unmount, such as an AppArmor profile's "Permission
+    /// denied", reaches the error; `fusermount3 -q` leaves it out.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn fusermount_unmount_reports_the_helpers_reason() {
+        use std::ffi::CString;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let helper = dir.path().join("fusermount3");
+        std::fs::write(
+            &helper,
+            "#!/bin/sh\n\
+             for arg; do [ \"$arg\" = -q ] && exit 1; done\n\
+             echo \"fusermount3: failed to unmount /mnt/x: Permission denied\" >&2\n\
+             exit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mountpoint = CString::new("/mnt/x").unwrap();
+        let err = loop {
+            match fusermount_unmount(helper.to_str().unwrap(), &mountpoint) {
+                // Another test's child holds the helper open for writing until it execs
+                Err(err) if err.kind() == io::ErrorKind::ExecutableFileBusy => {}
+                unmounted => break unmounted.unwrap_err(),
+            }
+        };
+        assert!(err.to_string().contains("Permission denied"), "{err}");
     }
 
     /// A mount touches the mountpoint, the FUSE device and the mount helper, so "No such
