@@ -44,6 +44,7 @@ use crate::uring::ring::Payloads;
 use crate::uring::ring::Ring;
 use crate::uring::ring::RingIo;
 use crate::uring::ring::Setup;
+use crate::uring::ring::SetupError;
 use crate::uring::ring::ring_sizes;
 
 /// Whether io_uring does buffered writes to files in the directory `dir` inline, rather than
@@ -141,8 +142,11 @@ pub(crate) struct RingSet {
     rings: Vec<Arc<Ring>>,
     threads: Vec<JoinHandle<io::Result<()>>>,
     go: Vec<mpsc::Sender<Setup>>,
-    registered: Vec<mpsc::Receiver<io::Result<Payloads>>>,
+    registered: Vec<mpsc::Receiver<Result<Payloads, SetupError>>>,
     handler_tx: Vec<mpsc::Sender<Box<dyn FetchHandler>>>,
+    /// Possible CPUs, the kernel's queues, and the entries each gets.
+    n_queues: u16,
+    depth: u32,
     /// Buffers per queue pool when the queues are to get pools, else `None`.
     pool_bufs: Option<u32>,
     /// The pools are registered as io_uring fixed buffers.
@@ -204,6 +208,53 @@ impl fmt::Display for NewError {
             NewError::Unavailable(err) | NewError::Refused { err, .. } => err.fmt(f),
         }
     }
+}
+
+/// Why `RingSet::start` left the session without its rings.
+#[derive(Debug)]
+pub(crate) enum StartError {
+    /// The kernel refused a REGISTER before every queue had an entry: the connection never
+    /// went live on the rings, and the kernel turned io_uring off for it, so it serves its
+    /// requests over `/dev/fuse`. The rings are abandoned.
+    BeforeLive(Refusal),
+    /// The kernel refused a REGISTER once every queue had an entry: the connection's
+    /// requests go to its queues, and the kernel turned io_uring off for it, after which
+    /// Linux 7.3 refuses every ring command, commits included. The session must end.
+    Live(Refusal),
+    /// Any other failure; the session must end.
+    Failed(io::Error),
+}
+
+/// A REGISTER the kernel refused: the `nth` (from 1) of the `of` the session registers, ring
+/// by ring and queue by queue, the `entry`th (from 0) of queue `qid`'s.
+#[derive(Debug)]
+pub(crate) struct Refusal {
+    pub(crate) nth: usize,
+    pub(crate) of: usize,
+    pub(crate) qid: u16,
+    pub(crate) entry: u32,
+    pub(crate) err: io::Error,
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "the kernel refused REGISTER {} of {} (queue {}, entry {}: {})",
+            self.nth, self.of, self.qid, self.entry, self.err
+        )
+    }
+}
+
+/// Whether the connection is live when the kernel refuses REGISTER `nth` (from 1) of the
+/// session's, which registers `depth` entries for each of `n_queues` queues, queue after
+/// queue: whether every queue got an entry from the REGISTERs before it, which is when the
+/// kernel routes requests to the queues (`is_ring_ready`). Only the last queue's REGISTERs
+/// after its first come then.
+fn live_when_refused(n_queues: u16, depth: u32, nth: usize) -> bool {
+    let before = nth.saturating_sub(1);
+    let depth = depth.max(1) as usize;
+    before.div_ceil(depth) >= usize::from(n_queues)
 }
 
 /// What the queues get when the kernel has buffer pools.
@@ -271,6 +322,8 @@ impl RingSet {
             go: Vec::new(),
             registered: Vec::new(),
             handler_tx: Vec::new(),
+            n_queues,
+            depth,
             pool_bufs: pools.map(|p| pool_size(p.nr_bufs, depth, buf)),
             pools_registered: false,
             zero_copy: pools.is_some_and(|p| p.zero_copy),
@@ -397,14 +450,20 @@ impl RingSet {
         Ok(set)
     }
 
-    /// Releases the parked threads to set up and register their queues, and waits for every
-    /// ring's REGISTER submit. With pools, ring 0 goes first and probes for them, and the
+    /// Releases the parked threads to set up and register their queues, one ring after
+    /// another, each waited for. Ring 0 goes first and, with pools, probes for them, and the
     /// others follow what it found. Only valid once the INIT reply echoing the flag was
-    /// written; an error here leaves the mount blocked on queues nobody serves, so the caller
-    /// must end the session, and the rings that did register are abandoned (`Ring::abandon`).
-    pub(crate) fn start(&mut self) -> io::Result<Payloads> {
+    /// written. On an error the rings are abandoned (`Ring::abandon`); unless the kernel
+    /// refused a REGISTER before the connection went live (`StartError::BeforeLive`), the
+    /// mount is left blocked on queues nobody serves, so the caller must end the session.
+    pub(crate) fn start(&mut self) -> Result<Payloads, StartError> {
         let result = self.start_rings();
-        if result.is_err() {
+        if let Err(err) = &result {
+            if matches!(err, StartError::BeforeLive(_)) {
+                for ring in &self.rings {
+                    ring.forget_unlive_registrations();
+                }
+            }
             for ring in &self.rings {
                 ring.abandon();
             }
@@ -413,7 +472,12 @@ impl RingSet {
         result
     }
 
-    fn start_rings(&mut self) -> io::Result<Payloads> {
+    /// Each ring registers all its queues' entries, queue by queue, before the next ring
+    /// starts, so the session's REGISTERs reach the kernel one queue after another and only
+    /// the last queue's after its first come once the connection is live
+    /// (`live_when_refused`). The rings after one whose REGISTER was refused are never
+    /// released.
+    fn start_rings(&mut self) -> Result<Payloads, StartError> {
         let go = std::mem::take(&mut self.go);
         let registered = std::mem::take(&mut self.registered);
         let first = match self.pool_bufs {
@@ -423,27 +487,50 @@ impl RingSet {
             },
             None => Setup::Use(Payloads::PerEntry),
         };
+        let of = self.rings.iter().map(|r| r.entry_count()).sum();
         let mut decided = None;
+        let mut before = 0;
         for (index, (go, registered)) in go.into_iter().zip(registered).enumerate() {
             let setup = decided.map_or(first, Setup::Use);
             // A thread that is already gone shows up as a disconnected `registered` below
             let _ = go.send(setup);
-            if decided.is_none() {
-                decided = Some(wait_registered(index, &registered)?);
-            } else {
-                self.registered.push(registered);
+            match wait_registered(index, &registered) {
+                Ok(payloads) => match decided {
+                    None => decided = Some(payloads),
+                    Some(decided) if payloads != decided => {
+                        return Err(StartError::Failed(io::Error::other(format!(
+                            "io_uring: ring {index} set up {payloads:?} where ring 0 set up \
+                             {decided:?}"
+                        ))));
+                    }
+                    Some(_) => {}
+                },
+                Err(SetupError::Refused {
+                    idx,
+                    qid,
+                    entry,
+                    err,
+                }) => {
+                    let nth = before + idx as usize + 1;
+                    let refusal = Refusal {
+                        nth,
+                        of,
+                        qid,
+                        entry,
+                        err,
+                    };
+                    return Err(if live_when_refused(self.n_queues, self.depth, nth) {
+                        StartError::Live(refusal)
+                    } else {
+                        StartError::BeforeLive(refusal)
+                    });
+                }
+                Err(SetupError::Failed(err)) => return Err(StartError::Failed(err)),
             }
+            before += self.rings[index].entry_count();
         }
-        let decided = decided.ok_or_else(|| io::Error::other("io_uring: no rings"))?;
-        for (index, registered) in self.registered.drain(..).enumerate() {
-            let payloads = wait_registered(index + 1, &registered)?;
-            if payloads != decided {
-                return Err(io::Error::other(format!(
-                    "io_uring: ring {} set up {payloads:?} where ring 0 set up {decided:?}",
-                    index + 1
-                )));
-            }
-        }
+        let decided =
+            decided.ok_or_else(|| StartError::Failed(io::Error::other("io_uring: no rings")))?;
         self.payloads = Some(decided);
         Ok(decided)
     }
@@ -512,12 +599,12 @@ impl Drop for RingSet {
 /// The REGISTER result of ring `index`.
 fn wait_registered(
     index: usize,
-    registered: &mpsc::Receiver<io::Result<Payloads>>,
-) -> io::Result<Payloads> {
+    registered: &mpsc::Receiver<Result<Payloads, SetupError>>,
+) -> Result<Payloads, SetupError> {
     registered.recv().map_err(|_| {
-        io::Error::other(format!(
+        SetupError::Failed(io::Error::other(format!(
             "io_uring: ring {index} thread exited before registering"
-        ))
+        )))
     })?
 }
 
@@ -935,7 +1022,9 @@ mod test {
         };
         assert_eq!(set.pools_registered, register);
         // /dev/zero has no uring_cmd: ADD_QUEUE fails with something other than EINVAL
-        let err = set.start().unwrap_err();
+        let StartError::Failed(err) = set.start().unwrap_err() else {
+            panic!("ADD_QUEUE fails before any REGISTER")
+        };
         assert!(
             err.to_string()
                 .starts_with("io_uring: ADD_QUEUE for qid 0 failed"),
@@ -1090,6 +1179,24 @@ mod test {
             "{err}"
         );
         assert!(RingSet::new(device, true, 1, u32::MAX, 8192, None).is_err());
+    }
+
+    /// Registered queue after queue, the REGISTERs that come once every queue has an entry
+    /// are the last queue's after its first, whatever the queue count and depth
+    #[test]
+    fn a_refusal_is_live_only_past_the_last_queues_first_entry() {
+        for (queues, depth) in [(1_u16, 8_u32), (2, 1), (4, 8), (64, 8), (4, 128), (448, 2)] {
+            let of = usize::from(queues) * depth as usize;
+            let live: Vec<usize> = (1..=of)
+                .filter(|&nth| live_when_refused(queues, depth, nth))
+                .collect();
+            let last_queues_first = of - depth as usize + 1;
+            assert_eq!(
+                live,
+                ((last_queues_first + 1)..=of).collect::<Vec<_>>(),
+                "{queues} queues of {depth}"
+            );
+        }
     }
 
     #[test]

@@ -138,6 +138,21 @@ pub(crate) enum Payloads {
     },
 }
 
+/// Why a ring thread did not register all its entries.
+#[derive(Debug)]
+pub(crate) enum SetupError {
+    /// Setting the queues up, or a submit, failed.
+    Failed(io::Error),
+    /// The kernel refused the REGISTER of the ring's entry `idx`, the `entry`th (from 0) of
+    /// queue `qid`'s; the ring submitted none after it.
+    Refused {
+        idx: u32,
+        qid: u16,
+        entry: u32,
+        err: io::Error,
+    },
+}
+
 /// What a ring thread sets up once released.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Setup {
@@ -190,6 +205,9 @@ pub(crate) struct RingIo {
     /// The batch `flush_pending` swaps with `Live::pending`, kept so that neither allocates
     /// per request.
     batch: Vec<u32>,
+    /// `(user_data, result, flags)` of CQEs that `register_refusal` found besides the
+    /// refusals it looks for, which `serve` handles first.
+    early: Vec<(u64, i32, u32)>,
     #[cfg(test)]
     hooks: test::IoHooks,
 }
@@ -209,9 +227,32 @@ impl RingIo {
         Ok(Self {
             io,
             batch: Vec::new(),
+            early: Vec::new(),
             #[cfg(test)]
             hooks: test::IoHooks::default(),
         })
+    }
+
+    /// The result of the REGISTER `ud` that the last submit carried, if the kernel refused it.
+    /// A refused REGISTER completes inline, so its CQE is in the CQ once the submit returns;
+    /// one the kernel took completes only when a request arrives, and then (`DEFER_TASKRUN`)
+    /// as task work that runs when the ring thread waits in `serve`. Any other CQE is kept in
+    /// `early` for `serve`.
+    fn register_refusal(&mut self, ud: u64) -> Option<i32> {
+        #[cfg(test)]
+        if self.hooks.captured.is_some() || self.hooks.late_refusals {
+            return self.hooks.captured_refusal();
+        }
+        let mut refused = None;
+        for cqe in self.io.completion() {
+            if cqe.user_data() == ud && cqe.result() < 0 {
+                refused = Some(cqe.result());
+            } else {
+                self.early
+                    .push((cqe.user_data(), cqe.result(), cqe.flags()));
+            }
+        }
+        refused
     }
 
     /// Enables the ring and binds the calling thread as its issuer; every later
@@ -1984,7 +2025,6 @@ impl Ring {
     }
 
     /// How many entries the ring registers: its queues' depth each.
-    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn entry_count(&self) -> usize {
         self.entries.len()
     }
@@ -2052,6 +2092,16 @@ impl Ring {
     /// connection, so the registered commands must be cancelled for it to abort.
     pub(crate) fn abandon(&self) {
         self.live.lock().abandon = true;
+    }
+
+    /// For a session that falls back to `/dev/fuse` because the kernel refused a REGISTER
+    /// before every queue had an entry: the kernel routes no request to the queues of a
+    /// connection that never went live (`fuse_uring_ready`), and none of its entries can make
+    /// it live after the refusal (Linux 7.3 refuses every later command; the rings submit no
+    /// more REGISTERs), so no registered entry is ever handed a request or has its buffers
+    /// written. They are cancelled when the ring's fd closes, and the mapping may go before.
+    pub(crate) fn forget_unlive_registrations(&self) {
+        self.live.lock().in_kernel = 0;
     }
 
     /// Slot `queues + idx` of the ring's buffer table, after the pools' slots, where the
@@ -2378,7 +2428,7 @@ impl Ring {
         self: Arc<Ring>,
         mut io: RingIo,
         go: mpsc::Receiver<Setup>,
-        registered: mpsc::Sender<io::Result<Payloads>>,
+        registered: mpsc::Sender<Result<Payloads, SetupError>>,
         handler_rx: mpsc::Receiver<Box<dyn FetchHandler>>,
     ) -> io::Result<()> {
         self.ring_thread.set(thread::current().id()).ok();
@@ -2389,6 +2439,7 @@ impl Ring {
         let reg = io
             .enable()
             .and_then(|()| self.set_up(&mut io, setup))
+            .map_err(SetupError::Failed)
             .and_then(|payloads| {
                 self.register_all(&mut io)?;
                 Ok(payloads)
@@ -2585,15 +2636,32 @@ impl Ring {
         }
     }
 
-    /// Pushes one REGISTER per entry plus the eventfd poll and submits once.
-    fn register_all(&self, io: &mut RingIo) -> io::Result<()> {
-        self.live.lock().in_kernel = self.entries.len();
+    /// Registers the entries queue by queue, one REGISTER per submit, then arms the eventfd
+    /// poll. Stops at the first REGISTER the kernel refuses, which it reports at once
+    /// (`register_refusal`), so that none after it reaches the kernel: Linux 7.0 would still
+    /// take one, and with it could make the connection live after the refusal.
+    fn register_all(&self, io: &mut RingIo) -> Result<(), SetupError> {
+        let depth = self.entries.len() / self.queues.max(1);
         for e in &self.entries {
             *e.state.lock() = EntryState::InKernel { last: 0 };
-            io.push_or_submit(&self.register_sqe(e))?;
+            self.live.lock().in_kernel += 1;
+            io.push_or_submit(&self.register_sqe(e))
+                .and_then(|()| io.submit())
+                .map_err(SetupError::Failed)?;
+            if let Some(res) = io.register_refusal(user_data(e.qid, e.idx)) {
+                *e.state.lock() = EntryState::Dead;
+                self.live.lock().in_kernel -= 1;
+                return Err(SetupError::Refused {
+                    idx: e.idx,
+                    qid: e.qid,
+                    entry: e.idx % depth as u32,
+                    err: io::Error::from_raw_os_error(-res),
+                });
+            }
         }
-        self.arm_wake(io)?;
-        io.submit()?;
+        self.arm_wake(io)
+            .and_then(|()| io.submit())
+            .map_err(SetupError::Failed)?;
         Ok(())
     }
 
@@ -3411,8 +3479,9 @@ impl Ring {
             self.hooks
                 .exit_checks
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            // A task woken since `run_woken` is polled in the next pass, which must not wait
-            let woken = !self.woken.lock().is_empty();
+            // A task woken since `run_woken` is polled in the next pass, which must not wait,
+            // nor must one with CQEs left from the registration
+            let woken = !self.woken.lock().is_empty() || !io.early.is_empty();
             // Once the eventfd poll is dead foreign commits cannot wake this thread, so the
             // wait is bounded and flush_pending runs on every pass; the idle wait is then off
             let idle_wait = idle_release.filter(|_| !woken && !wake_dead && !released && quiet);
@@ -3449,11 +3518,12 @@ impl Ring {
                 }
                 Err(e) => return Err(e),
             }
-            let cqes: SmallVec<[(u64, i32, u32); 64]> = io
-                .io
-                .completion()
-                .map(|c| (c.user_data(), c.result(), c.flags()))
-                .collect();
+            let mut cqes: SmallVec<[(u64, i32, u32); 64]> = io.early.drain(..).collect();
+            cqes.extend(
+                io.io
+                    .completion()
+                    .map(|c| (c.user_data(), c.result(), c.flags())),
+            );
             released &= cqes.is_empty();
             for (ud, res, flags) in cqes {
                 if ud == WAKE {
@@ -3746,6 +3816,13 @@ pub(crate) mod test {
         /// When set, pushed SQEs are recorded here instead of queued, and `submit` enters
         /// nothing.
         pub(super) captured: Option<Vec<[u8; 128]>>,
+        /// With `captured`, the REGISTER (from 1) that `register_refusal` reports refused.
+        pub(super) refuse_captured: Option<usize>,
+        /// REGISTERs `register_refusal` looked at instead of the CQ.
+        registers: usize,
+        /// `register_refusal` reads nothing, leaving the CQEs of refused REGISTERs for
+        /// `serve`, as for a refusal that completes late (one punted to io-wq).
+        pub(super) late_refusals: bool,
     }
 
     impl IoHooks {
@@ -3761,6 +3838,13 @@ pub(crate) mod test {
                 Some(errno) => Err(io::Error::from_raw_os_error(errno)),
                 None => Ok(()),
             }
+        }
+
+        /// What `register_refusal` reports without reading the CQ: `-EINVAL` for the
+        /// `refuse_captured`th REGISTER, else nothing.
+        pub(super) fn captured_refusal(&mut self) -> Option<i32> {
+            self.registers += 1;
+            (self.refuse_captured == Some(self.registers)).then_some(-libc::EINVAL)
         }
 
         pub(super) fn before_enable(&mut self) -> io::Result<()> {
@@ -4392,7 +4476,7 @@ pub(crate) mod test {
     struct Started {
         thread: thread::JoinHandle<io::Result<()>>,
         handler_tx: mpsc::Sender<Box<dyn FetchHandler>>,
-        registered: mpsc::Receiver<io::Result<Payloads>>,
+        registered: mpsc::Receiver<Result<Payloads, SetupError>>,
         go: mpsc::Sender<Setup>,
     }
 
@@ -4651,7 +4735,11 @@ pub(crate) mod test {
     #[test]
     fn ring_mechanics_against_a_non_fuse_device() {
         let _serial = UNMAP_CHECK.lock();
-        let Some(io) = try_ring_io(8, 16) else { return };
+        let Some(mut io) = try_ring_io(8, 16) else {
+            return;
+        };
+        // The non-FUSE device refuses every REGISTER; serve is to see it, as a late refusal
+        io.hooks.late_refusals = true;
         let Some(ring) = big_ring(2, true) else {
             return;
         };
@@ -4721,6 +4809,9 @@ pub(crate) mod test {
             .recv_timeout(Duration::from_secs(5))
             .unwrap()
             .unwrap_err();
+        let SetupError::Failed(err) = err else {
+            panic!("{err:?}")
+        };
         assert_eq!(errno_of(&err), Some(libc::EBADFD));
         started.thread.join().unwrap().unwrap();
         assert_eq!(ring.live.lock().in_kernel, 0);
@@ -4734,7 +4825,11 @@ pub(crate) mod test {
     /// The commands stay counted, so the mapping is leaked on purpose
     #[test]
     fn dropped_from_fd_session_abandons_the_ring() {
-        let Some(io) = try_ring_io(8, 16) else { return };
+        let Some(mut io) = try_ring_io(8, 16) else {
+            return;
+        };
+        // The non-FUSE device refuses every REGISTER; serve is to see it, as a late refusal
+        io.hooks.late_refusals = true;
         let ring = fake_ring(2, false);
         let mapping = Watched::new(&ring.mem);
         let started = start(&ring, io);
@@ -4749,7 +4844,11 @@ pub(crate) mod test {
     /// The commands stay counted, so the mapping is leaked on purpose
     #[test]
     fn failed_start_abandons_a_registered_ring() {
-        let Some(io) = try_ring_io(8, 16) else { return };
+        let Some(mut io) = try_ring_io(8, 16) else {
+            return;
+        };
+        // The non-FUSE device refuses every REGISTER; serve is to see it, as a late refusal
+        io.hooks.late_refusals = true;
         let ring = fake_ring(2, true);
         let mapping = Watched::new(&ring.mem);
         let started = start(&ring, io);
@@ -4766,7 +4865,11 @@ pub(crate) mod test {
     /// A `Session::new` session dropped before `run` serves EIO until the connection ends
     #[test]
     fn dropped_mounted_session_drains() {
-        let Some(io) = try_ring_io(8, 16) else { return };
+        let Some(mut io) = try_ring_io(8, 16) else {
+            return;
+        };
+        // The non-FUSE device refuses every REGISTER; serve is to see it, as a late refusal
+        io.hooks.late_refusals = true;
         let ring = fake_ring(2, true);
         let started = start(&ring, io);
         started.registered();
@@ -4783,14 +4886,105 @@ pub(crate) mod test {
             return;
         };
         io.enable().unwrap();
+        for n in 0..20 {
+            let nop: squeue::Entry128 = opcode::Nop::new().build().user_data(WAKE - 1 - n).into();
+            io.push_or_submit(&nop).unwrap();
+        }
+        // The queue fills after 8 and 16
+        assert_eq!(io.hooks.submits, 2);
+        assert_eq!(io.io.submission().len(), 4);
+    }
+
+    /// One REGISTER per submit, queue by queue, then the eventfd poll; the non-FUSE device's
+    /// refusals are left for `serve` here (`late_refusals`)
+    #[test]
+    fn register_all_submits_one_register_at_a_time() {
+        let Some(mut io) = try_ring_io(8, 64) else {
+            return;
+        };
+        io.enable().unwrap();
+        io.hooks.late_refusals = true;
         let ring = fake_ring(20, true);
         ring.register_all(&mut io).unwrap();
-        // 20 REGISTERs and the poll: the queue fills after 8 and 16, then the final submit
-        assert_eq!(io.hooks.submits, 3);
+        assert_eq!(io.hooks.submits, 21);
         assert_eq!(io.io.submission().len(), 0);
         assert_eq!(ring.live.lock().in_kernel, 20);
         for e in &ring.entries {
             assert_eq!(last_command(e), Some(0));
+        }
+    }
+
+    /// The kernel refusing a REGISTER inline stops the registration there: the refused entry
+    /// is dead, none after it was submitted, and the refusal names its queue and place
+    #[test]
+    fn a_refused_register_stops_the_registration() {
+        let Some(mut io) = try_ring_io(8, 16) else {
+            return;
+        };
+        io.enable().unwrap();
+        let qids: Vec<u16> = (0..3).collect();
+        let ring = Ring::new(7, true, not_fuse(), &qids, 4, 8192).unwrap();
+        let err = ring.register_all(&mut io).unwrap_err();
+        let SetupError::Refused {
+            idx,
+            qid,
+            entry,
+            err,
+        } = err
+        else {
+            panic!("{err:?}")
+        };
+        assert_eq!((idx, qid, entry), (0, 0, 0));
+        assert!(is_rejection(&err), "{err}");
+        assert_eq!(io.hooks.submits, 1, "nothing after the refused one");
+        assert_eq!(ring.live.lock().in_kernel, 0);
+        for e in &ring.entries {
+            assert_eq!(state_name(e), "Dead");
+        }
+
+        // Captured: the 7th of 12 is the 3rd entry (from 0, the 2nd) of queue 1
+        let Some(mut io) = try_ring_io(8, 16) else {
+            return;
+        };
+        io.hooks.captured = Some(Vec::new());
+        io.hooks.refuse_captured = Some(7);
+        let ring = Ring::new(7, true, not_fuse(), &qids, 4, 8192).unwrap();
+        let err = ring.register_all(&mut io).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SetupError::Refused {
+                    idx: 6,
+                    qid: 1,
+                    entry: 2,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        let pushed = io.hooks.captured.take().unwrap();
+        assert_eq!(pushed.len(), 7);
+        let order: Vec<(u16, u32)> = pushed.iter().map(|sqe| decode(u64_at(sqe, 32))).collect();
+        assert_eq!(
+            order,
+            (0..7).map(|i| ((i / 4) as u16, i)).collect::<Vec<_>>()
+        );
+        assert_eq!(ring.live.lock().in_kernel, 6);
+        assert_eq!(state_name(&ring.entries[6]), "Dead");
+        assert_eq!(state_name(&ring.entries[7]), "Dead", "never submitted");
+        assert_eq!(last_command(&ring.entries[5]), Some(0));
+    }
+
+    /// The test hook has the kernel refuse its entry: the SQE names one iovec, not two
+    #[test]
+    fn the_refusal_hook_halves_the_iovec_count_of_its_entry_alone() {
+        let qids: Vec<u16> = (0..2).collect();
+        let ring = Ring::new(7, true, not_fuse(), &qids, 2, 8192).unwrap();
+        ring.refuse_register_of(3);
+        for e in ring.entries.iter() {
+            let sqe = sqe_bytes(ring.register_sqe(e));
+            let len = u32_at(&sqe, SQE_LEN_OFFSET);
+            assert_eq!(len, if e.idx == 3 { 1 } else { 2 }, "entry {}", e.idx);
         }
     }
 
@@ -8569,7 +8763,11 @@ pub(crate) mod test {
 
     #[test]
     fn late_commit_after_exit_is_dropped() {
-        let Some(io) = try_ring_io(8, 16) else { return };
+        let Some(mut io) = try_ring_io(8, 16) else {
+            return;
+        };
+        // The non-FUSE device refuses every REGISTER; serve is to see it, as a late refusal
+        io.hooks.late_refusals = true;
         let ring = fake_ring(2, true);
         let retained = RingCommit {
             ring: Arc::clone(&ring),

@@ -211,6 +211,56 @@ pub enum IoUringMode {
     ZeroCopy,
 }
 
+/// Why [`Session::new`] failed when the kernel refused to register one of the session's
+/// io_uring entries after every queue had one. The kernel had begun to route the
+/// connection's requests to the queues, and turns io_uring off for a connection whose
+/// REGISTER it refuses, after which Linux 7.3 refuses every later command of its rings, the
+/// commits of replies included; so the session ended before reporting the mount, and it was
+/// unmounted. Mounting again with `Config::io_uring` off serves it over `/dev/fuse`.
+///
+/// A REGISTER refused before every queue had an entry needs nothing: the kernel serves that
+/// connection over `/dev/fuse`, and so does the session, whose [`Session::io_uring_mode`] is
+/// then [`IoUringMode::Off`].
+///
+/// `Session::new` returns it inside an [`io::Error`]: find it with `get_ref` and
+/// `downcast_ref`. Its text begins `io_uring: the kernel refused REGISTER `.
+///
+/// [`Session::new`]: crate::Session::new
+/// [`Session::io_uring_mode`]: crate::Session::io_uring_mode
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct IoUringRefused {
+    /// The refused REGISTER, counted from 1 over the session's, ring by ring and queue by
+    /// queue.
+    pub nth: usize,
+    /// How many REGISTERs the session makes: `io_uring_queue_depth` for each possible CPU.
+    pub of: usize,
+    /// The queue (a possible CPU) whose entry was refused.
+    pub qid: u16,
+    /// Which of the queue's entries, from 0.
+    pub entry: u32,
+    /// The kernel's errno.
+    pub errno: i32,
+}
+
+impl std::fmt::Display for IoUringRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "io_uring: the kernel refused REGISTER {} of {} (queue {}, entry {}: {}) after every \
+             queue had an entry, which turns io_uring off for the connection, so the session \
+             ended; mount again with io_uring off",
+            self.nth,
+            self.of,
+            self.qid,
+            self.entry,
+            io::Error::from_raw_os_error(self.errno)
+        )
+    }
+}
+
+impl std::error::Error for IoUringRefused {}
+
 impl Default for Config {
     fn default() -> Self {
         Self {

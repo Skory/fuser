@@ -55,6 +55,7 @@ pub use crate::ll::request::Version;
 pub use crate::lock_type::LockType;
 pub use crate::mnt::mount_options::Config;
 pub use crate::mnt::mount_options::IoUringMode;
+pub use crate::mnt::mount_options::IoUringRefused;
 pub use crate::mnt::mount_options::MountOption;
 pub use crate::mode::Mode;
 pub use crate::notify::Notifier;

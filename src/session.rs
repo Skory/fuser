@@ -62,6 +62,8 @@ use crate::uring::NewError;
 #[cfg(all(feature = "io-uring", target_os = "linux"))]
 use crate::uring::RingSet;
 #[cfg(all(feature = "io-uring", target_os = "linux"))]
+use crate::uring::StartError;
+#[cfg(all(feature = "io-uring", target_os = "linux"))]
 use crate::uring::fetch::SplitRequest;
 #[cfg(all(feature = "io-uring", target_os = "linux"))]
 use crate::uring::ring::RingCommit;
@@ -708,9 +710,32 @@ impl<FS: Filesystem> Session<FS> {
             // From here every request on the mount waits for the queues to be registered, so
             // the ring threads register now and the session is handed over ready
             #[cfg(all(feature = "io-uring", target_os = "linux"))]
-            if let Some(ring) = &mut self.ring {
-                let payloads = ring.start()?;
-                debug!("io_uring: mode {:?}, {payloads:?}", self.io_uring_mode());
+            match self.ring.as_mut().map(RingSet::start) {
+                None => {}
+                Some(Ok(payloads)) => {
+                    debug!("io_uring: mode {:?}, {payloads:?}", self.io_uring_mode());
+                }
+                Some(Err(StartError::BeforeLive(refusal))) => {
+                    // The kernel woke the requests that waited for the queues, and sends them
+                    // and all later ones to /dev/fuse
+                    warn!(
+                        "io_uring: {refusal} before every queue had an entry, so the kernel \
+                         serves the connection over /dev/fuse; using /dev/fuse"
+                    );
+                    self.ring = None;
+                }
+                Some(Err(StartError::Live(refusal))) => {
+                    let refused = crate::IoUringRefused {
+                        nth: refusal.nth,
+                        of: refusal.of,
+                        qid: refusal.qid,
+                        entry: refusal.entry,
+                        errno: Errno::of_io_error(&refusal.err).code(),
+                    };
+                    error!("{refused}");
+                    return Err(io::Error::other(refused));
+                }
+                Some(Err(StartError::Failed(err))) => return Err(err),
             }
 
             return Ok(());
@@ -4721,6 +4746,92 @@ pub(crate) mod uring_test {
         });
         rx.recv_timeout(timeout)
             .unwrap_or_else(|_| panic!("umount_and_join did not return within {timeout:?}"))
+    }
+
+    /// The kernel refusing one of a session's REGISTERs (the test hook), at each place it
+    /// can. Before every queue has an entry (the first, the next queue's first, one mid-queue,
+    /// the last queue's first) the connection never goes live and the kernel serves it over
+    /// /dev/fuse, and so does the session: mode `Off`, one warning, no ring thread left, a
+    /// mount that serves and unmounts cleanly. After (one mid-way through the last queue, and
+    /// the last) `Session::new` fails with `IoUringRefused`, leaving nothing mounted and no
+    /// ring thread. With a ring for each queue, and with one ring for all of them.
+    #[test]
+    fn a_refused_register_falls_back_to_dev_fuse_until_the_queues_are_live() {
+        let _serial = serial();
+        if let Some(why) = uring_unavailable() {
+            eprintln!("skipping a_refused_register_falls_back_to_dev_fuse: {why}");
+            return;
+        }
+        let queues = usize::from(crate::uring::possible_cpus().unwrap());
+        if queues < 2 {
+            eprintln!("skipping a_refused_register_falls_back_to_dev_fuse: one possible CPU");
+            return;
+        }
+        const DEPTH: u32 = 4;
+        let depth = DEPTH as usize;
+        let of = queues * depth;
+        let last = (queues - 1) * depth;
+        let cases = [
+            ("the first", 1, false),
+            ("the next queue's first", depth + 1, false),
+            ("one mid-queue", depth + 3, false),
+            ("the last queue's first", last + 1, false),
+            ("one mid-way through the last queue", last + 3, true),
+            ("the last", of, true),
+        ];
+        let fallback = "before every queue had an entry, so the kernel serves the connection";
+        for rings in [queues, 1] {
+            for (what, nth, live) in cases {
+                let case = format!("{what} (REGISTER {nth} of {of}, {rings} rings)");
+                let config = Config {
+                    io_uring_queue_depth: DEPTH,
+                    io_uring_rings: Some(rings),
+                    ..ring_config()
+                };
+                let m = Mounted::new();
+                let warned = logged(log::Level::Warn, fallback).len();
+                crate::uring::REFUSE_REGISTER.store(nth, Ordering::Relaxed);
+                let started = Session::new(RingFs::default(), &m.mountpoint, &config);
+                crate::uring::REFUSE_REGISTER.store(0, Ordering::Relaxed);
+                if live {
+                    let err = started
+                        .err()
+                        .unwrap_or_else(|| panic!("{case}: the session started"));
+                    let refused = err
+                        .get_ref()
+                        .and_then(|e| e.downcast_ref::<crate::IoUringRefused>())
+                        .unwrap_or_else(|| panic!("{case}: {err}"));
+                    assert_eq!(
+                        (refused.nth, refused.of, refused.errno),
+                        (nth, of, libc::EINVAL),
+                        "{case}"
+                    );
+                    assert!(
+                        err.to_string()
+                            .starts_with("io_uring: the kernel refused REGISTER "),
+                        "{case}: {err}"
+                    );
+                    assert_eq!(logged(log::Level::Warn, fallback).len(), warned, "{case}");
+                    m.finish();
+                    continue;
+                }
+                let session = started.unwrap_or_else(|err| panic!("{case}: {err}"));
+                assert_eq!(session.io_uring_mode(), IoUringMode::Off, "{case}");
+                assert_eq!(session.io_uring_rings(), 0, "{case}");
+                let warnings = logged(log::Level::Warn, fallback);
+                assert_eq!(warnings.len(), warned + 1, "{case}: {warnings:?}");
+                assert!(
+                    warnings[warned].contains(&format!("REGISTER {nth} of {of} ")),
+                    "{case}: {warnings:?}"
+                );
+                let bg = session.spawn().unwrap();
+                assert_eq!(std::fs::read(m.path("hello.txt")).unwrap(), HELLO, "{case}");
+                let names = std::fs::read_dir(&m.mountpoint).unwrap().count();
+                assert_eq!(names, 3, "{case}");
+                umount_and_join_within(bg, Duration::from_secs(5)).unwrap();
+                m.finish();
+            }
+        }
     }
 
     #[test]
