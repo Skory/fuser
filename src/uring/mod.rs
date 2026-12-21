@@ -104,6 +104,32 @@ pub fn buffered_writes_stay_inline(dir: impl AsFd) -> io::Result<bool> {
 /// before the connection becomes ready.
 const POSSIBLE_CPUS: &str = "/sys/devices/system/cpu/possible";
 
+/// Test-only (the `test-hooks` feature, or this crate's tests; never a release build): the
+/// REGISTER that the kernel is made to refuse, counted from 1 over every entry of the session,
+/// ring by ring and each ring's queues in turn: `FUSER_TEST_REFUSE_REGISTER`, or what a test
+/// of this crate set in `REFUSE_REGISTER`.
+#[cfg(any(test, feature = "test-hooks"))]
+fn refuse_register() -> Option<usize> {
+    #[cfg(test)]
+    if let n @ 1.. = REFUSE_REGISTER.load(std::sync::atomic::Ordering::Relaxed) {
+        return Some(n);
+    }
+    #[cfg(feature = "test-hooks")]
+    if let Some(n) = std::env::var("FUSER_TEST_REFUSE_REGISTER")
+        .ok()
+        .and_then(|n| n.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+    {
+        return Some(n);
+    }
+    None
+}
+
+/// `refuse_register` for this crate's tests, which hold the session serial lock while it is set.
+#[cfg(test)]
+pub(crate) static REFUSE_REGISTER: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Every ring of a session and the thread serving each.
 ///
 /// Created before the INIT reply with the threads parked, so that any failure here leaves the
@@ -332,6 +358,17 @@ impl RingSet {
             set.go.push(go_tx);
             set.registered.push(registered_rx);
             set.handler_tx.push(handler_tx);
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(nth) = refuse_register() {
+            let mut first = 0;
+            for ring in &set.rings {
+                let n = ring.entry_count();
+                if (first..first + n).contains(&(nth - 1)) {
+                    ring.refuse_register_of((nth - 1 - first) as u32);
+                }
+                first += n;
+            }
         }
         set.threads = spawn_named(bodies).map_err(|err| {
             NewError::after_registration(

@@ -346,6 +346,9 @@ pub(crate) struct Ring {
     mem: ManuallyDrop<RingMemory>,
     #[cfg(test)]
     hooks: test::RingHooks,
+    /// Test-only: the entry whose REGISTER the kernel is made to refuse (`refuse_register_of`).
+    #[cfg(any(test, feature = "test-hooks"))]
+    refuse: OnceLock<u32>,
 }
 
 /// What a zero-copy ring adds to its queues: slot `queues + idx` of the ring's fixed-buffer
@@ -1975,7 +1978,24 @@ impl Ring {
             mem: ManuallyDrop::new(mem),
             #[cfg(test)]
             hooks: test::RingHooks::default(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            refuse: OnceLock::new(),
         }))
+    }
+
+    /// How many entries the ring registers: its queues' depth each.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Test-only: has the kernel refuse entry `idx`'s REGISTER. Its SQE names one iovec
+    /// instead of two, which REGISTER refuses with `EINVAL` (`fuse_uring_get_iovec_from_sqe`),
+    /// on the path a refused allocation takes too: the kernel then turns io_uring off for the
+    /// connection.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn refuse_register_of(&self, idx: u32) {
+        let _ = self.refuse.set(idx);
     }
 
     /// How the queues of this ring receive payloads; per entry until setup decides.
@@ -2136,6 +2156,15 @@ impl Ring {
         .buf_index(self.pool_index(e))
         .build()
         .user_data(user_data(e.qid, e.idx));
+        #[cfg(any(test, feature = "test-hooks"))]
+        if self.refuse.get() == Some(&e.idx) {
+            warn!(
+                "io_uring: test hook: having the kernel refuse the REGISTER of ring {} entry {} \
+                 (queue {})",
+                self.index, e.idx, e.qid
+            );
+            return set_sqe_len(sqe, 1);
+        }
         set_sqe_len(sqe, 2)
     }
 
