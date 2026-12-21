@@ -371,9 +371,9 @@ impl RingSet {
             );
         }
         debug!(
-            "io_uring: {n_queues} queues over {} rings, depth {depth} (up to {max_depth} as \
-             requests hold entries), payload {} bytes per entry, {} bytes reserved, pools of \
-             {:?} buffers, registered={}, zero-copy={}",
+            "io_uring: {n_queues} queues over {} rings, depth {depth}, up to {max_depth} entries \
+             per queue as requests hold them, payload {} bytes per entry, {} bytes reserved, \
+             pools of {:?} buffers, registered={}, zero-copy={}",
             set.rings.len(),
             set.rings.first().map_or(0, |r| r.buf_size()),
             set.rings.iter().map(|r| r.reserved_bytes()).sum::<usize>(),

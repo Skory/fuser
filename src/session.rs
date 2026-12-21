@@ -6818,11 +6818,14 @@ pub(crate) mod uring_test {
 
     /// A request the filesystem holds keeps its entry until it is answered, and the kernel
     /// queues a request of a CPU whose queue has no entry left behind the queue's earlier
-    /// ones, even one the filesystem answers at once. With twice the depth of `GETATTR`s held
-    /// from one CPU, a `GETATTR` the filesystem answers at once from that CPU still finds an
-    /// entry, a spare the ring registered as the others were held; kept at the depth
-    /// (`io_uring_queue_max_depth` 2, the depth) it waits until one of the held is answered.
-    /// Another CPU's queue is not held back either way.
+    /// ones, even one the filesystem answers at once; on a pool queue, so does a request that
+    /// carries or returns data and finds no free buffer. With twice the depth of `GETATTR`s
+    /// held from one CPU, a `GETATTR` the filesystem answers at once from that CPU still finds
+    /// an entry, a spare the ring registered as the others were held, and on a pool queue a
+    /// buffer, since by default a pool holds one per entry the queue may grow to. A queue kept
+    /// at the depth (`io_uring_queue_max_depth` 2, the depth), or a pool of the depth's
+    /// buffers, has every entry or buffer held, and the `GETATTR` waits until one of the held
+    /// is answered. Another CPU's queue is not held back either way.
     #[test]
     fn a_request_held_by_the_filesystem_holds_back_no_other_of_its_cpu() {
         let _serial = serial();
@@ -6845,7 +6848,31 @@ pub(crate) mod uring_test {
         let (same, other) = (cpus[0], cpus[1]);
         const DEPTH: u32 = 2;
         const PARKED: usize = 2 * DEPTH as usize;
-        for (arm, max_depth) in [("spares", None), ("depth", Some(DEPTH))] {
+        let arms = [
+            (
+                "per-entry",
+                Config {
+                    io_uring_bufpool: false,
+                    ..ring_config()
+                },
+            ),
+            ("pool", ring_config()),
+            (
+                "depth",
+                Config {
+                    io_uring_queue_max_depth: Some(DEPTH),
+                    ..ring_config()
+                },
+            ),
+            (
+                "small pool",
+                Config {
+                    io_uring_bufpool_buffers: Some(DEPTH),
+                    ..ring_config()
+                },
+            ),
+        ];
+        for (arm, config) in arms {
             let m = Mounted::new();
             let held = Arc::new(Mutex::new(Vec::new()));
             let fs = RingFs {
@@ -6855,10 +6882,20 @@ pub(crate) mod uring_test {
             };
             let config = Config {
                 io_uring_queue_depth: DEPTH,
-                io_uring_queue_max_depth: max_depth,
-                ..ring_config()
+                ..config
             };
-            let bg = m.session(fs, &config).spawn().unwrap();
+            let session = m.session(fs, &config);
+            // Every entry, or every buffer of a pool queue, held: what the parked requests
+            // can take before the GETATTR has nothing left
+            let ring = session.ring.as_ref().unwrap();
+            let entries = ring.rings()[0].max_depth();
+            let capacity = match ring.payloads() {
+                Some(crate::uring::ring::Payloads::Pool { nr_bufs, .. }) => nr_bufs.min(entries),
+                _ => entries,
+            };
+            let stalls = capacity as usize <= PARKED;
+            let mode = session.io_uring_mode();
+            let bg = session.spawn().unwrap();
             let hello = Arc::new(std::fs::File::open(m.path("hello.txt")).unwrap());
             let answered = Arc::new(std::fs::File::open(m.path("other.txt")).unwrap());
             let parked: Vec<_> = (0..PARKED)
@@ -6885,8 +6922,9 @@ pub(crate) mod uring_test {
             let same_took = probe_getattr(same, &answered, Duration::from_secs(3), &mut stuck);
             let other_took = probe_getattr(other, &answered, Duration::from_secs(3), &mut stuck);
             eprintln!(
-                "{arm}: {held_at_probe} of {PARKED} held from CPU {same}; a GETATTR from CPU \
-                 {same} took {same_took:?}, from CPU {other} {other_took:?}"
+                "{arm} ({mode:?}, {entries} entries, room for {capacity} held): \
+                 {held_at_probe} of {PARKED} held from CPU {same}; a GETATTR from CPU {same} \
+                 took {same_took:?}, from CPU {other} {other_took:?}"
             );
             // Each answer lets a queued request into an entry, which is held in turn
             let mut done = 0;
@@ -6908,6 +6946,8 @@ pub(crate) mod uring_test {
             for probe in stuck {
                 probe.join().unwrap();
             }
+            // Open files would keep the connection, and so the session, alive past the unmount
+            drop((hello, answered));
             umount_and_join_within(bg, Duration::from_secs(5)).unwrap();
             m.finish();
             let spares = logged(log::Level::Debug, "registering entry");
@@ -6915,19 +6955,22 @@ pub(crate) mod uring_test {
                 other_took.is_some_and(|took| took < Duration::from_secs(1)),
                 "{arm}: CPU {other}'s queue was held back: {other_took:?}"
             );
-            match arm {
-                "spares" => {
-                    assert!(
-                        same_took.is_some_and(|took| took < Duration::from_secs(1)),
-                        "{arm}: the GETATTR from CPU {same} waited: {same_took:?}"
-                    );
-                    assert!(!spares.is_empty(), "{arm}: no spare was registered");
-                }
-                _ => {
-                    assert_eq!(same_took, None, "{arm}: without spares the GETATTR waits");
-                    assert!(spares.is_empty(), "{arm}: {spares:?}");
-                }
+            if stalls {
+                assert_eq!(
+                    same_took, None,
+                    "{arm}: with room for {capacity} held the GETATTR waits"
+                );
+            } else {
+                assert!(
+                    same_took.is_some_and(|took| took < Duration::from_secs(1)),
+                    "{arm}: the GETATTR from CPU {same} waited: {same_took:?}"
+                );
             }
+            assert_eq!(
+                spares.is_empty(),
+                entries == DEPTH,
+                "{arm}: a queue that may grow registers spares: {spares:?}"
+            );
             LINES.lock().clear();
         }
     }
