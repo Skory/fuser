@@ -4408,6 +4408,8 @@ pub(crate) mod uring_test {
         other_replied: Option<mpsc::Sender<Instant>>,
         /// Every `getattr` is kept here unanswered
         hold_getattr: Option<Arc<Mutex<Vec<ReplyAttr>>>>,
+        /// With `hold_getattr`, only a `getattr` of this inode is kept; the rest are answered
+        hold_getattr_of: Option<INodeNo>,
         /// `getattr` panics
         panic_getattr: bool,
         /// `read` answers with `ReplyData::fill` instead of `data`
@@ -4512,8 +4514,10 @@ pub(crate) mod uring_test {
                 panic!("deliberate panic from a test filesystem's getattr()");
             }
             if let Some(held) = &self.hold_getattr {
-                held.lock().push(reply);
-                return;
+                if self.hold_getattr_of.is_none_or(|of| of == ino) {
+                    held.lock().push(reply);
+                    return;
+                }
             }
             if self.foreign {
                 thread::spawn(move || reply.attr(&Duration::ZERO, &Self::attr(ino)));
@@ -6878,6 +6882,213 @@ pub(crate) mod uring_test {
             super::test::detach(&m.mountpoint);
             m.finish();
         }
+    }
+
+    /// A `statx` of `file` that asks the filesystem past the kernel's attributes: a `GETATTR`
+    /// with its handle
+    fn fstatx_forced(file: &std::fs::File) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        // SAFETY: an open descriptor, an empty C string, and a `statx` buffer the call fills.
+        let statted = unsafe {
+            let mut buf = std::mem::zeroed::<libc::statx>();
+            libc::statx(
+                file.as_raw_fd(),
+                c"".as_ptr(),
+                libc::AT_EMPTY_PATH | libc::AT_STATX_FORCE_SYNC,
+                libc::STATX_BASIC_STATS,
+                &mut buf,
+            )
+        };
+        if statted == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    /// How long a `GETATTR` of `file` from a thread pinned to `cpu` took, `None` past `wait`;
+    /// one still waiting is left to end in `stuck`
+    fn probe_getattr(
+        cpu: usize,
+        file: &Arc<std::fs::File>,
+        wait: Duration,
+        stuck: &mut Vec<thread::JoinHandle<()>>,
+    ) -> Option<Duration> {
+        let (tx, rx) = mpsc::channel();
+        let file = Arc::clone(file);
+        let probe = thread::spawn(move || {
+            assert!(pin_to_cpu(cpu), "pinning to CPU {cpu}");
+            let start = Instant::now();
+            fstatx_forced(&file).unwrap();
+            let _ = tx.send(start.elapsed());
+        });
+        match rx.recv_timeout(wait) {
+            Ok(took) => {
+                probe.join().unwrap();
+                Some(took)
+            }
+            Err(_) => {
+                stuck.push(probe);
+                None
+            }
+        }
+    }
+
+    /// The bursts of `a_burst_held_below_the_depth_holds_back_no_other_request_of_its_cpu`
+    const BURSTS: [usize; 4] = [4, 8, 16, 24];
+
+    /// The queue depth that test serves with: `FUSER_TEST_BURST_DEPTH`, else 32, past every
+    /// burst and the two requests sent beside it
+    fn burst_depth() -> u32 {
+        std::env::var("FUSER_TEST_BURST_DEPTH").map_or(32, |depth| {
+            depth
+                .trim()
+                .parse()
+                .expect("FUSER_TEST_BURST_DEPTH is a queue depth")
+        })
+    }
+
+    /// A request the filesystem holds keeps its ring entry until it is answered, and the kernel
+    /// queues a request of a CPU whose queue has no entry left behind that queue's earlier
+    /// ones, even one the filesystem answers at once. A burst of `GETATTR`s from one CPU that
+    /// the filesystem holds, of fewer requests than the queue's depth, so leaves an entry for a
+    /// `GETATTR` the filesystem answers at once: one sent from that CPU amid the burst, one sent
+    /// from it once the burst is held, and one from another CPU. For bursts of 4, 8, 16 and 24,
+    /// a buffer per entry, at the depth `FUSER_TEST_BURST_DEPTH` (32 by default). At a depth no
+    /// deeper than a burst, as fuser's default of 8 is for all but the first, that CPU's
+    /// `GETATTR`s wait until one of the held is answered, and the test fails.
+    #[test]
+    fn a_burst_held_below_the_depth_holds_back_no_other_request_of_its_cpu() {
+        let _serial = serial();
+        if let Some(why) = uring_unavailable() {
+            eprintln!(
+                "skipping a_burst_held_below_the_depth_holds_back_no_other_request_of_its_cpu: \
+                 {why}"
+            );
+            return;
+        }
+        let allowed = nix::sched::sched_getaffinity(nix::unistd::Pid::from_raw(0)).unwrap();
+        let cpus: Vec<usize> = (0..nix::sched::CpuSet::count())
+            .filter(|&cpu| allowed.is_set(cpu).unwrap_or(false))
+            .collect();
+        if cpus.len() < 2 {
+            eprintln!(
+                "skipping a_burst_held_below_the_depth_holds_back_no_other_request_of_its_cpu: \
+                 one CPU"
+            );
+            return;
+        }
+        let (same, other) = (cpus[0], cpus[1]);
+        let depth = burst_depth();
+        let answered_within =
+            |took: Option<Duration>| took.is_some_and(|took| took < Duration::from_secs(1));
+        let mut failures = Vec::new();
+        for burst in BURSTS {
+            let m = Mounted::new();
+            let held = Arc::new(Mutex::new(Vec::new()));
+            let fs = RingFs {
+                hold_getattr: Some(held.clone()),
+                hold_getattr_of: Some(HELLO_INO),
+                ..RingFs::default()
+            };
+            let config = Config {
+                io_uring_bufpool: false,
+                io_uring_queue_depth: depth,
+                ..ring_config()
+            };
+            let session = m.session(fs, &config);
+            assert_eq!(session.io_uring_mode(), IoUringMode::PerEntry);
+            let bg = session.spawn().unwrap();
+            let hello = Arc::new(std::fs::File::open(m.path("hello.txt")).unwrap());
+            let answered = Arc::new(std::fs::File::open(m.path("other.txt")).unwrap());
+            let go = Arc::new(std::sync::Barrier::new(burst + 2));
+            let parked: Vec<_> = (0..burst)
+                .map(|_| {
+                    let hello = Arc::clone(&hello);
+                    let go = Arc::clone(&go);
+                    thread::spawn(move || {
+                        assert!(pin_to_cpu(same), "pinning to CPU {same}");
+                        go.wait();
+                        fstatx_forced(&hello)
+                    })
+                })
+                .collect();
+            // Sent with the burst, from its CPU, once some of it has gone out
+            let (tx, rx) = mpsc::channel();
+            let amid = {
+                let answered = Arc::clone(&answered);
+                let go = Arc::clone(&go);
+                thread::spawn(move || {
+                    assert!(pin_to_cpu(same), "pinning to CPU {same}");
+                    go.wait();
+                    for _ in 0..burst / 2 {
+                        thread::yield_now();
+                    }
+                    let start = Instant::now();
+                    fstatx_forced(&answered).unwrap();
+                    let _ = tx.send(start.elapsed());
+                })
+            };
+            go.wait();
+            let amid_took = rx.recv_timeout(Duration::from_secs(3)).ok();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while held.lock().len() < burst.min(depth as usize) {
+                assert!(
+                    Instant::now() < deadline,
+                    "burst {burst}: {} of the held requests arrived",
+                    held.lock().len()
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            // The rest of the burst, past the depth, waits in the kernel
+            thread::sleep(Duration::from_millis(500));
+            let held_at_probe = held.lock().len();
+            let mut stuck = Vec::new();
+            let same_took = probe_getattr(same, &answered, Duration::from_secs(3), &mut stuck);
+            let other_took = probe_getattr(other, &answered, Duration::from_secs(3), &mut stuck);
+            eprintln!(
+                "depth {depth}, a burst of {burst} from CPU {same}, {held_at_probe} held: a \
+                 GETATTR amid it took {amid_took:?}, after it {same_took:?}, from CPU {other} \
+                 {other_took:?}"
+            );
+            for (what, took) in [
+                (format!("amid it from CPU {same}"), amid_took),
+                (format!("after it from CPU {same}"), same_took),
+                (format!("from CPU {other}"), other_took),
+            ] {
+                if !answered_within(took) {
+                    failures.push(format!(
+                        "depth {depth}, a burst of {burst} held: a GETATTR {what} took {took:?}"
+                    ));
+                }
+            }
+            // Each answer lets a queued request into an entry, which is held in turn
+            let mut done = 0;
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while done < burst || !stuck.iter().all(|t| t.is_finished()) || !amid.is_finished() {
+                assert!(
+                    Instant::now() < deadline,
+                    "burst {burst}: the held requests never ended"
+                );
+                for reply in held.lock().drain(..) {
+                    reply.attr(&Duration::ZERO, &RingFs::attr(HELLO_INO));
+                    done += 1;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            for parked in parked {
+                parked.join().unwrap().unwrap();
+            }
+            amid.join().unwrap();
+            for probe in stuck {
+                probe.join().unwrap();
+            }
+            // Open files would keep the connection, and so the session, alive past the unmount
+            drop((hello, answered));
+            umount_and_join_within(bg, Duration::from_secs(5)).unwrap();
+            m.finish();
+        }
+        assert!(failures.is_empty(), "held back:\n{}", failures.join("\n"));
     }
 
     /// With depth 1 and a request held on every queue nothing of the ring's is in the kernel
