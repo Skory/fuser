@@ -211,23 +211,25 @@ pub enum IoUringMode {
     ZeroCopy,
 }
 
-/// Why [`Session::new`] failed when the kernel refused to register one of the session's
-/// io_uring entries after every queue had one. The kernel had begun to route the
-/// connection's requests to the queues, and turns io_uring off for a connection whose
-/// REGISTER it refuses, after which Linux 7.3 refuses every later command of its rings, the
-/// commits of replies included; so the session ended before reporting the mount, and it was
-/// unmounted. Mounting again with `Config::io_uring` off serves it over `/dev/fuse`.
+/// A REGISTER of one of a session's io_uring entries that the kernel refused. The kernel turns
+/// io_uring off for a connection whose REGISTER it refuses, and what follows depends on whether
+/// every queue had an entry by then ([`live`](Self::live)):
 ///
-/// A REGISTER refused before every queue had an entry needs nothing: the kernel serves that
-/// connection over `/dev/fuse`, and so does the session, whose [`Session::io_uring_mode`] is
-/// then [`IoUringMode::Off`].
+/// - Not yet: the kernel serves the connection over `/dev/fuse`, and so does the session,
+///   whose [`Session::io_uring_mode`] is then [`IoUringMode::Off`];
+///   [`Session::io_uring_refusal`] tells this apart from a kernel without io_uring.
+/// - After: the kernel had begun to route the connection's requests to the queues, and Linux
+///   7.3 refuses every later command of its rings, the commits of replies included; so the
+///   session ended before reporting the mount, and it was unmounted. [`Session::new`] fails
+///   with this inside an [`io::Error`] (find it with `get_ref` and `downcast_ref`). Mounting
+///   again with `Config::io_uring` off serves it over `/dev/fuse`.
 ///
-/// `Session::new` returns it inside an [`io::Error`]: find it with `get_ref` and
-/// `downcast_ref`. Its text begins `io_uring: the kernel refused REGISTER `. Its fields are
-/// public so that a caller's tests can make one.
+/// Its text begins `io_uring: the kernel refused REGISTER `. Its fields are public so that a
+/// caller's tests can make one.
 ///
 /// [`Session::new`]: crate::Session::new
 /// [`Session::io_uring_mode`]: crate::Session::io_uring_mode
+/// [`Session::io_uring_refusal`]: crate::Session::io_uring_refusal
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IoUringRefused {
     /// The refused REGISTER, counted from 1 over the session's, ring by ring and queue by
@@ -241,21 +243,42 @@ pub struct IoUringRefused {
     pub entry: u32,
     /// The kernel's errno.
     pub errno: i32,
+    /// Whether every queue had an entry, so the kernel routed requests to them, when the
+    /// REGISTER was refused.
+    pub live: bool,
+}
+
+impl IoUringRefused {
+    #[cfg(all(feature = "io-uring", target_os = "linux"))]
+    pub(crate) fn of(refusal: &crate::uring::Refusal, live: bool) -> Self {
+        Self {
+            nth: refusal.nth,
+            of: refusal.of,
+            qid: refusal.qid,
+            entry: refusal.entry,
+            errno: crate::Errno::of_io_error(&refusal.err).code(),
+            live,
+        }
+    }
 }
 
 impl std::fmt::Display for IoUringRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "io_uring: the kernel refused REGISTER {} of {} (queue {}, entry {}: {}) after every \
-             queue had an entry, which turns io_uring off for the connection, so the session \
-             ended; mount again with io_uring off",
+            "io_uring: the kernel refused REGISTER {} of {} (queue {}, entry {}: {}) ",
             self.nth,
             self.of,
             self.qid,
             self.entry,
             io::Error::from_raw_os_error(self.errno)
-        )
+        )?;
+        f.write_str(if self.live {
+            "after every queue had an entry, which turns io_uring off for the connection, so \
+             the session ended; mount again with io_uring off"
+        } else {
+            "before every queue had an entry, so the kernel serves the connection over /dev/fuse"
+        })
     }
 }
 
@@ -733,5 +756,36 @@ mod test {
         ] {
             assert_eq!(*x, MountOption::from_str(option_to_string(x).as_ref()));
         }
+    }
+
+    /// A refusal's text names the REGISTER and says what followed: `/dev/fuse` before the
+    /// queues were live, the session's end after
+    #[test]
+    fn an_io_uring_refusal_says_whether_the_queues_were_live() {
+        let refused = |live| IoUringRefused {
+            nth: 26,
+            of: 32,
+            qid: 3,
+            entry: 1,
+            errno: libc::ENOMEM,
+            live,
+        };
+        let enomem = io::Error::from_raw_os_error(libc::ENOMEM);
+        let head =
+            format!("io_uring: the kernel refused REGISTER 26 of 32 (queue 3, entry 1: {enomem}) ");
+        assert_eq!(
+            refused(false).to_string(),
+            format!(
+                "{head}before every queue had an entry, so the kernel serves the connection over \
+                 /dev/fuse"
+            )
+        );
+        assert_eq!(
+            refused(true).to_string(),
+            format!(
+                "{head}after every queue had an entry, which turns io_uring off for the connection, \
+                 so the session ended; mount again with io_uring off"
+            )
+        );
     }
 }

@@ -31,6 +31,7 @@ use parking_lot::RwLockReadGuard;
 
 use crate::Errno;
 use crate::Filesystem;
+use crate::IoUringRefused;
 use crate::KernelConfig;
 use crate::MountOption;
 use crate::ReplyEmpty;
@@ -294,6 +295,9 @@ pub struct Session<FS: Filesystem> {
     /// `mount` so that the unmount, which completes their kernel commands, happens first.
     #[cfg(all(feature = "io-uring", target_os = "linux"))]
     ring: Option<RingSet>,
+    /// The REGISTER the kernel refused before every queue had an entry, which left this
+    /// session on `/dev/fuse`.
+    io_uring_refusal: Option<IoUringRefused>,
 }
 
 impl<FS: Filesystem> AsFd for Session<FS> {
@@ -348,6 +352,7 @@ impl<FS: Filesystem> Session<FS> {
             config: options.clone(),
             #[cfg(all(feature = "io-uring", target_os = "linux"))]
             ring: None,
+            io_uring_refusal: None,
         };
 
         session.handshake()?;
@@ -396,6 +401,7 @@ impl<FS: Filesystem> Session<FS> {
             config,
             #[cfg(all(feature = "io-uring", target_os = "linux"))]
             ring: None,
+            io_uring_refusal: None,
         };
 
         session.handshake()?;
@@ -462,6 +468,7 @@ impl<FS: Filesystem> Session<FS> {
             config,
             #[cfg(all(feature = "io-uring", target_os = "linux"))]
             ring,
+            io_uring_refusal: _,
         } = self;
 
         let filesystem = Arc::new(filesystem);
@@ -718,20 +725,13 @@ impl<FS: Filesystem> Session<FS> {
                 Some(Err(StartError::BeforeLive(refusal))) => {
                     // The kernel woke the requests that waited for the queues, and sends them
                     // and all later ones to /dev/fuse
-                    warn!(
-                        "io_uring: {refusal} before every queue had an entry, so the kernel \
-                         serves the connection over /dev/fuse; using /dev/fuse"
-                    );
+                    let refused = IoUringRefused::of(&refusal, false);
+                    warn!("{refused}; using /dev/fuse");
+                    self.io_uring_refusal = Some(refused);
                     self.ring = None;
                 }
                 Some(Err(StartError::Live(refusal))) => {
-                    let refused = crate::IoUringRefused {
-                        nth: refusal.nth,
-                        of: refusal.of,
-                        qid: refusal.qid,
-                        entry: refusal.entry,
-                        errno: Errno::of_io_error(&refusal.err).code(),
-                    };
+                    let refused = IoUringRefused::of(&refusal, true);
                     error!("{refused}");
                     return Err(io::Error::other(refused));
                 }
@@ -807,6 +807,14 @@ impl<FS: Filesystem> Session<FS> {
             };
         }
         IoUringMode::Off
+    }
+
+    /// The REGISTER the kernel refused before every queue had an entry, which left this
+    /// session on `/dev/fuse` ([`IoUringRefused::live`] is false), where
+    /// [`io_uring_mode`](Self::io_uring_mode) alone reads as a kernel without io_uring. `None`
+    /// when nothing was refused. Known once `new` returns.
+    pub fn io_uring_refusal(&self) -> Option<&IoUringRefused> {
+        self.io_uring_refusal.as_ref()
     }
 
     /// Returns a thread-safe object that can be used to unmount the Filesystem
@@ -4802,8 +4810,8 @@ pub(crate) mod uring_test {
                         .and_then(|e| e.downcast_ref::<crate::IoUringRefused>())
                         .unwrap_or_else(|| panic!("{case}: {err}"));
                     assert_eq!(
-                        (refused.nth, refused.of, refused.errno),
-                        (nth, of, libc::EINVAL),
+                        (refused.nth, refused.of, refused.errno, refused.live),
+                        (nth, of, libc::EINVAL, true),
                         "{case}"
                     );
                     assert!(
@@ -4818,6 +4826,20 @@ pub(crate) mod uring_test {
                 let session = started.unwrap_or_else(|err| panic!("{case}: {err}"));
                 assert_eq!(session.io_uring_mode(), IoUringMode::Off, "{case}");
                 assert_eq!(session.io_uring_rings(), 0, "{case}");
+                let refused = session
+                    .io_uring_refusal()
+                    .unwrap_or_else(|| panic!("{case}: no refusal reported"));
+                assert_eq!(
+                    (refused.nth, refused.of, refused.errno, refused.live),
+                    (nth, of, libc::EINVAL, false),
+                    "{case}"
+                );
+                assert!(
+                    refused
+                        .to_string()
+                        .starts_with(&format!("io_uring: the kernel refused REGISTER {nth} of ")),
+                    "{case}: {refused}"
+                );
                 let warnings = logged(log::Level::Warn, fallback);
                 assert_eq!(warnings.len(), warned + 1, "{case}: {warnings:?}");
                 assert!(
@@ -5014,6 +5036,7 @@ pub(crate) mod uring_test {
         // Pools wherever the kernel has them (Linux 7.3), else a buffer per entry
         let mode = default_ring_mode();
         assert_eq!(session.io_uring_mode(), mode);
+        assert_eq!(session.io_uring_refusal(), None);
         let mode_line = logged(log::Level::Debug, "io_uring: mode ");
         assert_eq!(mode_line.len(), 1, "{mode_line:?}");
         let payloads = match mode {
