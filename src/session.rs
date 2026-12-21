@@ -733,9 +733,10 @@ impl<FS: Filesystem> Session<FS> {
             self.mount.mount.lock().is_some(),
             n_rings,
             depth,
+            self.config.io_uring_queue_max_depth,
             config.io_uring_payload_size(),
             pools.then(|| crate::uring::Pools {
-                nr_bufs: self.config.io_uring_bufpool_buffers.unwrap_or(depth),
+                nr_bufs: self.config.io_uring_bufpool_buffers,
                 register: self.config.io_uring_register_bufpool || register_bufpool_override(),
                 zero_copy: self.config.io_uring_zero_copy,
                 adaptive: self.config.io_uring_zero_copy_adaptive,
@@ -839,6 +840,12 @@ fn validate_transport(config: &Config) -> io::Result<()> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "io_uring_queue_depth must be at least 1",
+        ));
+    }
+    if config.io_uring_queue_max_depth == Some(0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "io_uring_queue_max_depth must be at least 1",
         ));
     }
     if config.io_uring_rings == Some(0) {
@@ -4317,10 +4324,12 @@ pub(crate) mod uring_test {
         }
     }
 
-    /// What a ring of `depth` entries per queue reserves with the default 16 MiB `max_write`,
-    /// to tell this session's mapping apart from the ring unit tests' fake rings in the log:
-    /// the headers, page aligned, then a payload buffer per entry, in either mode
+    /// What a single ring of `depth` entries per queue reserves with the default 16 MiB
+    /// `max_write`, for every entry its queues may grow to, to tell this session's mapping
+    /// apart from the ring unit tests' fake rings in the log: the headers, page aligned, then a
+    /// payload buffer per entry, in either mode
     fn reserved_bytes(depth: usize) -> usize {
+        let depth = crate::uring::host_max_depth(depth as u32, MAX_WRITE_SIZE) as usize;
         let entries = usize::from(crate::uring::possible_cpus().unwrap()) * depth;
         (entries * crate::uring::mem::HEADER_STRIDE).next_multiple_of(page_size::get())
             + entries * MAX_WRITE_SIZE
@@ -4375,6 +4384,8 @@ pub(crate) mod uring_test {
         other_replied: Option<mpsc::Sender<Instant>>,
         /// Every `getattr` is kept here unanswered
         hold_getattr: Option<Arc<Mutex<Vec<ReplyAttr>>>>,
+        /// With `hold_getattr`, only a `getattr` of this inode is kept; the rest are answered
+        hold_getattr_of: Option<INodeNo>,
         /// `getattr` panics
         panic_getattr: bool,
         /// `read` answers with `ReplyData::fill` instead of `data`
@@ -4479,8 +4490,10 @@ pub(crate) mod uring_test {
                 panic!("deliberate panic from a test filesystem's getattr()");
             }
             if let Some(held) = &self.hold_getattr {
-                held.lock().push(reply);
-                return;
+                if self.hold_getattr_of.is_none_or(|of| of == ino) {
+                    held.lock().push(reply);
+                    return;
+                }
             }
             if self.foreign {
                 thread::spawn(move || reply.attr(&Duration::ZERO, &Self::attr(ino)));
@@ -4905,10 +4918,17 @@ pub(crate) mod uring_test {
         assert_eq!(session.io_uring_mode(), mode);
         let mode_line = logged(log::Level::Debug, "io_uring: mode ");
         assert_eq!(mode_line.len(), 1, "{mode_line:?}");
+        // By default an unregistered pool holds a buffer per entry its queue may grow to, a
+        // registered one a buffer per entry of the depth
+        let registered_pools = super::register_bufpool_override();
+        let nr_bufs = if registered_pools {
+            8
+        } else {
+            session.ring.as_ref().unwrap().rings()[0].max_depth()
+        };
         let payloads = match mode {
             IoUringMode::Bufpool => format!(
-                "Pool {{ nr_bufs: 8, registered: {}, zero_copy: false }}",
-                super::register_bufpool_override()
+                "Pool {{ nr_bufs: {nr_bufs}, registered: {registered_pools}, zero_copy: false }}"
             ),
             _ => "PerEntry".to_owned(),
         };
@@ -6743,6 +6763,172 @@ pub(crate) mod uring_test {
             }
             super::test::detach(&m.mountpoint);
             m.finish();
+        }
+    }
+
+    /// A `statx` of `file` that asks the filesystem past the kernel's attributes: a `GETATTR`
+    /// with its handle.
+    fn fstatx_forced(file: &std::fs::File) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        // SAFETY: an open descriptor, an empty C string, and a `statx` buffer the call fills.
+        let statted = unsafe {
+            let mut buf = std::mem::zeroed::<libc::statx>();
+            libc::statx(
+                file.as_raw_fd(),
+                c"".as_ptr(),
+                libc::AT_EMPTY_PATH | libc::AT_STATX_FORCE_SYNC,
+                libc::STATX_BASIC_STATS,
+                &mut buf,
+            )
+        };
+        if statted == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    /// How long a `GETATTR` of `file` from a thread pinned to `cpu` took, `None` past `wait`;
+    /// one still waiting is left to end in `stuck`.
+    fn probe_getattr(
+        cpu: usize,
+        file: &Arc<std::fs::File>,
+        wait: Duration,
+        stuck: &mut Vec<thread::JoinHandle<()>>,
+    ) -> Option<Duration> {
+        let (tx, rx) = mpsc::channel();
+        let file = Arc::clone(file);
+        let probe = thread::spawn(move || {
+            assert!(pin_to_cpu(cpu), "pinning to CPU {cpu}");
+            let start = Instant::now();
+            fstatx_forced(&file).unwrap();
+            let _ = tx.send(start.elapsed());
+        });
+        match rx.recv_timeout(wait) {
+            Ok(took) => {
+                probe.join().unwrap();
+                Some(took)
+            }
+            Err(_) => {
+                stuck.push(probe);
+                None
+            }
+        }
+    }
+
+    /// A request the filesystem holds keeps its entry until it is answered, and the kernel
+    /// queues a request of a CPU whose queue has no entry left behind the queue's earlier
+    /// ones, even one the filesystem answers at once. With twice the depth of `GETATTR`s held
+    /// from one CPU, a `GETATTR` the filesystem answers at once from that CPU still finds an
+    /// entry, a spare the ring registered as the others were held; kept at the depth
+    /// (`io_uring_queue_max_depth` 2, the depth) it waits until one of the held is answered.
+    /// Another CPU's queue is not held back either way.
+    #[test]
+    fn a_request_held_by_the_filesystem_holds_back_no_other_of_its_cpu() {
+        let _serial = serial();
+        if let Some(why) = uring_unavailable() {
+            eprintln!(
+                "skipping a_request_held_by_the_filesystem_holds_back_no_other_of_its_cpu: {why}"
+            );
+            return;
+        }
+        let allowed = nix::sched::sched_getaffinity(nix::unistd::Pid::from_raw(0)).unwrap();
+        let cpus: Vec<usize> = (0..nix::sched::CpuSet::count())
+            .filter(|&cpu| allowed.is_set(cpu).unwrap_or(false))
+            .collect();
+        if cpus.len() < 2 {
+            eprintln!(
+                "skipping a_request_held_by_the_filesystem_holds_back_no_other_of_its_cpu: one CPU"
+            );
+            return;
+        }
+        let (same, other) = (cpus[0], cpus[1]);
+        const DEPTH: u32 = 2;
+        const PARKED: usize = 2 * DEPTH as usize;
+        for (arm, max_depth) in [("spares", None), ("depth", Some(DEPTH))] {
+            let m = Mounted::new();
+            let held = Arc::new(Mutex::new(Vec::new()));
+            let fs = RingFs {
+                hold_getattr: Some(held.clone()),
+                hold_getattr_of: Some(HELLO_INO),
+                ..RingFs::default()
+            };
+            let config = Config {
+                io_uring_queue_depth: DEPTH,
+                io_uring_queue_max_depth: max_depth,
+                ..ring_config()
+            };
+            let bg = m.session(fs, &config).spawn().unwrap();
+            let hello = Arc::new(std::fs::File::open(m.path("hello.txt")).unwrap());
+            let answered = Arc::new(std::fs::File::open(m.path("other.txt")).unwrap());
+            let parked: Vec<_> = (0..PARKED)
+                .map(|_| {
+                    let hello = Arc::clone(&hello);
+                    thread::spawn(move || {
+                        assert!(pin_to_cpu(same), "pinning to CPU {same}");
+                        fstatx_forced(&hello)
+                    })
+                })
+                .collect();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while held.lock().len() < DEPTH as usize {
+                assert!(
+                    Instant::now() < deadline,
+                    "{arm}: the parked requests never arrived"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            // The ring registers its spares as it dispatches the held requests
+            thread::sleep(Duration::from_millis(500));
+            let held_at_probe = held.lock().len();
+            let mut stuck = Vec::new();
+            let same_took = probe_getattr(same, &answered, Duration::from_secs(3), &mut stuck);
+            let other_took = probe_getattr(other, &answered, Duration::from_secs(3), &mut stuck);
+            eprintln!(
+                "{arm}: {held_at_probe} of {PARKED} held from CPU {same}; a GETATTR from CPU \
+                 {same} took {same_took:?}, from CPU {other} {other_took:?}"
+            );
+            // Each answer lets a queued request into an entry, which is held in turn
+            let mut done = 0;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while done < PARKED || !stuck.iter().all(|t| t.is_finished()) {
+                assert!(
+                    Instant::now() < deadline,
+                    "{arm}: the parked requests never ended"
+                );
+                for reply in held.lock().drain(..) {
+                    reply.attr(&Duration::ZERO, &RingFs::attr(HELLO_INO));
+                    done += 1;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            for parked in parked {
+                parked.join().unwrap().unwrap();
+            }
+            for probe in stuck {
+                probe.join().unwrap();
+            }
+            umount_and_join_within(bg, Duration::from_secs(5)).unwrap();
+            m.finish();
+            let spares = logged(log::Level::Debug, "registering entry");
+            assert!(
+                other_took.is_some_and(|took| took < Duration::from_secs(1)),
+                "{arm}: CPU {other}'s queue was held back: {other_took:?}"
+            );
+            match arm {
+                "spares" => {
+                    assert!(
+                        same_took.is_some_and(|took| took < Duration::from_secs(1)),
+                        "{arm}: the GETATTR from CPU {same} waited: {same_took:?}"
+                    );
+                    assert!(!spares.is_empty(), "{arm}: no spare was registered");
+                }
+                _ => {
+                    assert_eq!(same_took, None, "{arm}: without spares the GETATTR waits");
+                    assert!(spares.is_empty(), "{arm}: {spares:?}");
+                }
+            }
+            LINES.lock().clear();
         }
     }
 

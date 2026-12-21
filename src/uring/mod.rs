@@ -183,8 +183,9 @@ impl fmt::Display for NewError {
 /// What the queues get when the kernel has buffer pools.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Pools {
-    /// Buffers per queue pool, before `pool_size` bounds it.
-    pub(crate) nr_bufs: u32,
+    /// Buffers per queue pool, before `pool_size` bounds it; by default a buffer for every
+    /// entry a queue may grow to, or registered, for every entry of the depth.
+    pub(crate) nr_bufs: Option<u32>,
     /// Register the pools as io_uring fixed buffers.
     pub(crate) register: bool,
     /// Ask for zero-copy queues.
@@ -198,7 +199,7 @@ impl Pools {
     #[cfg(test)]
     pub(crate) fn plain(nr_bufs: u32) -> Self {
         Self {
-            nr_bufs,
+            nr_bufs: Some(nr_bufs),
             register: false,
             zero_copy: false,
             adaptive: false,
@@ -211,18 +212,21 @@ impl RingSet {
     /// reserves their buffers and spawns their parked threads. The error text names what
     /// failed, for the session's fallback warning.
     ///
-    /// Each entry gets a payload buffer of `buf` bytes, which must be at least the kernel's
-    /// payload size, and with `pools` exactly that size: the queues then try buffer pools of
-    /// `nr_bufs` buffers (at most `depth`, and fewer if a pool would reach 4 GiB) instead.
-    /// With `register`, each ring registers its pools as fixed buffers here, before the INIT
-    /// reply; a refusal is `NewError::Refused`, since the pinned pools were asked for. With
-    /// `zero_copy` the queues ask for zero-copy too, and the same registration adds an empty
-    /// fixed-buffer slot per entry for the kernel to put the reader's pages in.
+    /// Each queue registers `depth` entries at start and may grow to `max_depth`
+    /// (`queue_max_depth`) as requests hold them. Each entry gets a payload buffer of `buf`
+    /// bytes, which must be at least the kernel's payload size, and with `pools` exactly that
+    /// size: the queues then try buffer pools of `nr_bufs` buffers instead (at most the max
+    /// depth, and fewer if a pool would reach 4 GiB). With `register`, each ring registers its
+    /// pools as fixed buffers here, before the INIT reply; a refusal is `NewError::Refused`,
+    /// since the pinned pools were asked for. With `zero_copy` the queues ask for zero-copy
+    /// too, and the same registration adds an empty fixed-buffer slot per entry for the kernel
+    /// to put the reader's pages in.
     pub(crate) fn new(
         device: Arc<DevFuse>,
         mounted: bool,
         n_threads: usize,
         depth: u32,
+        max_depth: Option<u32>,
         buf: usize,
         pools: Option<Pools>,
     ) -> Result<Self, NewError> {
@@ -239,15 +243,43 @@ impl RingSet {
                  io_uring holds (lower io_uring_queue_depth or raise io_uring_rings)"
             ))));
         }
+        let mut zero_copy = pools.is_some_and(|p| p.zero_copy);
+        // Ring 0 holds the most queues, so if its table fits, every ring's does
+        let slots = largest.saturating_add(entries);
+        if zero_copy && slots > IORING_MAX_REG_BUFFERS {
+            warn!(
+                "io_uring: zero-copy needs {slots} fixed-buffer slots per ring, more than the \
+                 {IORING_MAX_REG_BUFFERS} of an io_uring (lower io_uring_queue_depth or raise \
+                 io_uring_rings); using buffer pools"
+            );
+            zero_copy = false;
+        }
+        let max_depth = queue_max_depth(
+            max_depth,
+            depth,
+            entries_fit(largest, buf, pools.is_some(), zero_copy),
+            n_queues,
+            buf,
+            Memory::of_this_host(),
+        );
         let mut set = Self {
             rings: Vec::new(),
             threads: Vec::new(),
             go: Vec::new(),
             registered: Vec::new(),
             handler_tx: Vec::new(),
-            pool_bufs: pools.map(|p| pool_size(p.nr_bufs, depth, buf)),
+            pool_bufs: pools.map(|p| {
+                // An unregistered buffer is address space until the kernel lends it, lowest
+                // first, so by default a pool holds one for every entry and never makes a
+                // request wait behind requests held by the filesystem; a registered one is
+                // pinned
+                let wanted = p
+                    .nr_bufs
+                    .unwrap_or(if p.register { depth } else { max_depth });
+                pool_size(wanted, max_depth, buf)
+            }),
             pools_registered: false,
-            zero_copy: pools.is_some_and(|p| p.zero_copy),
+            zero_copy,
             payloads: None,
         };
         let register_bufs = set.pool_bufs.filter(|_| pools.is_some_and(|p| p.register));
@@ -270,16 +302,6 @@ impl RingSet {
         if let Some(policy) = &policy {
             policy.share_pipes(rings.len());
         }
-        // Ring 0 holds the most queues, so if its table fits, every ring's does
-        let slots = largest.saturating_add(entries);
-        if set.zero_copy && slots > IORING_MAX_REG_BUFFERS {
-            warn!(
-                "io_uring: zero-copy needs {slots} fixed-buffer slots per ring, more than the \
-                 {IORING_MAX_REG_BUFFERS} of an io_uring (lower io_uring_queue_depth or raise \
-                 io_uring_rings); using buffer pools"
-            );
-            set.zero_copy = false;
-        }
         let mut pinned_bytes = 0;
         // With a ring for every queue, each ring serves the requests of one CPU, which the
         // kernel queues there: run its thread on that CPU, so a request is served where it was
@@ -289,14 +311,15 @@ impl RingSet {
         for (index, qids) in rings.into_iter().enumerate() {
             let cpu = pinned.then(|| qids[0]);
             // The cheapest and likeliest refusal (a sandbox without io_uring) comes first
-            let (sq, cq) = ring_sizes(qids.len() * depth as usize, set.zero_copy);
+            let (sq, cq) = ring_sizes(qids.len() * max_depth as usize, set.zero_copy);
             // Once a ring pinned its pools, falling back would drop what was asked for
             let registered = set.pools_registered;
             let mut io = RingIo::open(sq, cq).map_err(|err| {
                 NewError::after_registration(registered, Some("io_uring_setup"), err)
             })?;
-            let ring = Ring::new(index, mounted, device.clone(), &qids, depth, buf)
-                .map_err(|err| NewError::after_registration(registered, None, err))?;
+            let ring =
+                Ring::with_max_depth(index, mounted, device.clone(), &qids, depth, max_depth, buf)
+                    .map_err(|err| NewError::after_registration(registered, None, err))?;
             if let Some(policy) = &policy {
                 let _ = ring.policy_for_zero_copy.set(Arc::clone(policy));
             }
@@ -348,8 +371,9 @@ impl RingSet {
             );
         }
         debug!(
-            "io_uring: {n_queues} queues over {} rings, depth {depth}, payload {} bytes per \
-             entry, {} bytes reserved, pools of {:?} buffers, registered={}, zero-copy={}",
+            "io_uring: {n_queues} queues over {} rings, depth {depth} (up to {max_depth} as \
+             requests hold entries), payload {} bytes per entry, {} bytes reserved, pools of \
+             {:?} buffers, registered={}, zero-copy={}",
             set.rings.len(),
             set.rings.first().map_or(0, |r| r.buf_size()),
             set.rings.iter().map(|r| r.reserved_bytes()).sum::<usize>(),
@@ -571,8 +595,107 @@ fn mem_total(meminfo: &str) -> Option<u64> {
     kb.parse::<u64>().ok()?.checked_mul(1024)
 }
 
-/// Buffers per queue pool: `wanted`, but no more than `depth`, since only entries in
-/// userspace hold one, and no more than a `u32` pool length allows; at least 1.
+/// What a queue may grow to by default, in times `Config::io_uring_queue_depth`.
+const GROWTH: u32 = 16;
+
+/// The share of physical memory the spare entries of a session may reserve by default, as a
+/// divisor: an eighth, were every spare holding a full payload at once.
+const SPARE_MEMORY_DIVISOR: u64 = 8;
+
+/// What the host offers spare entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Memory {
+    /// `MemTotal`, in bytes; `None` when unknown.
+    total: Option<u64>,
+    /// `vm.overcommit_memory=2`: address space is committed in full, `MAP_NORESERVE` or not.
+    strict_overcommit: bool,
+}
+
+impl Memory {
+    fn of_this_host() -> Self {
+        Self {
+            total: mem_total(&fs::read_to_string("/proc/meminfo").unwrap_or_default()),
+            strict_overcommit: fs::read_to_string("/proc/sys/vm/overcommit_memory")
+                .is_ok_and(|mode| mode.trim() == "2"),
+        }
+    }
+}
+
+/// The most entries a queue of a ring of `largest` queues may have: the ring's submission
+/// queue holds `IORING_MAX_ENTRIES` entries, a `zero_copy` ring's buffer table a slot per queue
+/// and per entry, `IORING_MAX_REG_BUFFERS` in all, and with `pools` a queue's pool a buffer of
+/// `buf` bytes per entry, in under 4 GiB.
+fn entries_fit(largest: usize, buf: usize, pools: bool, zero_copy: bool) -> u32 {
+    let largest = largest.max(1);
+    let mut fit = IORING_MAX_ENTRIES / largest;
+    if zero_copy {
+        fit = fit.min(IORING_MAX_REG_BUFFERS.saturating_sub(largest) / largest);
+    }
+    if pools {
+        let buf = mem::payload_buf_size(buf).unwrap_or(usize::MAX);
+        fit = fit.min(u32::MAX as usize / buf);
+    }
+    u32::try_from(fit).unwrap_or(u32::MAX)
+}
+
+/// Entries each queue may grow to (`Config::io_uring_queue_max_depth`): `wanted`, or by default
+/// `GROWTH` times `depth`, but no more than lets the spares of `queues` queues reserve an
+/// eighth of `memory`'s total at a header and `buf` payload bytes each, and none where address
+/// space is committed in full, as `MAP_NORESERVE` is then ignored; never more than `fit`, nor
+/// less than `depth`.
+fn queue_max_depth(
+    wanted: Option<u32>,
+    depth: u32,
+    fit: u32,
+    queues: u16,
+    buf: usize,
+    memory: Memory,
+) -> u32 {
+    let max = match wanted {
+        Some(wanted) => wanted,
+        None if memory.strict_overcommit => depth,
+        None => {
+            let per_entry = mem::payload_buf_size(buf)
+                .and_then(|buf| buf.checked_add(mem::HEADER_STRIDE))
+                .map_or(u64::MAX, |n| n as u64);
+            let spares = memory.total.map_or(u64::MAX, |total| {
+                total / SPARE_MEMORY_DIVISOR / per_entry.saturating_mul(u64::from(queues.max(1)))
+            });
+            let spares = u32::try_from(spares).unwrap_or(u32::MAX);
+            depth
+                .saturating_mul(GROWTH)
+                .min(depth.saturating_add(spares))
+        }
+    };
+    if max > fit && wanted.is_some() {
+        warn!(
+            "io_uring: io_uring_queue_max_depth {max} exceeds the {fit} entries per queue a ring \
+             holds here; using {}",
+            fit.max(depth)
+        );
+    }
+    max.min(fit).max(depth)
+}
+
+/// The max depth `RingSet::new` gives a session of one ring on this host, its queues of
+/// `depth` entries and `buf`-byte payloads, with or without pools.
+#[cfg(test)]
+pub(crate) fn host_max_depth(depth: u32, buf: usize) -> u32 {
+    let queues = possible_cpus().unwrap();
+    // A pool of the default sizes holds far more buffers than the default max depth
+    queue_max_depth(
+        None,
+        depth,
+        entries_fit(usize::from(queues), buf, false, false),
+        queues,
+        buf,
+        Memory::of_this_host(),
+    )
+}
+
+/// Buffers per queue pool: `wanted`, but no more than `depth`, the entries a queue may grow
+/// to, since only entries in userspace hold one, and no more than a `u32` pool length allows;
+/// at least 1.
 fn pool_size(wanted: u32, depth: u32, buf: usize) -> u32 {
     let fit = u32::try_from(u32::MAX as usize / buf.max(1)).unwrap_or(u32::MAX);
     let n = wanted.min(depth).min(fit).max(1);
@@ -849,6 +972,134 @@ mod test {
         assert!(i64::from(count) >= present);
     }
 
+    /// By default a queue grows to 16 times its depth, less where its spares would reserve
+    /// more than an eighth of memory, and not at all where address space is committed in
+    /// full; a wanted max depth is taken as is. Both stay within what a ring holds, and never
+    /// go below the depth
+    #[test]
+    fn the_max_depth_follows_the_depth_memory_and_ring_limits() {
+        const MIB: usize = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let host = |total| Memory {
+            total,
+            strict_overcommit: false,
+        };
+        let max = |wanted, depth, fit, queues, buf, memory| {
+            queue_max_depth(wanted, depth, fit, queues, buf, memory)
+        };
+        // casd: depth 8, 1 MiB payloads, 32 CPUs, 64 GiB: 16 x 8
+        assert_eq!(max(None, 8, 32768, 32, MIB, host(Some(64 * GIB))), 128);
+        // Unknown memory takes no bound from it
+        assert_eq!(max(None, 8, 32768, 32, MIB, host(None)), 128);
+        // A small guest: 2 CPUs and 512 MiB, an eighth of which is 64 MiB, 31 spares of
+        // 1 MiB and a header each
+        assert_eq!(max(None, 8, 32768, 2, MIB, host(Some(GIB / 2))), 8 + 31);
+        // fuser's default 16 MiB payloads on 4 CPUs and 4 GiB: 512 MiB, 7 spares each
+        assert_eq!(max(None, 8, 32768, 4, 16 * MIB, host(Some(4 * GIB))), 8 + 7);
+        // Too little memory for one spare keeps the depth
+        assert_eq!(max(None, 8, 32768, 448, 16 * MIB, host(Some(GIB))), 8);
+        let strict = Memory {
+            total: Some(64 * GIB),
+            strict_overcommit: true,
+        };
+        assert_eq!(max(None, 8, 32768, 32, MIB, strict), 8);
+        // Wanted: as asked, memory or not, but within the ring and at least the depth
+        assert_eq!(max(Some(40), 8, 32768, 32, MIB, strict), 40);
+        assert_eq!(
+            max(Some(4096), 8, 32768, 448, 16 * MIB, host(Some(GIB))),
+            4096
+        );
+        assert_eq!(max(Some(4), 8, 32768, 32, MIB, host(None)), 8);
+        assert_eq!(max(Some(100), 8, 73, 448, MIB, host(None)), 73);
+        assert_eq!(max(None, 8, 73, 448, MIB, host(None)), 73);
+        assert_eq!(
+            max(None, 8, 5, 448, MIB, host(None)),
+            8,
+            "the depth was checked"
+        );
+        assert_eq!(max(None, 1, 32768, 4, 8192, host(None)), 16);
+        assert_eq!(max(None, u32::MAX, u32::MAX, 1, 8192, host(None)), u32::MAX);
+    }
+
+    /// What a queue of a ring of `largest` queues holds: the submission queue's 32768
+    /// entries, a zero-copy ring's 16384 fixed-buffer slots, a slot per queue and per entry,
+    /// and a pool's 4 GiB
+    #[test]
+    fn entries_fit_the_ring_the_table_and_the_pool() {
+        const MIB: usize = 1 << 20;
+        assert_eq!(entries_fit(1, MIB, false, false), 32768);
+        assert_eq!(entries_fit(448, MIB, false, false), 73);
+        assert_eq!(entries_fit(0, MIB, false, false), 32768);
+        assert_eq!(
+            entries_fit(1, MIB, true, false),
+            4095,
+            "1 MiB buffers under 4 GiB"
+        );
+        assert_eq!(entries_fit(1, 16 * MIB, true, false), 255);
+        assert_eq!(entries_fit(1, MIB, true, true), 4095);
+        assert_eq!(entries_fit(32, 8192, true, true), (16384 - 32) / 32);
+        assert_eq!(entries_fit(448, 8192, true, true), (16384 - 448) / 448);
+        // Buffers round up to a page
+        let buf = (1 << 20) + 1;
+        assert_eq!(
+            entries_fit(1, buf, true, false),
+            u32::MAX / ((1 << 20) + page_size::get() as u32)
+        );
+    }
+
+    /// By default an unregistered pool holds a buffer for every entry its queue may grow to,
+    /// a registered one for every entry of the depth; asked for, what was asked, at most the
+    /// max depth
+    #[test]
+    fn pools_follow_the_max_depth() {
+        let _serial = crate::session::uring_test::serial();
+        let device = Arc::new(DevFuse::new(fs::File::open("/dev/zero").unwrap()));
+        for (register, nr_bufs, max_depth, want) in [
+            (false, None, Some(6), 6),
+            (false, None, Some(1), 3),
+            (false, Some(2), Some(6), 2),
+            (false, Some(9), Some(6), 6),
+            (true, None, Some(6), 3),
+            (true, Some(2), Some(6), 2),
+            (true, Some(9), Some(6), 6),
+        ] {
+            let set = match RingSet::new(
+                device.clone(),
+                false,
+                1,
+                3,
+                max_depth,
+                8192,
+                Some(Pools {
+                    register,
+                    nr_bufs,
+                    ..Pools::plain(1)
+                }),
+            ) {
+                Ok(set) => set,
+                Err(err) if err.to_string().starts_with("io_uring_setup failed") => {
+                    eprintln!("skipping: {err}");
+                    return;
+                }
+                Err(err) => panic!("RingSet::new: {err}"),
+            };
+            assert_eq!(
+                set.pool_bufs,
+                Some(want),
+                "{register} {nr_bufs:?} {max_depth:?}"
+            );
+            // Every queue's block holds the max depth's buffers, after the headers
+            let ring = &set.rings[0];
+            assert_eq!(ring.max_depth(), max_depth.unwrap().max(3));
+            let entries = usize::from(possible_cpus().unwrap()) * ring.max_depth() as usize;
+            assert_eq!(
+                ring.reserved_bytes(),
+                (entries * mem::HEADER_STRIDE).next_multiple_of(page_size::get())
+                    + entries * ring.buf_size()
+            );
+        }
+    }
+
     #[test]
     fn pools_hold_at_most_depth_buffers_and_4_gib() {
         assert_eq!(pool_size(2, 4, 8192), 2);
@@ -883,6 +1134,7 @@ mod test {
             false,
             2,
             1,
+            None,
             8192,
             Some(Pools {
                 register,
@@ -970,6 +1222,7 @@ mod test {
             false,
             2,
             1,
+            None,
             8192,
             Some(Pools {
                 zero_copy: true,
@@ -1018,6 +1271,7 @@ mod test {
                 false,
                 1,
                 depth,
+                None,
                 8192,
                 Some(Pools {
                     zero_copy: true,
@@ -1045,14 +1299,14 @@ mod test {
         let device = Arc::new(DevFuse::new(fs::File::open("/dev/zero").unwrap()));
         let queues = usize::from(possible_cpus().unwrap());
         let depth = (IORING_MAX_ENTRIES / queues + 1) as u32;
-        let err = RingSet::new(device.clone(), true, 1, depth, 8192, None).unwrap_err();
+        let err = RingSet::new(device.clone(), true, 1, depth, None, 8192, None).unwrap_err();
         assert!(matches!(err, NewError::Unavailable(_)), "{err}");
         assert!(
             err.to_string()
                 .starts_with(&format!("{queues} queues x depth {depth} exceed")),
             "{err}"
         );
-        assert!(RingSet::new(device, true, 1, u32::MAX, 8192, None).is_err());
+        assert!(RingSet::new(device, true, 1, u32::MAX, None, 8192, None).is_err());
     }
 
     #[test]

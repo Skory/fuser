@@ -55,34 +55,54 @@ pub struct Config {
     /// `n_threads` keeps a `/dev/fuse` fallback at `n_threads` reader threads instead of
     /// inheriting the ring count.
     pub io_uring_rings: Option<usize>,
-    /// Entries registered per kernel queue and ring when `io_uring` is set. Default 8, at
-    /// least 1. At most this many requests from one CPU are in flight in the filesystem at a
-    /// time; the kernel queues the rest until an entry is committed, so size it for the
-    /// concurrency of a filesystem that replies asynchronously, not only for memory.
+    /// Entries registered per kernel queue and ring when `io_uring` is set, at start. Default
+    /// 8, at least 1. A request holds its entry until its reply is committed, and the kernel
+    /// queues a request of a CPU whose queue has no entry left behind the queue's earlier ones,
+    /// even one the filesystem would answer at once. So a queue grows: when all but one of its
+    /// entries are held by requests not yet answered, another is registered, up to
+    /// `io_uring_queue_max_depth`, and a request the filesystem answers at once still finds one
+    /// while others of its CPU wait on something slow. The kernel removes no entry while the
+    /// connection lives, so a queue keeps what it grew to.
     ///
     /// Each entry reserves a 512-byte header plus `max(8192, max_write, max_pages * PAGE_SIZE)`
     /// bytes of address space, where `max_write` and `max_pages` are what `Filesystem::init` negotiated
     /// (`KernelConfig::set_max_write`); with fuser's default 16 MiB `max_write` that is about
-    /// 16 MiB per entry, times this depth, times the number of possible CPUs. The memory is
-    /// reserved with `MAP_NORESERVE` and only becomes resident as requests use it, but pages a
-    /// request or reply touched are never returned, so a filesystem's resident memory can grow
-    /// to `online CPUs x depth x max_write` under a client that keeps every entry busy (with
-    /// `io_uring_bufpool`, `x io_uring_bufpool_buffers` instead of the depth). On a
-    /// mount other users can reach (`allow_other`), lower `max_write` or the depth accordingly.
+    /// 16 MiB per entry, times `io_uring_queue_max_depth`, times the number of possible CPUs,
+    /// all reserved at start. The memory is reserved with `MAP_NORESERVE` and only becomes
+    /// resident as requests use it, but pages a request or reply touched stay until the ring is
+    /// idle (`io_uring_idle_release`), so a filesystem's resident memory can grow to
+    /// `online CPUs x entries x max_write` under a client that keeps every entry busy. On a
+    /// mount other users can reach (`allow_other`), lower `max_write` or the depths accordingly.
     ///
     /// The queues of one ring times the depth must fit io_uring's largest ring, 32768 entries
     /// (73 per queue on a 448-CPU machine with one ring); a larger product falls back to
     /// `/dev/fuse` with a warning.
     pub io_uring_queue_depth: u32,
+    /// Entries each kernel queue may grow to as requests hold them, when `io_uring` is set (see
+    /// `io_uring_queue_depth`). A value at or below `io_uring_queue_depth` keeps every queue at
+    /// that depth. Default (`None`): 16 times `io_uring_queue_depth` (128), but no more than
+    /// lets the entries beyond the depth of every queue reserve an eighth of physical memory
+    /// (`MemTotal`), were each to hold a full payload, and none where `vm.overcommit_memory=2`
+    /// commits the reservation in full. With 1 MiB payloads and 32 possible CPUs, 128 entries
+    /// per queue reserve 4 GiB of address space, of which only what requests fill becomes
+    /// resident. Either way it is held to what one ring's queues hold (32768 entries, and with
+    /// `io_uring_zero_copy` 16384 fixed-buffer slots, one per queue and per entry), and with
+    /// buffer pools to what a pool of under 4 GiB holds.
+    ///
+    /// Once every entry of a queue is held, that CPU's further requests wait for one to be
+    /// answered, which is logged once per ring.
+    pub io_uring_queue_max_depth: Option<u32>,
     /// Use kernel-managed payload buffer pools when `io_uring` is set and the kernel has them
     /// (Linux 7.3 and later). Default true.
     ///
-    /// Each queue then shares `io_uring_bufpool_buffers` payload buffers between its entries
-    /// instead of giving every entry its own: the kernel lends a buffer to a request that
-    /// carries or returns data and takes it back when the reply is committed, and a request
-    /// for which none is free waits in the kernel. The kernel lends the lowest free buffer, so
-    /// at low concurrency the first buffers serve almost every request and the rest are never
-    /// touched, which keeps the resident memory of a mostly idle mount small.
+    /// Each queue then has a pool of payload buffers instead of a buffer per entry: the kernel
+    /// lends a buffer to a request that carries or returns data and takes it back when the reply
+    /// is committed, and a request for which none is free waits in the kernel, behind the
+    /// queue's earlier ones. The kernel lends the lowest free buffer, so at low concurrency the
+    /// first buffers serve almost every request and the rest are never touched, which keeps the
+    /// resident memory of a mostly idle mount small. By default a pool holds a buffer for every
+    /// entry its queue may grow to (`io_uring_queue_max_depth`), so no request waits for a
+    /// buffer behind requests the filesystem has not answered (`io_uring_bufpool_buffers`).
     ///
     /// A pool's buffers must be exactly the kernel's payload size, which it does not report,
     /// so with pools `max_write` is rounded down to whole pages and `max_pages` is capped at
@@ -94,10 +114,14 @@ pub struct Config {
     /// this option off, keep a buffer per entry and the configured sizes;
     /// [`Session::io_uring_mode`](crate::Session::io_uring_mode) says which the session got.
     pub io_uring_bufpool: bool,
-    /// Payload buffers per queue pool, at least 1. Default (`None`) and values above
-    /// `io_uring_queue_depth` mean one per entry, since only a request held by the filesystem
-    /// holds a buffer; fewer make requests that need one wait for one. A pool holds less than
-    /// 4 GiB, so with a 16 MiB `max_write` at most 255 buffers.
+    /// Payload buffers per queue pool, at least 1, at most `io_uring_queue_max_depth`. Default
+    /// (`None`): one per entry a queue may grow to, which costs address space only until the
+    /// kernel lends them; with `io_uring_register_bufpool`, which pins every buffer, one per
+    /// entry of `io_uring_queue_depth`. Fewer buffers than a queue's entries make requests that
+    /// need one wait for one: once that many requests that carry or return data are held by the
+    /// filesystem, the next such requests of their CPU wait until one of them is answered, even
+    /// those the filesystem would answer at once. A pool holds less than 4 GiB, so with a
+    /// 16 MiB `max_write` at most 255 buffers.
     pub io_uring_bufpool_buffers: Option<u32>,
     /// Register the buffer pools as io_uring fixed buffers, when the session gets pools
     /// (`io_uring_bufpool` on a kernel that has them). Default false.
@@ -221,6 +245,7 @@ impl Default for Config {
             io_uring: false,
             io_uring_rings: None,
             io_uring_queue_depth: 8,
+            io_uring_queue_max_depth: None,
             io_uring_bufpool: true,
             io_uring_bufpool_buffers: None,
             io_uring_register_bufpool: false,
@@ -596,6 +621,7 @@ mod test {
         assert!(!config.io_uring);
         assert_eq!(config.io_uring_rings, None);
         assert_eq!(config.io_uring_queue_depth, 8);
+        assert_eq!(config.io_uring_queue_max_depth, None);
         assert!(config.io_uring_bufpool);
         assert_eq!(config.io_uring_bufpool_buffers, None);
         assert!(!config.io_uring_register_bufpool);

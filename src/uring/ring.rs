@@ -30,6 +30,7 @@ use std::slice;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
@@ -325,6 +326,16 @@ pub(crate) struct Ring {
     /// (`uring::tasks`). Pushed by any thread; taken by the ring thread at the top of a pass
     woken: Mutex<Vec<tasks::TaskId>>,
     entries: Box<[RingEntry]>,
+    /// Entries each queue registers at start (`Config::io_uring_queue_depth`).
+    depth: u32,
+    /// Entries each queue may grow to (`Config::io_uring_queue_max_depth`): `entries` holds this
+    /// many per queue, the first `depth` of each registered at start and the rest as spares
+    /// (`QueueEntries`).
+    max_depth: u32,
+    /// Each queue's entry counts, by the queue's position in the ring (`RingEntry::slot`).
+    queue_entries: Box<[QueueEntries]>,
+    /// A queue had every one of its `max_depth` entries held; warned once.
+    full_warned: AtomicBool,
     /// Set by the ring thread before its first REGISTER.
     payloads: OnceLock<Payloads>,
     /// The queues' pools are in the ring's buffer table, at their queues' slots
@@ -587,7 +598,36 @@ struct Live {
     /// Set in the same critical section that decides to exit, so a commit either finds it or
     /// is counted in `in_kernel` before the decision.
     exited: bool,
+    /// Entries registered with the kernel, at start and as spares.
+    registered: usize,
 }
+
+/// How many entries of a queue the ring has registered and how many of those it holds.
+///
+/// The kernel hands a request only to an entry that waits in it. A request that finds none
+/// waits behind the queue's earlier ones for some entry's next COMMIT_AND_FETCH, and an entry
+/// registered meanwhile does not take it (`fuse_uring_do_register` only makes the entry
+/// available). The queue is the requesting task's CPU's, and nothing moves a request to
+/// another. So a queue whose entries are all held by requests that wait on something slow
+/// holds back every later request of its CPU, even those the filesystem answers at once, and a
+/// spare must be registered before the queue runs out: when all but one of a queue's
+/// registered entries are held, the ring thread registers another (`hold_unless_answered`), up
+/// to `Ring::max_depth`. The kernel removes no entry while the connection lives, so a spare
+/// stays registered. Written by the ring thread alone.
+struct QueueEntries {
+    /// The queue's first `registered` entries are registered.
+    registered: AtomicU32,
+    /// Registered entries the kernel cannot hand a request and that are not about to go back
+    /// to it: held by the filesystem or in a fixed operation since their fetch, or lost
+    /// (`RingEntry::held`).
+    held: AtomicU32,
+    /// The kernel refused a spare's REGISTER; the queue registers no more.
+    refused: AtomicBool,
+}
+
+/// Entries of a queue that are not held below which a spare is registered: all but one held
+/// leaves one for a request the filesystem answers at once while the spare is registered.
+const SPARE_ENTRIES: u32 = 1;
 
 /// Decrements a `Live` count; a count already at zero means the accounting is wrong, which is
 /// logged rather than wrapped so `Drop for Ring` keeps erring towards leaking.
@@ -645,6 +685,8 @@ pub(crate) struct RingEntry {
     block: EntryPtr,
     iov: EntryIov,
     state: Mutex<EntryState>,
+    /// Counted in its queue's `QueueEntries::held`. Ring thread only.
+    held: AtomicBool,
 }
 
 #[derive(Debug)]
@@ -1887,7 +1929,9 @@ fn is_ring_failure(err: &io::Error) -> bool {
 
 impl Ring {
     /// Reserves the buffers and the wake eventfd for `depth` entries on each of `qids`, with a
-    /// payload buffer of `buf` bytes (rounded up to a page) per entry.
+    /// payload buffer of `buf` bytes (rounded up to a page) per entry, every one of them
+    /// counted as registered, as `register_all` would, for tests that stage entry states.
+    #[cfg(test)]
     pub(crate) fn new(
         index: usize,
         mounted: bool,
@@ -1896,11 +1940,32 @@ impl Ring {
         depth: u32,
         buf: usize,
     ) -> io::Result<Arc<Ring>> {
+        let ring = Self::with_max_depth(index, mounted, device, qids, depth, depth, buf)?;
+        ring.live.lock().registered = ring.entries.len();
+        for q in &ring.queue_entries {
+            q.registered.store(depth, Ordering::Relaxed);
+        }
+        Ok(ring)
+    }
+
+    /// Reserves the buffers and the wake eventfd for `max_depth` entries on each of `qids`
+    /// (at least `depth`), of which `depth` per queue register at start and the rest as spares,
+    /// with a payload buffer of `buf` bytes (rounded up to a page) per entry.
+    pub(crate) fn with_max_depth(
+        index: usize,
+        mounted: bool,
+        device: Arc<DevFuse>,
+        qids: &[u16],
+        depth: u32,
+        max_depth: u32,
+        buf: usize,
+    ) -> io::Result<Arc<Ring>> {
+        let max_depth = max_depth.max(depth);
         qids.len()
-            .checked_mul(depth as usize)
-            .filter(|n| *n > 0 && u32::try_from(*n).is_ok())
+            .checked_mul(max_depth as usize)
+            .filter(|n| *n > 0 && depth > 0 && u32::try_from(*n).is_ok())
             .ok_or_else(|| io::Error::other("io_uring: invalid entry count"))?;
-        let mem = RingMemory::new(qids.len(), depth as usize, buf)?;
+        let mem = RingMemory::new(qids.len(), max_depth as usize, buf)?;
         let wake = EventFd::from_value_and_flags(0, EfdFlags::EFD_CLOEXEC | EfdFlags::EFD_NONBLOCK)
             .map_err(|err| io::Error::other(format!("creating the wake eventfd failed ({err})")))?;
         // Every queue of a ring may need a buffer-table slot, and slots are u16
@@ -1911,7 +1976,7 @@ impl Ring {
         let entries = slots
             .into_iter()
             .zip(qids)
-            .flat_map(|(slot, &qid)| std::iter::repeat_n((slot, qid), depth as usize))
+            .flat_map(|(slot, &qid)| std::iter::repeat_n((slot, qid), max_depth as usize))
             .enumerate()
             .map(|(idx, (slot, qid))| {
                 let header = libc::iovec {
@@ -1944,7 +2009,16 @@ impl Ring {
                     block: EntryPtr(mem.queue_block(idx)),
                     iov,
                     state: Mutex::new(EntryState::Dead),
+                    held: AtomicBool::new(false),
                 }
+            })
+            .collect();
+        let queue_entries = qids
+            .iter()
+            .map(|_| QueueEntries {
+                registered: AtomicU32::new(0),
+                held: AtomicU32::new(0),
+                refused: AtomicBool::new(false),
             })
             .collect();
         Ok(Arc::new(Ring {
@@ -1963,8 +2037,13 @@ impl Ring {
                 shutdown: false,
                 abandon: false,
                 exited: false,
+                registered: 0,
             }),
             entries,
+            depth,
+            max_depth,
+            queue_entries,
+            full_warned: AtomicBool::new(false),
             payloads: OnceLock::new(),
             pools_registered: AtomicBool::new(false),
             zero_copy_slots: AtomicBool::new(false),
@@ -2373,7 +2452,7 @@ impl Ring {
         debug!(
             "io_uring: ring {} registered {} entries",
             self.index,
-            self.entries.len()
+            self.registered_entries()
         );
         // Early fetches are deferred task work until the first io_uring_enter in `serve`
         let mut handler: Box<dyn FetchHandler> = match handler_rx.recv() {
@@ -2499,8 +2578,18 @@ impl Ring {
             let adaptive = self.policy_for_zero_copy.get().map(|policy| Adaptive {
                 policy: Arc::clone(policy),
                 pipe_bytes,
-                pipes: (0..self.entries.len())
-                    .map(|idx| OnceLock::from(self.new_entry_pipe(policy, idx, pipe_bytes)))
+                pipes: self
+                    .entries
+                    .iter()
+                    .map(|e| {
+                        if self.position(e) < self.depth {
+                            let idx = e.idx as usize;
+                            OnceLock::from(self.new_entry_pipe(policy, idx, pipe_bytes))
+                        } else {
+                            // A spare's, made when it is first used
+                            OnceLock::new()
+                        }
+                    })
                     .collect(),
             });
             self.zero_copy
@@ -2556,16 +2645,154 @@ impl Ring {
         }
     }
 
-    /// Pushes one REGISTER per entry plus the eventfd poll and submits once.
+    /// Pushes one REGISTER for each of the first `depth` entries of every queue plus the
+    /// eventfd poll and submits once.
     fn register_all(&self, io: &mut RingIo) -> io::Result<()> {
-        self.live.lock().in_kernel = self.entries.len();
-        for e in &self.entries {
+        let start = self.queues * self.depth as usize;
+        {
+            let mut live = self.live.lock();
+            live.in_kernel = start;
+            live.registered = start;
+        }
+        for q in &self.queue_entries {
+            q.registered.store(self.depth, Ordering::Relaxed);
+        }
+        for e in self
+            .entries
+            .iter()
+            .filter(|e| self.position(e) < self.depth)
+        {
             *e.state.lock() = EntryState::InKernel { last: 0 };
             io.push_or_submit(&self.register_sqe(e))?;
         }
         self.arm_wake(io)?;
         io.submit()?;
         Ok(())
+    }
+
+    /// Entry `e`'s place in its queue: the first `depth` register at start, the rest as spares.
+    fn position(&self, e: &RingEntry) -> u32 {
+        e.idx % self.max_depth
+    }
+
+    /// Entries the ring has registered: at start, and as spares since.
+    pub(crate) fn registered_entries(&self) -> usize {
+        self.live.lock().registered
+    }
+
+    /// Entries each queue may grow to.
+    #[cfg(test)]
+    pub(crate) fn max_depth(&self) -> u32 {
+        self.max_depth
+    }
+
+    /// Counts entry `e` among its queue's held entries, once; whether it was not yet counted.
+    fn mark_held(&self, e: &RingEntry) -> bool {
+        if e.held.swap(true, Ordering::Relaxed) {
+            return false;
+        }
+        let q = &self.queue_entries[usize::from(e.slot)];
+        q.held
+            .store(q.held.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+        true
+    }
+
+    /// Entry `e`'s COMMIT_AND_FETCH was pushed: it waits in the kernel again.
+    fn unhold(&self, e: &RingEntry) {
+        if e.held.swap(false, Ordering::Relaxed) {
+            let q = &self.queue_entries[usize::from(e.slot)];
+            let held = q.held.load(Ordering::Relaxed);
+            q.held.store(held.saturating_sub(1), Ordering::Relaxed);
+        }
+    }
+
+    /// After entry `e`'s dispatch. Unless its reply is queued for this thread to push, the
+    /// entry stays out of the kernel for as long as the filesystem or its fixed operation
+    /// takes, so it is held; when that leaves its queue `SPARE_ENTRIES` that are not, a spare
+    /// is registered.
+    fn hold_unless_answered(&self, io: &mut RingIo, e: &RingEntry) -> io::Result<()> {
+        if matches!(*e.state.lock(), EntryState::Pending { .. }) || !self.mark_held(e) {
+            return Ok(());
+        }
+        let q = &self.queue_entries[usize::from(e.slot)];
+        let registered = q.registered.load(Ordering::Relaxed);
+        let held = q.held.load(Ordering::Relaxed);
+        if registered.saturating_sub(held) > SPARE_ENTRIES {
+            return Ok(());
+        }
+        if registered < self.max_depth && !q.refused.load(Ordering::Relaxed) {
+            return self.register_spare(io, e.slot, registered);
+        }
+        if held >= registered && !self.full_warned.swap(true, Ordering::Relaxed) {
+            warn!(
+                "io_uring: qid {} has all {registered} of its entries held by requests not yet \
+                 answered; its CPU's next requests wait until one of them is (raise \
+                 io_uring_queue_max_depth; logged once per ring)",
+                e.qid
+            );
+        }
+        Ok(())
+    }
+
+    /// Registers the next entry of the queue in `slot`, which has `registered`, and submits it
+    /// at once, so that it waits in the kernel before the requests that this pass's handlers
+    /// let through arrive. Not once the ring is leaving. A spare that cannot be pushed is
+    /// retired and the queue registers no more; the kernel refusing one is `fail_entry`'s.
+    fn register_spare(&self, io: &mut RingIo, slot: u16, registered: u32) -> io::Result<()> {
+        let q = &self.queue_entries[usize::from(slot)];
+        let idx = usize::from(slot) * self.max_depth as usize + registered as usize;
+        let e = &self.entries[idx];
+        {
+            let mut state = e.state.lock();
+            let mut live = self.live.lock();
+            if live.exited
+                || live.conn_dead
+                || live.shutdown
+                || live.abandon
+                || live.fatal.is_some()
+            {
+                return Ok(());
+            }
+            *state = EntryState::InKernel { last: 0 };
+            live.in_kernel += 1;
+            live.registered += 1;
+        }
+        q.registered.store(registered + 1, Ordering::Relaxed);
+        debug!(
+            "io_uring: qid {} holds {} of its {registered} entries; registering entry {} of at \
+             most {}",
+            e.qid,
+            q.held.load(Ordering::Relaxed),
+            registered + 1,
+            self.max_depth
+        );
+        #[cfg(test)]
+        self.hooks.spares.lock().push(e.idx);
+        if let Err(err) = io.push_or_submit(&self.register_sqe(e)) {
+            if is_ring_failure(&err) {
+                return Err(err);
+            }
+            error!(
+                "io_uring: could not submit the REGISTER of a spare entry of qid {}: {err}; the \
+                 queue stays at {registered} entries",
+                e.qid
+            );
+            q.refused.store(true, Ordering::Relaxed);
+            self.retire(e, None);
+            return Ok(());
+        }
+        match io.submit() {
+            Err(err)
+                if !matches!(
+                    err.raw_os_error(),
+                    Some(libc::EINTR | libc::EAGAIN | libc::EBUSY)
+                ) =>
+            {
+                Err(err)
+            }
+            // The next pass's enter submits what this one did not
+            _ => Ok(()),
+        }
     }
 
     fn arm_wake(&self, io: &mut RingIo) -> io::Result<()> {
@@ -2603,7 +2830,7 @@ impl Ring {
                         live.exited = true;
                         return Ok(Flushed::Drained);
                     }
-                    let quiet = live.outstanding == 0 && live.in_kernel == self.entries.len();
+                    let quiet = live.outstanding == 0 && live.in_kernel == live.registered;
                     return Ok(Flushed::Serving { quiet });
                 }
             }
@@ -2654,6 +2881,7 @@ impl Ring {
             self.retire(e, Some(err));
             return Ok(());
         }
+        self.unhold(e);
         #[cfg(test)]
         self.hooks.flushed(idx);
         Ok(())
@@ -3209,8 +3437,10 @@ impl Ring {
         io.push_or_submit(&sqe)
     }
 
-    /// The entry leaves the kernel for good.
+    /// The entry leaves the kernel for good, and its queue counts it held from now on: the
+    /// kernel has it no more, or has it holding a request it will never see committed.
     fn retire(&self, e: &RingEntry, err: Option<io::Error>) {
+        self.mark_held(e);
         let mut state = e.state.lock();
         let mut live = self.live.lock();
         live.kill(e, &mut state);
@@ -3318,11 +3548,16 @@ impl Ring {
         }
         // Each state is locked with `live` released, as the lock order wants: a late or
         // duplicate commit holds an entry's state while it waits for `live`. Only the ring
-        // thread, which is here, moves an entry out of `InKernel`, so an entry found there
-        // stays there until this returns
+        // thread, which is here, moves an entry out of `InKernel` or registers one, so an entry
+        // found there stays there until this returns
         self.entries
-            .iter()
-            .all(|e| matches!(*e.state.lock(), EntryState::InKernel { .. }))
+            .chunks(self.max_depth as usize)
+            .zip(self.queue_entries.iter())
+            .all(|(queue, q)| {
+                queue[..q.registered.load(Ordering::Relaxed) as usize]
+                    .iter()
+                    .all(|e| matches!(*e.state.lock(), EntryState::InKernel { .. }))
+            })
     }
 
     /// Releases the payload buffers' pages after an idle wait of `serve` timed out, if the ring
@@ -3493,7 +3728,10 @@ impl Ring {
                     continue;
                 };
                 match res {
-                    0 => self.handle_fetch(e, handler),
+                    0 => {
+                        self.handle_fetch(e, handler);
+                        self.hold_unless_answered(io, e)?;
+                    }
                     r if r == -libc::EAGAIN || r == -libc::EINTR => {
                         thread::yield_now();
                         if let Err(err) = self.resubmit(io, e, last) {
@@ -3532,6 +3770,22 @@ impl Ring {
                 e.qid, e.idx
             ),
             _ => error!("io_uring: qid {} entry {} failed: {err}", e.qid, e.idx),
+        }
+        if last == 0 && self.position(e) >= self.depth {
+            // Losing a spare loses no request. On Linux 7.3 a refused REGISTER also turns
+            // io_uring off for the connection (`fch->io_uring = 0`), so the next commits fail
+            // and end the ring as fatal
+            error!(
+                "io_uring: the kernel refused a spare entry of qid {} ({err}); the queue stays \
+                 at {} entries",
+                e.qid,
+                self.position(e)
+            );
+            self.queue_entries[usize::from(e.slot)]
+                .refused
+                .store(true, Ordering::Relaxed);
+            self.retire(e, None);
+            return;
         }
         let register_rejected =
             last == 0 && matches!(-res, libc::EINVAL | libc::EOPNOTSUPP | libc::EFAULT);
@@ -3770,6 +4024,8 @@ pub(crate) mod test {
         pub(super) op_sqes: Mutex<Vec<[u8; 128]>>,
         /// Eventfd writes of `wake_task`.
         pub(crate) task_wake_writes: AtomicUsize,
+        /// The index of every spare entry whose REGISTER was pushed, in order.
+        pub(super) spares: Mutex<Vec<u32>>,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6274,6 +6530,7 @@ pub(crate) mod test {
             false,
             1,
             2,
+            None,
             MIB,
             Some(crate::uring::Pools {
                 register: true,
@@ -9596,5 +9853,327 @@ pub(crate) mod test {
         );
         drop(live);
         assert_eq!(state_name(&ring.entries[0]), "Dead");
+    }
+
+    /// A ring of `queues` queues that register `depth` entries each and may grow to
+    /// `max_depth`, registered as `thread_main` does, its SQEs captured instead of submitted
+    fn growing_ring(queues: u16, depth: u32, max_depth: u32) -> Option<(Arc<Ring>, RingIo)> {
+        let mut io = try_ring_io(64, 128)?;
+        io.hooks.captured = Some(Vec::new());
+        let qids: Vec<u16> = (0..queues).collect();
+        let ring =
+            Ring::with_max_depth(7, true, not_fuse(), &qids, depth, max_depth, 8192).unwrap();
+        ring.ring_thread.set(thread::current().id()).ok();
+        ring.register_all(&mut io).unwrap();
+        Some((ring, io))
+    }
+
+    /// `(cmd_op, qid, idx)` of every `URING_CMD` captured since the last call: 1 for REGISTER,
+    /// 2 for COMMIT_AND_FETCH
+    fn commands(io: &mut RingIo) -> Vec<(u32, u16, u32)> {
+        io.hooks
+            .captured
+            .as_mut()
+            .unwrap()
+            .drain(..)
+            .filter(|sqe| sqe[0] == 46)
+            .map(|sqe| {
+                let (qid, idx) = decode(u64_at(&sqe, 32));
+                (u32_at(&sqe, 8), qid, idx)
+            })
+            .collect()
+    }
+
+    /// A GETATTR fetched into entry `idx` and dispatched as the ring thread does it: answered
+    /// from the handler, or with `hold` kept unanswered, its reply taken, and returned
+    fn dispatch(
+        ring: &Arc<Ring>,
+        io: &mut RingIo,
+        idx: usize,
+        unique: u64,
+        hold: bool,
+    ) -> Option<RingCommit> {
+        let e = &ring.entries[idx];
+        fake_fetch(e, unique, fuse_opcode::FUSE_GETATTR, &[0; 16], &[]);
+        let mut kept = None;
+        let mut handler = |commit: RingCommit, _: SplitRequest<'_>| {
+            if hold {
+                commit.reply_created();
+                kept = Some(commit);
+            } else {
+                let header = ok_header(unique);
+                commit.commit(&[IoSlice::new(header.as_bytes())]).unwrap();
+            }
+        };
+        ring.handle_fetch(e, &mut handler);
+        ring.hold_unless_answered(io, e).unwrap();
+        kept
+    }
+
+    /// `(registered, held)` of the queue in `slot`
+    fn queue_counts(ring: &Ring, slot: usize) -> (u32, u32) {
+        let q = &ring.queue_entries[slot];
+        (
+            q.registered.load(Ordering::Relaxed),
+            q.held.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Leaves `ring` with nothing counted, so it unmaps when dropped
+    fn release_ring(ring: &Ring) {
+        for e in ring.entries.iter() {
+            *e.state.lock() = EntryState::Dead;
+        }
+        let mut live = ring.live.lock();
+        live.in_kernel = 0;
+        live.outstanding = 0;
+        live.pending.clear();
+    }
+
+    /// Only the first `depth` entries of each queue register at start, queue by queue at the
+    /// max depth, each naming its own buffer in its queue's block; the rest wait as spares
+    #[test]
+    fn a_ring_registers_its_depth_and_reserves_its_max_depth() {
+        let Some((ring, mut io)) = growing_ring(3, 2, 5) else {
+            return;
+        };
+        assert_eq!(ring.entries.len(), 15);
+        assert_eq!(ring.max_depth(), 5);
+        assert_eq!(
+            commands(&mut io),
+            [
+                (1, 0, 0),
+                (1, 0, 1),
+                (1, 1, 5),
+                (1, 1, 6),
+                (1, 2, 10),
+                (1, 2, 11)
+            ]
+        );
+        assert_eq!(ring.registered_entries(), 6);
+        assert_eq!(ring.live.lock().in_kernel, 6);
+        for (slot, queue) in ring.entries.chunks(5).enumerate() {
+            assert_eq!(queue_counts(&ring, slot), (2, 0));
+            let block = addr(queue[0].block.0);
+            for (k, e) in queue.iter().enumerate() {
+                assert_eq!((usize::from(e.qid), usize::from(e.slot)), (slot, slot));
+                assert_eq!(ring.position(e) as usize, k);
+                assert_eq!(addr(e.block.0), block, "one block per queue");
+                assert_eq!(addr(e.own.ptr()), block + k * ring.buf_size());
+                let registered = if k < 2 { "InKernel" } else { "Dead" };
+                assert_eq!(state_name(e), registered, "entry {}", e.idx);
+            }
+        }
+        // A spare's REGISTER is the same as the first ones', with its own iovec and slot
+        let spare = sqe_bytes(ring.register_sqe(&ring.entries[7]));
+        assert_eq!(u64_at(&spare, 16), ring.entries[7].iov.own.as_ptr() as u64);
+        assert_eq!(u32_at(&spare, 24), 2);
+        assert_eq!(u64_at(&spare, 32), user_data(1, 7));
+        assert_eq!(u16_at(&spare, 64), 1);
+        assert_eq!(
+            ring.entries[7].iov.own[1].iov_base,
+            ring.entries[7].own.ptr().as_ptr().cast()
+        );
+        release_ring(&ring);
+    }
+
+    /// A queue registers a spare once all but one of its entries are held by requests not yet
+    /// answered, and submits it at once. A request answered from its handler goes back with the
+    /// next flush and holds nothing. Each queue counts its own, they stop at the max depth, and
+    /// a queue with every entry held warns once; an answer from another thread unholds its entry
+    /// only once its commit is pushed
+    #[test]
+    fn a_queue_registers_a_spare_when_all_but_one_of_its_entries_are_held() {
+        let Some((ring, mut io)) = growing_ring(2, 2, 4) else {
+            return;
+        };
+        assert_eq!(commands(&mut io).len(), 4);
+        for unique in 1..=3 {
+            assert!(dispatch(&ring, &mut io, 0, unique, false).is_none());
+            ring.flush_pending(&mut io).unwrap();
+            assert_eq!(commands(&mut io), [(2, 0, 0)], "answered at once");
+        }
+        assert_eq!(queue_counts(&ring, 0), (2, 0));
+
+        let mut held = vec![dispatch(&ring, &mut io, 0, 10, true).unwrap()];
+        assert_eq!(commands(&mut io), [(1, 0, 2)], "one left: a spare");
+        assert_eq!(queue_counts(&ring, 0), (3, 1));
+        assert_eq!(state_name(&ring.entries[2]), "InKernel");
+        assert_eq!(ring.registered_entries(), 5);
+        assert_eq!(ring.live.lock().in_kernel, 4, "4 waiting, 1 held");
+        // Queue 1 grows on its own count
+        held.push(dispatch(&ring, &mut io, 4, 11, true).unwrap());
+        assert_eq!(commands(&mut io), [(1, 1, 6)]);
+        assert_eq!(queue_counts(&ring, 1), (3, 1));
+        held.push(dispatch(&ring, &mut io, 1, 12, true).unwrap());
+        assert_eq!(commands(&mut io), [(1, 0, 3)], "the last of queue 0's four");
+        held.push(dispatch(&ring, &mut io, 2, 13, true).unwrap());
+        assert_eq!(commands(&mut io), [], "at the max depth");
+        assert_eq!(queue_counts(&ring, 0), (4, 3));
+        assert!(!ring.full_warned.load(Ordering::Relaxed));
+        held.push(dispatch(&ring, &mut io, 3, 14, true).unwrap());
+        assert_eq!(commands(&mut io), []);
+        assert!(ring.full_warned.load(Ordering::Relaxed), "all four held");
+        assert_eq!(ring.hooks.spares.lock().as_slice(), [2, 6, 3]);
+
+        let answered = held.remove(2);
+        assert_eq!(answered.idx, 1);
+        thread::spawn(move || answered.commit(&[IoSlice::new(ok_header(12).as_bytes())]))
+            .join()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            queue_counts(&ring, 0),
+            (4, 4),
+            "held until its commit is pushed"
+        );
+        ring.flush_pending(&mut io).unwrap();
+        assert_eq!(commands(&mut io), [(2, 0, 1)]);
+        assert_eq!(queue_counts(&ring, 0), (4, 3));
+        // Fetched again and answered at once, it holds nothing
+        assert!(dispatch(&ring, &mut io, 1, 15, false).is_none());
+        ring.flush_pending(&mut io).unwrap();
+        assert_eq!(commands(&mut io), [(2, 0, 1)]);
+        assert_eq!(queue_counts(&ring, 0), (4, 3));
+        drop(held);
+        release_ring(&ring);
+    }
+
+    /// The flush that pushes the commits of every entry back unholds them all, and the queue
+    /// keeps its spares: the kernel removes no entry while the connection lives
+    #[test]
+    fn answered_entries_go_back_and_the_spares_stay() {
+        let Some((ring, mut io)) = growing_ring(1, 2, 8) else {
+            return;
+        };
+        commands(&mut io);
+        let mut held = Vec::new();
+        for (idx, unique) in [(0, 20), (1, 21), (2, 22), (3, 23)] {
+            held.push(dispatch(&ring, &mut io, idx, unique, true).unwrap());
+        }
+        assert_eq!(
+            commands(&mut io),
+            [(1, 0, 2), (1, 0, 3), (1, 0, 4), (1, 0, 5)]
+        );
+        assert_eq!(queue_counts(&ring, 0), (6, 4));
+        for commit in held {
+            let header = ok_header(commit.commit_id);
+            commit.commit(&[IoSlice::new(header.as_bytes())]).unwrap();
+        }
+        ring.flush_pending(&mut io).unwrap();
+        let mut pushed = commands(&mut io);
+        pushed.sort_unstable();
+        assert_eq!(pushed, [(2, 0, 0), (2, 0, 1), (2, 0, 2), (2, 0, 3)]);
+        assert_eq!(queue_counts(&ring, 0), (6, 0));
+        assert_eq!(ring.registered_entries(), 6);
+        // The counts say quiet once every registered entry waits again, and idle checks those
+        {
+            let live = ring.live.lock();
+            assert_eq!(
+                (live.in_kernel, live.registered, live.outstanding),
+                (6, 6, 0)
+            );
+        }
+        assert!(ring.idle(), "the unregistered spares are not looked at");
+        release_ring(&ring);
+    }
+
+    /// No spare once the ring is leaving: the connection ended, the session shut down, or a
+    /// fatal error waits for the held requests to drain
+    #[test]
+    fn a_leaving_ring_registers_no_spare() {
+        for leaving in ["conn_dead", "shutdown", "fatal", "abandon"] {
+            let Some((ring, mut io)) = growing_ring(1, 1, 4) else {
+                return;
+            };
+            commands(&mut io);
+            {
+                let mut live = ring.live.lock();
+                match leaving {
+                    "conn_dead" => live.conn_dead = true,
+                    "shutdown" => live.shutdown = true,
+                    "fatal" => live.fatal = Some(io::Error::other("test")),
+                    _ => live.abandon = true,
+                }
+            }
+            let held = dispatch(&ring, &mut io, 0, 30, true).unwrap();
+            assert_eq!(commands(&mut io), [], "{leaving}");
+            assert_eq!(queue_counts(&ring, 0), (1, 1), "{leaving}");
+            assert_eq!(ring.registered_entries(), 1, "{leaving}");
+            drop(held);
+            release_ring(&ring);
+        }
+    }
+
+    /// The kernel refusing a spare ends neither the entry's queue's requests nor the ring: the
+    /// spare is retired, counted held, and the queue registers no more. A refused entry of the
+    /// first `depth` stays fatal, as before
+    #[test]
+    fn a_refused_spare_stops_its_queue_growing_without_ending_the_ring() {
+        let Some((ring, mut io)) = growing_ring(2, 1, 4) else {
+            return;
+        };
+        commands(&mut io);
+        let first = dispatch(&ring, &mut io, 0, 40, true).unwrap();
+        assert_eq!(commands(&mut io), [(1, 0, 1)]);
+        ring.fail_entry(&ring.entries[1], -libc::ENOMEM, 0);
+        assert!(
+            ring.live.lock().fatal.is_none(),
+            "a lost spare is not fatal"
+        );
+        assert_eq!(state_name(&ring.entries[1]), "Dead");
+        assert_eq!(
+            queue_counts(&ring, 0),
+            (2, 2),
+            "the refused spare counts as held"
+        );
+        assert!(ring.queue_entries[0].refused.load(Ordering::Relaxed));
+        // Answered and fetched again, held: no new spare on the refused queue
+        let header = ok_header(40);
+        first.commit(&[IoSlice::new(header.as_bytes())]).unwrap();
+        ring.flush_pending(&mut io).unwrap();
+        assert_eq!(commands(&mut io), [(2, 0, 0)]);
+        let again = dispatch(&ring, &mut io, 0, 41, true).unwrap();
+        assert_eq!(commands(&mut io), []);
+        // The other queue still grows, and its first entry's refusal is the ring's end
+        let other = dispatch(&ring, &mut io, 4, 42, true).unwrap();
+        assert_eq!(commands(&mut io), [(1, 1, 5)]);
+        ring.fail_entry(&ring.entries[5], -libc::ENOMEM, 0);
+        assert!(ring.live.lock().fatal.is_none());
+        *ring.entries[4].state.lock() = EntryState::InKernel { last: 0 };
+        ring.fail_entry(&ring.entries[4], -libc::EINVAL, 0);
+        assert!(
+            ring.live.lock().fatal.is_some(),
+            "a first entry's refusal stays fatal"
+        );
+        drop((again, other));
+        release_ring(&ring);
+    }
+
+    /// The spares of a pool queue register with `{NULL, 0}` as their payload, and on a
+    /// zero-copy queue each names its own fixed-buffer slot after the queues' and the
+    /// entries' before it; a spare's pipe is made on its first use, not at setup
+    #[test]
+    fn spares_register_as_their_queue_wants() {
+        let qids = [0, 1];
+        let ring = Ring::with_max_depth(7, true, not_fuse(), &qids, 1, 3, 8192).unwrap();
+        ring.fix_payloads(Payloads::Pool {
+            nr_bufs: 3,
+            registered: false,
+            zero_copy: true,
+        });
+        for idx in [1, 2, 4, 5] {
+            let e = &ring.entries[idx];
+            let sqe = sqe_bytes(ring.register_sqe(e));
+            assert_eq!(
+                u64_at(&sqe, 16),
+                e.iov.pooled.as_ptr() as u64,
+                "entry {idx}"
+            );
+            assert!(e.iov.pooled[1].iov_base.is_null() && e.iov.pooled[1].iov_len == 0);
+            assert_eq!(ring.zero_copy_slot(e), 2 + idx as u16);
+        }
+        assert_eq!(ring.zero_copy_table_len(), 2 + 6);
+        release_ring(&ring);
     }
 }
