@@ -223,12 +223,12 @@ pub enum IoUringMode {
 /// then [`IoUringMode::Off`].
 ///
 /// `Session::new` returns it inside an [`io::Error`]: find it with `get_ref` and
-/// `downcast_ref`. Its text begins `io_uring: the kernel refused REGISTER `.
+/// `downcast_ref`. Its text begins `io_uring: the kernel refused REGISTER `. Its fields are
+/// public so that a caller's tests can make one.
 ///
 /// [`Session::new`]: crate::Session::new
 /// [`Session::io_uring_mode`]: crate::Session::io_uring_mode
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct IoUringRefused {
     /// The refused REGISTER, counted from 1 over the session's, ring by ring and queue by
     /// queue.
