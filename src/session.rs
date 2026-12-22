@@ -5450,7 +5450,6 @@ pub(crate) mod uring_test {
         use crate::asynchronous::ZeroCopyWriteResponse;
         use crate::uring::fetch::SplitRequest;
         use crate::uring::ring::RingCommit;
-        use crate::uring::ring::test::entry_state;
         use crate::uring::ring::test::fetched_header;
         use crate::uring::ring::test::queued_op_file;
         use crate::uring::ring::test::release;
@@ -5524,20 +5523,6 @@ pub(crate) mod uring_test {
             );
             unconnected_event_loop(fs)
         };
-        // With tokio a method that waits runs on as a task, and answers after `handle_fetch`
-        // returns
-        fn answered(commit: &RingCommit) -> &'static str {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            loop {
-                let state = entry_state(commit);
-                if !matches!(state, "Dispatching" | "Dispatched" | "Committing")
-                    || Instant::now() > deadline
-                {
-                    return state;
-                }
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        }
         fn fetch<FS: Filesystem>(
             se: &SessionEventLoop<FS>,
             commit: &RingCommit,
@@ -5551,16 +5536,8 @@ pub(crate) mod uring_test {
                 zero_copy_write,
             };
             se.handle_fetch(commit.clone(), request);
-            answered(commit)
+            wait_answered(commit)
         }
-        // fuse_read_in: fh, offset, size, read_flags, lock_owner, flags, padding
-        let read_in = |offset: u64, size: u32| {
-            let mut op_in = [0u8; 40];
-            op_in[8..16].copy_from_slice(&offset.to_ne_bytes());
-            op_in[16..20].copy_from_slice(&size.to_ne_bytes());
-            op_in
-        };
-
         let commit = zero_copied_read_commit(7, &read_in(4, 100), 100);
         assert_eq!(
             fetch(&files(false), &commit, None),
@@ -5607,6 +5584,182 @@ pub(crate) mod uring_test {
         assert_eq!(state, "IoQueued", "the default bounces the pages for write");
         assert_eq!(queued_op_file(&commit), "Bounce");
         release(&commit);
+    }
+
+    fn wait_answered(commit: &RingCommit) -> &'static str {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let state = crate::uring::ring::test::entry_state(commit);
+            if !matches!(state, "Dispatching" | "Dispatched" | "Committing")
+                || Instant::now() > deadline
+            {
+                return state;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn read_in(offset: u64, size: u32) -> [u8; 40] {
+        zerocopy::transmute!(abi::fuse_read_in {
+            offset,
+            size,
+            ..zerocopy::FromZeros::new_zeroed()
+        })
+    }
+
+    #[test]
+    fn an_async_read_fills_its_ring_entry() {
+        use crate::asynchronous::AsyncAdapter;
+        use crate::asynchronous::AsyncFilesystem;
+        use crate::asynchronous::ReadResponse;
+        use crate::asynchronous::RequestContext;
+        use crate::uring::fetch::SplitRequest;
+        use crate::uring::ring::RingCommit;
+        use crate::uring::ring::test::committed_payload;
+        use crate::uring::ring::test::direct_fills;
+        use crate::uring::ring::test::fetched_header;
+        use crate::uring::ring::test::queued_op_file;
+        use crate::uring::ring::test::release;
+        use crate::uring::ring::test::reply_error;
+        use crate::uring::ring::test::zero_copied_read_commit;
+        use crate::uring::ring::test::zero_copy_queue_commit;
+
+        struct Filler;
+        impl Filler {
+            const FULL: u64 = 0;
+            const SHORT: u64 = 1;
+            const ERROR: u64 = 2;
+            const OVER: u64 = 3;
+            const PANIC: u64 = 4;
+        }
+        impl AsyncFilesystem for Filler {
+            async fn read(
+                &self,
+                _: &RequestContext,
+                _: INodeNo,
+                _: FileHandle,
+                offset: u64,
+                size: u32,
+                _: crate::OpenFlags,
+                _: Option<crate::LockOwner>,
+            ) -> crate::asynchronous::Result<ReadResponse> {
+                Ok(ReadResponse::fill(size as usize, move |buf| match offset {
+                    Self::FULL => {
+                        buf.fill(b'x');
+                        Ok(buf.len())
+                    }
+                    Self::SHORT => {
+                        buf[..3].copy_from_slice(b"abc");
+                        Ok(3)
+                    }
+                    Self::ERROR => Err(Errno::ENODATA),
+                    Self::OVER => Ok(buf.len() + 1),
+                    _ => panic!("deliberate panic in fill"),
+                }))
+            }
+        }
+
+        let se = unconnected_event_loop(AsyncAdapter::new(Filler));
+        let fetch = |commit: &RingCommit| {
+            let header = fetched_header(commit);
+            let request = SplitRequest {
+                in_out: &header.in_out,
+                op_in: &header.op_in,
+                payload: &[],
+                zero_copy_write: None,
+            };
+            let handled = std::panic::AssertUnwindSafe(|| se.handle_fetch(commit.clone(), request));
+            let panicked = std::panic::catch_unwind(handled).is_err();
+            (wait_answered(commit), panicked)
+        };
+        let copied = |offset| {
+            let op_in = read_in(offset, 100);
+            zero_copy_queue_commit(7, abi::fuse_opcode::FUSE_READ as u32, &op_in)
+        };
+
+        let commit = copied(Filler::FULL);
+        assert_eq!(fetch(&commit), ("Pending", false));
+        assert_eq!(committed_payload(&commit), [b'x'; 100]);
+        assert_eq!(direct_fills(&commit), 1, "filled the entry's own buffer");
+        release(&commit);
+
+        let commit = copied(Filler::SHORT);
+        assert_eq!(fetch(&commit), ("Pending", false));
+        assert_eq!(committed_payload(&commit), b"abc");
+        release(&commit);
+
+        for (offset, errno) in [
+            (Filler::ERROR, libc::ENODATA),
+            (Filler::OVER, libc::EINVAL),
+            (Filler::PANIC, libc::EIO),
+        ] {
+            let commit = copied(offset);
+            let panicked = offset == Filler::PANIC && !cfg!(feature = "tokio");
+            assert_eq!(fetch(&commit), ("Pending", panicked), "{offset}");
+            assert_eq!(reply_error(&commit), -errno, "{offset}");
+            release(&commit);
+        }
+
+        let commit = zero_copied_read_commit(7, &read_in(Filler::FULL, 100), 100);
+        assert_eq!(fetch(&commit), ("IoQueued", false), "zero-copied read");
+        assert_eq!(queued_op_file(&commit), "Bounce");
+        release(&commit);
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn an_async_fill_runs_off_its_ring_thread() {
+        use crate::asynchronous::AsyncAdapter;
+        use crate::asynchronous::AsyncFilesystem;
+        use crate::asynchronous::ReadResponse;
+        use crate::asynchronous::RequestContext;
+        use crate::asynchronous::Resume;
+        use crate::uring::fetch::SplitRequest;
+        use crate::uring::ring::RingCommit;
+        use crate::uring::ring::test::ServedFetches;
+
+        /// `Handle::block_on` panics on a runtime thread
+        struct Filler(mpsc::Sender<thread::ThreadId>);
+        impl AsyncFilesystem for Filler {
+            async fn read(
+                &self,
+                _: &RequestContext,
+                _: INodeNo,
+                _: FileHandle,
+                _: u64,
+                size: u32,
+                _: crate::OpenFlags,
+                _: Option<crate::LockOwner>,
+            ) -> crate::asynchronous::Result<ReadResponse> {
+                tokio::task::yield_now().await;
+                let filled_on = self.0.clone();
+                Ok(ReadResponse::fill(size as usize, move |buf| {
+                    filled_on.send(thread::current().id()).unwrap();
+                    tokio::runtime::Handle::current().block_on(tokio::task::yield_now());
+                    Ok(buf.len())
+                }))
+            }
+        }
+
+        for resume in [Resume::RingThread, Resume::Runtime] {
+            let (filled_on, thread) = mpsc::channel();
+            let fs = AsyncAdapter::new(Filler(filled_on)).resume_on(resume);
+            let se = unconnected_event_loop(fs);
+            let handler = move |commit: RingCommit, request: SplitRequest<'_>| {
+                se.handle_fetch(commit, request);
+            };
+            let Some(served) = ServedFetches::start(1, Box::new(handler)) else {
+                return;
+            };
+            served.fetch(0, 80, abi::fuse_opcode::FUSE_READ, &read_in(0, 10));
+            assert_eq!(
+                served.replied(Duration::from_secs(10)),
+                Some((0, 0)),
+                "{resume:?}"
+            );
+            assert_ne!(thread.recv().unwrap(), served.ring_thread(), "{resume:?}");
+            served.finish();
+        }
     }
 
     /// With `Resume::RingThread`, a method whose request came over a ring goes on on that

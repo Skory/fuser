@@ -227,6 +227,11 @@ New features:
   timer of `--wait-us` (`sleep`), a job on tokio's blocking pool (`blocking`) or an answer from a
   task of the runtime (`task`). It also takes `--runtime-workers N`, which runs it on a runtime of
   the program's own through `AsyncAdapter::with_runtime`
+* Add `ReadResponse::fill(len, f)` to the async API, the counterpart of `ReplyData::fill`: `f`
+  writes the bytes into the reply's own buffer, which over io_uring is the ring entry's, so they
+  are not copied there from a buffer of the filesystem's as with `ReadResponse::new`. `f` runs
+  once the method has returned, on a thread that may block: with the `tokio` feature one of the
+  runtime's blocking pool, without it the session thread that runs the method
 
 Bug fixes:
 * Export the argument type of `Filesystem::batch_forget()`, so that it can be implemented outside

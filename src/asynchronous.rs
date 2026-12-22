@@ -233,10 +233,10 @@ impl RequestContext {
     /// Whether the request is a [read](AsyncFilesystem::read) that is zero-copied: the
     /// reader's pages wait in the session's ring ([`Config::io_uring_zero_copy`], a file
     /// opened with `FOPEN_IO_URING_ZERO_COPY`). [`ReadResponse::from_file`] then reads the file
-    /// straight into them, while [`ReadResponse::new`] copies its bytes in through a bounce
-    /// file, which is slower than a read that is not zero-copied. Elsewhere both copy the
-    /// bytes into the reply, as on `/dev/fuse` and on rings without zero-copy queues. False
-    /// for every other request, as for a read that is not zero-copied.
+    /// straight into them, while [`ReadResponse::new`] and [`ReadResponse::fill`] copy their
+    /// bytes in through a bounce file, which is slower than a read that is not zero-copied.
+    /// Elsewhere each puts the bytes into the reply, as on `/dev/fuse` and on rings without
+    /// zero-copy queues. False for every other request, as for a read that is not zero-copied.
     ///
     /// A filesystem that holds some files' bytes in memory, such as in a cache of its own,
     /// can answer from memory where the bytes are copied anyway and from the file where
@@ -626,7 +626,13 @@ enum ReadSource {
         offset: u64,
         len: u32,
     },
+    Fill {
+        len: usize,
+        fill: FillFn,
+    },
 }
+
+type FillFn = Box<dyn FnOnce(&mut [u8]) -> Result<usize> + Send>;
 
 impl ReadResponse {
     /// `data` holds the bytes that were read. The kernel is answered with them from where
@@ -671,8 +677,30 @@ impl ReadResponse {
         }
     }
 
+    /// `f` writes the bytes into the buffer that the kernel is answered from, as
+    /// [`ReplyData::fill`] does: it is given a zeroed buffer of `len` bytes, cut to the read's
+    /// size, and returns how many of them it filled, or an error to answer with instead. A
+    /// count beyond the buffer is answered `EINVAL`, and a panic `EIO`.
+    ///
+    /// Over io_uring the buffer is normally the ring entry's own, so the bytes are not copied
+    /// again on their way to the kernel, as those of [`new`](Self::new) are. Over `/dev/fuse`
+    /// it is a heap buffer, and a zero-copied read copies the bytes through a bounce file, as
+    /// with `new`.
+    ///
+    /// `f` runs once the method has returned, on a thread where it may block: with the
+    /// `tokio` feature a thread of the runtime's blocking pool, as `spawn_blocking` gives,
+    /// and without it the session thread that runs the method.
+    pub fn fill(len: usize, f: impl FnOnce(&mut [u8]) -> Result<usize> + Send + 'static) -> Self {
+        Self {
+            source: ReadSource::Fill {
+                len,
+                fill: Box::new(f),
+            },
+        }
+    }
+
     /// Answers a read of `size` bytes with this response
-    fn reply(self, reply: ReplyData, size: u32) {
+    async fn reply(self, reply: ReplyData, size: u32) {
         match self.source {
             ReadSource::Bytes(data) => {
                 // Of what is in the box, not of the box
@@ -682,6 +710,10 @@ impl ReadResponse {
             }
             ReadSource::File { file, offset, len } => {
                 reply.read_from(file, offset, len.min(size));
+            }
+            ReadSource::Fill { len, fill } => {
+                let len = len.min(size as usize);
+                executor::blocking(move || reply.fill(len, fill)).await;
             }
         }
     }
@@ -697,6 +729,10 @@ impl fmt::Debug for ReadResponse {
             ReadSource::File { offset, len, .. } => f
                 .debug_struct("ReadResponse")
                 .field("offset", offset)
+                .field("len", len)
+                .finish_non_exhaustive(),
+            ReadSource::Fill { len, .. } => f
+                .debug_struct("ReadResponse")
                 .field("len", len)
                 .finish_non_exhaustive(),
         }
@@ -1269,6 +1305,15 @@ mod executor {
         }
     }
 
+    pub(super) async fn blocking(f: impl FnOnce() + Send + 'static) {
+        let Err(error) = tokio::task::spawn_blocking(f).await else {
+            return;
+        };
+        if error.is_panic() {
+            resume_unwind(error.into_panic());
+        }
+    }
+
     /// A method that waited, which a ring thread polls in the runtime's context
     #[cfg(all(feature = "io-uring", target_os = "linux"))]
     struct OnRing<F> {
@@ -1360,6 +1405,10 @@ mod executor {
         pub(super) fn finish(&self, last: impl Future<Output = ()>) -> io::Result<()> {
             self.block_on(last)
         }
+    }
+
+    pub(super) async fn blocking(f: impl FnOnce()) {
+        f();
     }
 
     /// Wakes the thread that runs a future
@@ -1962,7 +2011,7 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
         self.spawn(async move {
             let read = inner.read(&context, ino, fh, offset, size, flags, lock_owner);
             match request.run(read).await {
-                Ok(response) => response.reply(reply, size),
+                Ok(response) => response.reply(reply, size).await,
                 Err(e) => reply.error(e),
             }
         });
@@ -2997,9 +3046,10 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
 
     /// Read `size` bytes at `offset` of an open file. [`Filesystem::read`] says what a
     /// shorter read means. The response takes the bytes from wherever the filesystem has
-    /// them: from memory, see [`ReadResponse::new`], or from a file, see
+    /// them: from memory, see [`ReadResponse::new`], from a file, see
     /// [`ReadResponse::from_file`], which the session's io_uring reads straight into the
-    /// reader's pages when the read is zero-copied.
+    /// reader's pages when the read is zero-copied, or from a closure that writes them into
+    /// the reply's buffer, see [`ReadResponse::fill`].
     ///
     /// A response may hold more than `size` bytes. Only the first `size` of them are sent
     /// to the kernel, which refuses a longer reply.
@@ -6103,6 +6153,136 @@ mod tests {
             (0, content[1..2 * 4096 + 4].to_vec())
         );
         assert_eq!(read(4097, 3 * 4096), (0, content[4097..].to_vec()));
+    }
+
+    fn filled(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8).collect()
+    }
+
+    struct Filler;
+
+    impl Filler {
+        const FULL: u64 = 0;
+        const SHORT: u64 = 1;
+        const ERROR: u64 = 2;
+        const OVER: u64 = 3;
+        const PANIC: u64 = 4;
+        const MORE_THAN_ASKED: usize = 100;
+
+        fn fill(how: u64, buf: &mut [u8]) -> Result<usize> {
+            match how {
+                Self::FULL => {
+                    assert!(buf.iter().all(|&b| b == 0), "the buffer is zeroed");
+                    buf.copy_from_slice(&filled(buf.len()));
+                    Ok(buf.len())
+                }
+                Self::SHORT => {
+                    buf[..3].copy_from_slice(b"abc");
+                    Ok(3)
+                }
+                Self::ERROR => Err(Errno::EBADF),
+                Self::OVER => Ok(buf.len() + 1),
+                _ => panic!("deliberate panic in fill"),
+            }
+        }
+    }
+
+    impl AsyncFilesystem for Filler {
+        async fn read(
+            &self,
+            _: &RequestContext,
+            _: INodeNo,
+            _: FileHandle,
+            offset: u64,
+            size: u32,
+            _: OpenFlags,
+            _: Option<LockOwner>,
+        ) -> Result<ReadResponse> {
+            let len = size as usize + Self::MORE_THAN_ASKED;
+            Ok(ReadResponse::fill(len, move |buf| Self::fill(offset, buf)))
+        }
+    }
+
+    fn read_request(offset: u64, size: u32) -> AlignedRequest {
+        let read_in = fuse_abi::fuse_read_in {
+            offset,
+            size,
+            ..FromZeros::new_zeroed()
+        };
+        let words: [u64; 5] = zerocopy::transmute!(read_in);
+        raw_request(fuse_opcode::FUSE_READ, 2, &words)
+    }
+
+    #[test]
+    fn a_read_is_answered_with_what_fill_wrote() {
+        let (se, mut kernel) = event_loop(Filler);
+        let answer = |kernel: &mut UnixStream, how, size| {
+            dispatch(&se, read_request(how, size));
+            reply(kernel)
+        };
+
+        assert_eq!(answer(&mut kernel, Filler::FULL, 4096), (0, filled(4096)));
+        assert_eq!(
+            answer(&mut kernel, Filler::SHORT, 4096),
+            (0, b"abc".to_vec())
+        );
+        assert_eq!(
+            answer(&mut kernel, Filler::ERROR, 10),
+            (libc::EBADF, vec![])
+        );
+        assert_eq!(
+            answer(&mut kernel, Filler::OVER, 10),
+            (libc::EINVAL, vec![])
+        );
+        let panicked = dispatch_apart(&se, read_request(Filler::PANIC, 10)).join();
+        assert_eq!(panicked.is_err(), !cfg!(feature = "tokio"));
+        assert_eq!(reply(&mut kernel), (libc::EIO, vec![]));
+        assert_eq!(answer(&mut kernel, Filler::FULL, 10), (0, filled(10)));
+    }
+
+    /// `Handle::block_on` panics on a runtime thread
+    #[cfg(feature = "tokio")]
+    struct Blocker(thread::ThreadId);
+
+    #[cfg(feature = "tokio")]
+    impl Blocker {
+        const ANSWERS_AT_ONCE: u64 = 0;
+        const WAITS_FIRST: u64 = 1;
+    }
+
+    #[cfg(feature = "tokio")]
+    impl AsyncFilesystem for Blocker {
+        async fn read(
+            &self,
+            _: &RequestContext,
+            _: INodeNo,
+            _: FileHandle,
+            offset: u64,
+            size: u32,
+            _: OpenFlags,
+            _: Option<LockOwner>,
+        ) -> Result<ReadResponse> {
+            if offset == Self::WAITS_FIRST {
+                tokio::task::yield_now().await;
+            }
+            let passed_on = self.0;
+            Ok(ReadResponse::fill(size as usize, move |buf| {
+                assert_ne!(thread::current().id(), passed_on, "filled where passed on");
+                Handle::current().block_on(tokio::task::yield_now());
+                buf.copy_from_slice(&filled(buf.len()));
+                Ok(buf.len())
+            }))
+        }
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn a_fill_runs_where_it_may_block() {
+        let (se, mut kernel) = event_loop(Blocker(thread::current().id()));
+        for offset in [Blocker::ANSWERS_AT_ONCE, Blocker::WAITS_FIRST] {
+            dispatch(&se, read_request(offset, 10));
+            assert_eq!(reply(&mut kernel), (0, filled(10)), "offset {offset}");
+        }
     }
 
     /// A write, a flush and the two kinds of fsync reach their methods with what the kernel
