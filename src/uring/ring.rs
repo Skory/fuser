@@ -4210,13 +4210,11 @@ pub(crate) mod test {
         bytes_at(addr(commit.payload.ptr()), len)
     }
 
-    /// The reply payload committed for `commit`, as long as its trailer says
     pub(crate) fn committed_payload(commit: &RingCommit) -> Vec<u8> {
         let len = u32_at(&header_bytes(commit.entry()), PAYLOAD_SZ_OFFSET);
         reply_payload(commit, len as usize)
     }
 
-    /// How many `fill` replies were written straight into an entry of `commit`'s ring
     pub(crate) fn direct_fills(commit: &RingCommit) -> usize {
         commit.ring.direct_fills()
     }

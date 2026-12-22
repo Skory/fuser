@@ -626,11 +626,12 @@ enum ReadSource {
         offset: u64,
         len: u32,
     },
-    /// Written by `fill` into a buffer of `len` bytes, as [`ReplyData::fill`] writes
-    Fill { len: usize, fill: FillFn },
+    Fill {
+        len: usize,
+        fill: FillFn,
+    },
 }
 
-/// What [`ReadResponse::fill`] is given
 type FillFn = Box<dyn FnOnce(&mut [u8]) -> Result<usize> + Send>;
 
 impl ReadResponse {
@@ -1304,10 +1305,13 @@ mod executor {
         }
     }
 
-    /// Runs `f` on a thread of the runtime's blocking pool, and waits for it
     pub(super) async fn blocking(f: impl FnOnce() + Send + 'static) {
-        // A reply that `f` holds answers `EIO` when a panic of `f` drops it
-        let _ = tokio::task::spawn_blocking(f).await;
+        let Err(error) = tokio::task::spawn_blocking(f).await else {
+            return;
+        };
+        if error.is_panic() {
+            resume_unwind(error.into_panic());
+        }
     }
 
     /// A method that waited, which a ring thread polls in the runtime's context
@@ -1403,7 +1407,6 @@ mod executor {
         }
     }
 
-    /// Runs `f` on this thread, which may block
     pub(super) async fn blocking(f: impl FnOnce()) {
         f();
     }
@@ -6152,24 +6155,19 @@ mod tests {
         assert_eq!(read(4097, 3 * 4096), (0, content[4097..].to_vec()));
     }
 
-    /// The bytes that `Filler` fills a buffer of `len` with
     fn filled(len: usize) -> Vec<u8> {
         (0..len).map(|i| (i % 251) as u8).collect()
     }
 
-    /// Its `read` answers with `ReadResponse::fill`, offering 100 bytes more than were asked
-    /// for. The offset of the read says what the closure does
     struct Filler;
 
     impl Filler {
-        /// Fills the zeroed buffer whole, with `filled`
         const FULL: u64 = 0;
-        /// Fills `abc` of it
         const SHORT: u64 = 1;
         const ERROR: u64 = 2;
-        /// Counts a byte beyond the buffer
         const OVER: u64 = 3;
         const PANIC: u64 = 4;
+        const MORE_THAN_ASKED: usize = 100;
 
         fn fill(how: u64, buf: &mut [u8]) -> Result<usize> {
             match how {
@@ -6200,22 +6198,21 @@ mod tests {
             _: OpenFlags,
             _: Option<LockOwner>,
         ) -> Result<ReadResponse> {
-            let len = size as usize + 100;
+            let len = size as usize + Self::MORE_THAN_ASKED;
             Ok(ReadResponse::fill(len, move |buf| Self::fill(offset, buf)))
         }
     }
 
-    /// A read of `size` bytes at `offset`
     fn read_request(offset: u64, size: u32) -> AlignedRequest {
-        // fuse_read_in is a handle, an offset, a size and flags, then a lock owner and more
-        // flags
-        raw_request(fuse_opcode::FUSE_READ, 2, &[0, offset, pair(size, 0), 0, 0])
+        let read_in = fuse_abi::fuse_read_in {
+            offset,
+            size,
+            ..FromZeros::new_zeroed()
+        };
+        let words: [u64; 5] = zerocopy::transmute!(read_in);
+        raw_request(fuse_opcode::FUSE_READ, 2, &words)
     }
 
-    /// The kernel is answered with what `ReadResponse::fill` wrote into a zeroed buffer of
-    /// no more than was asked for, with its error, `EINVAL` for a count beyond the buffer,
-    /// and `EIO` for a panic, after which the session goes on. Without tokio the panic
-    /// reaches the thread that passed the read on, as one in `ReplyData::fill` does
     #[test]
     fn a_read_is_answered_with_what_fill_wrote() {
         let (se, mut kernel) = event_loop(Filler);
@@ -6243,12 +6240,15 @@ mod tests {
         assert_eq!(answer(&mut kernel, Filler::FULL, 10), (0, filled(10)));
     }
 
-    /// Its `read` answers with `ReadResponse::fill` from a closure that waits with
-    /// `Handle::block_on`, which panics on a runtime thread, and that may not run on the
-    /// thread that passed the read on, which it was made on. A read at offset 1 waits first,
-    /// so that its method goes on on a runtime thread
+    /// `Handle::block_on` panics on a runtime thread
     #[cfg(feature = "tokio")]
     struct Blocker(thread::ThreadId);
+
+    #[cfg(feature = "tokio")]
+    impl Blocker {
+        const ANSWERS_AT_ONCE: u64 = 0;
+        const WAITS_FIRST: u64 = 1;
+    }
 
     #[cfg(feature = "tokio")]
     impl AsyncFilesystem for Blocker {
@@ -6262,7 +6262,7 @@ mod tests {
             _: OpenFlags,
             _: Option<LockOwner>,
         ) -> Result<ReadResponse> {
-            if offset == 1 {
+            if offset == Self::WAITS_FIRST {
                 tokio::task::yield_now().await;
             }
             let passed_on = self.0;
@@ -6275,14 +6275,11 @@ mod tests {
         }
     }
 
-    /// With tokio, `ReadResponse::fill` runs on a thread that may block: not the one that
-    /// passed the read on, where a method that does not wait answers, nor a runtime thread,
-    /// where one that waited does
     #[cfg(feature = "tokio")]
     #[test]
     fn a_fill_runs_where_it_may_block() {
         let (se, mut kernel) = event_loop(Blocker(thread::current().id()));
-        for offset in [0, 1] {
+        for offset in [Blocker::ANSWERS_AT_ONCE, Blocker::WAITS_FIRST] {
             dispatch(&se, read_request(offset, 10));
             assert_eq!(reply(&mut kernel), (0, filled(10)), "offset {offset}");
         }
