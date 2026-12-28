@@ -99,6 +99,20 @@ pub struct Config {
     /// holds a buffer; fewer make requests that need one wait for one. A pool holds less than
     /// 4 GiB, so with a 16 MiB `max_write` at most 255 buffers.
     pub io_uring_bufpool_buffers: Option<u32>,
+    /// With `io_uring_bufpool`, how many buffers of each queue's pool keep their pages between
+    /// requests. Default (`None`) keeps every buffer's pages until `io_uring_idle_release`.
+    ///
+    /// The kernel lends the lowest free buffer, so the first buffers serve most requests and
+    /// the rest serve only requests that arrive while the first are all held. With this set,
+    /// a buffer past the first `n` gives its pages back to the kernel (`MADV_DONTNEED`) once
+    /// its reply is committed and no request holds it, and its next request faults them in
+    /// again, one minor fault per page it fills. A held request's buffer has no pages until it
+    /// is written, so a pool as deep as the queue then keeps about `n` buffers' pages per
+    /// queue resident, plus those of the replies in flight: the memory of a pool of `n`
+    /// without making requests wait for a buffer. Registered pools
+    /// (`io_uring_register_bufpool`) and zero-copy queues keep their pages, since they are
+    /// pinned for the kernel; so do pools of no more than `n` buffers.
+    pub io_uring_bufpool_resident: Option<u32>,
     /// Register the buffer pools as io_uring fixed buffers, when the session gets pools
     /// (`io_uring_bufpool` on a kernel that has them). Default false.
     ///
@@ -296,6 +310,7 @@ impl Default for Config {
             io_uring_queue_depth: 8,
             io_uring_bufpool: true,
             io_uring_bufpool_buffers: None,
+            io_uring_bufpool_resident: None,
             io_uring_register_bufpool: false,
             io_uring_zero_copy: false,
             io_uring_zero_copy_adaptive: false,
@@ -671,6 +686,7 @@ mod test {
         assert_eq!(config.io_uring_queue_depth, 8);
         assert!(config.io_uring_bufpool);
         assert_eq!(config.io_uring_bufpool_buffers, None);
+        assert_eq!(config.io_uring_bufpool_resident, None);
         assert!(!config.io_uring_register_bufpool);
         assert!(!config.io_uring_zero_copy);
         assert!(config.mount_options.is_empty());

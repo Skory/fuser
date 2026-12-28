@@ -769,6 +769,9 @@ impl<FS: Filesystem> Session<FS> {
         if let Some(after) = self.config.io_uring_idle_release {
             rings.release_idle_after(after);
         }
+        if let Some(buffers) = self.config.io_uring_bufpool_resident {
+            rings.keep_resident(buffers);
+        }
         Ok(rings)
     }
 
@@ -4748,6 +4751,125 @@ pub(crate) mod uring_test {
             assert_not_mounted(&self.mountpoint);
             drop(self.tmp.take());
         }
+    }
+
+    /// Pools as deep as the queue with two buffers resident: many `O_DIRECT` reads and lookups
+    /// at once from one CPU spread over that queue's pool, every byte of each read comes back
+    /// as the file has it and every name is found, and once they end the queue's buffers past
+    /// the first two hold no pages. Registered pools (`FUSER_TEST_REGISTER_BUFPOOL=1`) keep
+    /// theirs
+    #[test]
+    fn a_deep_pool_with_two_resident_buffers_keeps_replies_whole_and_gives_the_rest_back() {
+        use std::os::unix::fs::FileExt;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        const DEPTH: u32 = 16;
+        const READERS: usize = 16;
+        const LOOKERS: usize = 4;
+        const ROUNDS: usize = 64;
+        const LEN: usize = 1 << 20;
+        let _serial = serial();
+        let name =
+            "a_deep_pool_with_two_resident_buffers_keeps_replies_whole_and_gives_the_rest_back";
+        if let Some(why) = uring_unavailable() {
+            eprintln!("skipping {name}: {why}");
+            return;
+        }
+        if !kernel_has_bufpool() {
+            eprintln!("skipping {name}: no buffer pools before Linux 7.3");
+            return;
+        }
+        let allowed = nix::sched::sched_getaffinity(nix::unistd::Pid::from_raw(0)).unwrap();
+        let cpu = (0..nix::sched::CpuSet::count())
+            .find(|&cpu| allowed.is_set(cpu).unwrap_or(false))
+            .unwrap();
+        let m = Mounted::new();
+        let fs = RingFs {
+            foreign: true,
+            ..RingFs::default()
+        };
+        let config = Config {
+            io_uring_queue_depth: DEPTH,
+            io_uring_bufpool_resident: Some(2),
+            ..ring_config()
+        };
+        let session = m.session(fs, &config);
+        assert_eq!(session.io_uring_mode(), IoUringMode::Bufpool);
+        let rings = session.ring.as_ref().unwrap().rings().to_vec();
+        let bg = session.spawn().unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(m.path("big.bin"))
+            .unwrap();
+        let file = Arc::new(file);
+        let readers: Vec<_> = (0..READERS)
+            .map(|reader| {
+                let file = Arc::clone(&file);
+                thread::spawn(move || {
+                    assert!(pin_to_cpu(cpu), "pinning to CPU {cpu}");
+                    let layout = std::alloc::Layout::from_size_align(LEN, 4096).unwrap();
+                    // SAFETY: the layout has a non-zero size.
+                    let at = unsafe { std::alloc::alloc(layout) };
+                    assert!(!at.is_null());
+                    // SAFETY: `at` holds `LEN` bytes, which this thread alone uses until the
+                    // dealloc below; `read_at` writes them before they are read.
+                    let buf = unsafe { std::slice::from_raw_parts_mut(at, LEN) };
+                    let mut differ = 0;
+                    for round in 0..ROUNDS {
+                        let offset = (reader + round) % (BIG_LEN / LEN) * LEN;
+                        assert_eq!(file.read_at(buf, offset as u64).unwrap(), LEN);
+                        differ += (0..LEN).filter(|&i| buf[i] != big_byte(offset + i)).count();
+                    }
+                    // SAFETY: allocated above with this layout.
+                    unsafe { std::alloc::dealloc(at, layout) };
+                    differ
+                })
+            })
+            .collect();
+        let lookers: Vec<_> = (0..LOOKERS)
+            .map(|looker| {
+                let path = m.path(["hello.txt", "other.txt"][looker % 2]);
+                thread::spawn(move || {
+                    assert!(pin_to_cpu(cpu), "pinning to CPU {cpu}");
+                    (0..ROUNDS * 4)
+                        .filter(|_| std::fs::metadata(&path).is_err())
+                        .count()
+                })
+            })
+            .collect();
+        let differ: usize = readers.into_iter().map(|r| r.join().unwrap()).sum();
+        let missed: usize = lookers.into_iter().map(|l| l.join().unwrap()).sum();
+        drop(file);
+        // The last commits are pushed once their replier wakes the ring thread
+        thread::sleep(Duration::from_millis(300));
+        let (pages, released) = rings
+            .iter()
+            .map(|ring| ring.pool_pages_from(cpu as u16, 2))
+            .fold((0, 0), |(p, r), (pages, released)| {
+                (p + pages, r + released)
+            });
+        eprintln!(
+            "{READERS} readers x {ROUNDS} reads of {LEN} bytes and {LOOKERS} x {} lookups from \
+             CPU {cpu}, depth {DEPTH}: {differ} bytes differ, {missed} names missed, {released} \
+             buffers given back, {pages} pages left past the first two",
+            ROUNDS * 4
+        );
+        assert_eq!(differ, 0, "bytes that differ from big.bin");
+        assert_eq!(missed, 0, "lookups that did not find their name");
+        if super::register_bufpool_override() {
+            assert_eq!(released, 0, "registered pools keep their pages");
+            assert!(pages > 0, "the reads left no pages past the first two");
+        } else {
+            assert!(released > 0, "no buffer past the first two carried a reply");
+            assert_eq!(
+                pages, 0,
+                "pages left in queue {cpu}'s buffers past the first two"
+            );
+        }
+        umount_and_join_within(bg, Duration::from_secs(10)).unwrap();
+        drop(rings);
+        m.finish();
     }
 
     /// `umount_and_join` that fails instead of wedging the test binary when teardown hangs

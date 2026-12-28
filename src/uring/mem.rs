@@ -14,6 +14,7 @@
 use std::io;
 use std::mem::offset_of;
 use std::num::NonZeroUsize;
+use std::ops::Range;
 use std::ptr::NonNull;
 
 use nix::sys::mman::MapFlags;
@@ -133,6 +134,60 @@ impl RingMemory {
             nix::sys::mman::madvise(area, self.len - self.payloads, MmapAdvise::MADV_DONTNEED)?;
         }
         Ok(())
+    }
+
+    /// Gives the pages of payload buffers `bufs` back (`MADV_DONTNEED`), buffer `b` being entry
+    /// `b`'s own, as `release_payloads` does for all of them.
+    ///
+    /// # Safety
+    ///
+    /// As for `release_payloads`, for these buffers.
+    pub(crate) unsafe fn release_bufs(&self, bufs: Range<usize>) -> io::Result<()> {
+        assert!(
+            bufs.end <= self.entries,
+            "buffers {bufs:?} of {}",
+            self.entries
+        );
+        if bufs.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: the buffers lie inside the payload area of the mapping made in `new`; the
+        // caller guarantees that no one uses them meanwhile.
+        unsafe {
+            let area = self.base.add(self.payloads + bufs.start * self.buf).cast();
+            nix::sys::mman::madvise(area, bufs.len() * self.buf, MmapAdvise::MADV_DONTNEED)?;
+        }
+        Ok(())
+    }
+
+    /// Pages of payload buffers `bufs` that are resident (`mincore`).
+    #[cfg(test)]
+    pub(crate) fn resident_pages(&self, bufs: Range<usize>) -> usize {
+        assert!(
+            bufs.end <= self.entries,
+            "buffers {bufs:?} of {}",
+            self.entries
+        );
+        if bufs.is_empty() {
+            return 0;
+        }
+        let page = page_size::get();
+        let len = bufs.len() * self.buf;
+        let mut vec = vec![0u8; len.div_ceil(page)];
+        // SAFETY: the range is inside the mapping made in `new`, page aligned, and `vec` has a
+        // byte for each of its pages.
+        let res = unsafe {
+            libc::mincore(
+                self.base
+                    .add(self.payloads + bufs.start * self.buf)
+                    .as_ptr()
+                    .cast(),
+                len,
+                vec.as_mut_ptr(),
+            )
+        };
+        assert_eq!(res, 0, "mincore: {}", io::Error::last_os_error());
+        vec.iter().filter(|&&v| v & 1 != 0).count()
     }
 
     /// Entry `e`'s header.
@@ -356,6 +411,28 @@ pub(crate) mod test {
         }
         fill(mem.payload(1), 16, 0x11);
         assert_eq!(read(mem.payload(1), 16), [0x11; 16]);
+    }
+
+    /// Released buffers read as zeros; their neighbours keep their bytes
+    #[test]
+    fn released_bufs_read_as_zeros_and_the_rest_stay() {
+        let mem = RingMemory::new(1, 4, 4096).unwrap();
+        let buf = mem.buf_size();
+        for b in 0..4 {
+            // SAFETY: payload `b` of `mem` is `buf` bytes, and this test is its only user.
+            unsafe { mem.payload(b).as_ptr().write_bytes(0xcd, buf) };
+        }
+
+        // SAFETY: nothing else uses the mapping, and nothing is registered with a kernel.
+        unsafe { mem.release_bufs(1..3) }.unwrap();
+        for b in 0..4 {
+            // SAFETY: as above.
+            let bytes = unsafe { std::slice::from_raw_parts(mem.payload(b).as_ptr(), buf) };
+            let want = if (1..3).contains(&b) { 0 } else { 0xcd };
+            assert!(bytes.iter().all(|&byte| byte == want), "buffer {b}");
+        }
+        // SAFETY: as above; an empty range releases nothing.
+        unsafe { mem.release_bufs(2..2) }.unwrap();
     }
 
     #[test]

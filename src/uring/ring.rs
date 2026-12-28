@@ -30,6 +30,7 @@ use std::slice;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
@@ -101,6 +102,10 @@ pub(crate) const IORING_MAX_REG_BUFFERS: usize = 1 << 14;
 /// How often a setup command answered `-EAGAIN` is retried, 1 ms apart: the kernel says
 /// that until it has processed the INIT reply, which it does before the reply's write returns.
 const SETUP_RETRIES: u32 = 100;
+
+/// `RingEntry::pool_buf` of an entry whose request holds no pool buffer.
+const NO_BUF: u32 = u32::MAX;
+
 /// `io_uring_sqe.len` is a `u32` at this byte offset in the uapi layout.
 const SQE_LEN_OFFSET: usize = 24;
 const OUT_HEADER_SZ: usize = size_of::<abi::fuse_out_header>();
@@ -208,6 +213,9 @@ pub(crate) struct RingIo {
     /// `(user_data, result, flags)` of CQEs that `register_refusal` found besides the
     /// refusals it looks for, which `serve` handles first.
     early: Vec<(u64, i32, u32)>,
+    /// Pool buffers past their queue's resident ones whose commits were pushed since the last
+    /// `release_spent`, by the index `RingMemory::payload` takes.
+    spent: Vec<u32>,
     #[cfg(test)]
     hooks: test::IoHooks,
 }
@@ -228,6 +236,7 @@ impl RingIo {
             io,
             batch: Vec::new(),
             early: Vec::new(),
+            spent: Vec::new(),
             #[cfg(test)]
             hooks: test::IoHooks::default(),
         })
@@ -329,6 +338,16 @@ impl RingIo {
         }
     }
 
+    /// Whether the kernel has taken every pushed SQE and this thread has handled every CQE,
+    /// those in the kernel's overflow list included.
+    fn handled_all(&mut self) -> bool {
+        let taken = {
+            let sq = self.io.submission();
+            sq.is_empty() && !sq.cq_overflow()
+        };
+        taken && self.io.completion().is_empty() && self.early.is_empty()
+    }
+
     /// Pushes one SQE, making room with a `submit` when the queue is full. `Err` means the
     /// SQE was not pushed.
     fn push_or_submit(&mut self, sqe: &squeue::Entry128) -> io::Result<()> {
@@ -376,6 +395,12 @@ pub(crate) struct Ring {
     /// How long the ring waits idle before it releases its payload buffers' pages
     /// (`Config::io_uring_idle_release`); unset, it never does.
     idle_release: OnceLock<Duration>,
+    /// How many buffers of each pool keep their pages between requests
+    /// (`Config::io_uring_bufpool_resident`); unset, all do.
+    resident: OnceLock<u32>,
+    /// Whether a fetched request holds pool buffer `b`, by the index `RingMemory::payload`
+    /// takes. Written by the ring thread only.
+    held: Box<[AtomicBool]>,
     /// Set by the ring thread before its first REGISTER when its queues are zero-copy.
     zero_copy: OnceLock<ZeroCopyRing>,
     /// `Config::io_uring_zero_copy_adaptive`: the session's route policy, set by `RingSet::new`
@@ -689,6 +714,9 @@ pub(crate) struct RingEntry {
     block: EntryPtr,
     iov: EntryIov,
     state: Mutex<EntryState>,
+    /// The pool buffer the entry's fetched request holds until its commit is pushed, by the
+    /// index `RingMemory::payload` takes; `NO_BUF` when none. Used by the ring thread only.
+    pool_buf: AtomicU32,
 }
 
 #[derive(Debug)]
@@ -1988,9 +2016,11 @@ impl Ring {
                     block: EntryPtr(mem.queue_block(idx)),
                     iov,
                     state: Mutex::new(EntryState::Dead),
+                    pool_buf: AtomicU32::new(NO_BUF),
                 }
             })
-            .collect();
+            .collect::<Box<[RingEntry]>>();
+        let held = entries.iter().map(|_| AtomicBool::new(false)).collect();
         Ok(Arc::new(Ring {
             index,
             mounted,
@@ -2013,6 +2043,8 @@ impl Ring {
             pools_registered: AtomicBool::new(false),
             zero_copy_slots: AtomicBool::new(false),
             idle_release: OnceLock::new(),
+            resident: OnceLock::new(),
+            held,
             zero_copy: OnceLock::new(),
             policy_for_zero_copy: OnceLock::new(),
             queues: qids.len(),
@@ -2062,6 +2094,19 @@ impl Ring {
                 zero_copy,
             }),
         }
+    }
+
+    /// Resident pages of queue `qid`'s pool buffers from `from` on, and how many of them
+    /// `release_spent` gave back in all.
+    #[cfg(test)]
+    pub(crate) fn pool_pages_from(&self, qid: u16, from: u32) -> (usize, usize) {
+        let released = self.hooks.released.load(Ordering::Relaxed);
+        let Some(first) = self.entries.iter().position(|e| e.qid == qid) else {
+            return (0, released);
+        };
+        let depth = self.entries.len() / self.queues;
+        let bufs = first + from as usize..first + depth;
+        (self.mem.resident_pages(bufs), released)
     }
 
     /// How many `fill` replies were written straight into an entry.
@@ -2751,6 +2796,7 @@ impl Ring {
             self.retire(e, Some(err));
             return Ok(());
         }
+        self.spend(io, e);
         #[cfg(test)]
         self.hooks.flushed(idx);
         Ok(())
@@ -3404,6 +3450,88 @@ impl Ring {
         self.idle_release.get().copied().filter(|_| !registered)
     }
 
+    /// Keeps the pages of only the first `buffers` buffers of each pool between requests; set
+    /// before the ring serves.
+    pub(crate) fn keep_resident(&self, buffers: u32) {
+        let _ = self.resident.set(buffers);
+    }
+
+    /// The buffers of each pool that keep their pages, when the rest give theirs back after
+    /// each reply: `None` without pools, when unset or no fewer than the pool, or for a
+    /// registered pool, whose pages are pinned for the kernel, and a zero-copy queue.
+    fn resident(&self) -> Option<u32> {
+        let Payloads::Pool {
+            nr_bufs,
+            registered: false,
+            zero_copy: false,
+        } = self.payloads()
+        else {
+            return None;
+        };
+        let resident = *self.resident.get()?;
+        (resident < nr_bufs).then_some(resident)
+    }
+
+    /// Records that entry `e`'s fetched request holds `payload`, when its pool keeps only
+    /// some buffers resident.
+    fn hold(&self, e: &RingEntry, payload: PayloadBuf) {
+        if payload.cap() == 0 || self.resident().is_none() {
+            return;
+        }
+        let offset = payload.ptr().as_ptr() as usize - self.mem.payload(0).as_ptr() as usize;
+        let b = offset / self.mem.buf_size();
+        self.held[b].store(true, Ordering::Relaxed);
+        e.pool_buf.store(b as u32, Ordering::Relaxed);
+    }
+
+    /// Entry `e`'s commit was pushed: its request no longer holds its pool buffer, which goes
+    /// in `spent` if it is past its queue's resident ones.
+    fn spend(&self, io: &mut RingIo, e: &RingEntry) {
+        let b = e.pool_buf.swap(NO_BUF, Ordering::Relaxed);
+        if b == NO_BUF {
+            return;
+        }
+        self.held[b as usize].store(false, Ordering::Relaxed);
+        let depth = self.entries.len() / self.queues;
+        if self
+            .resident()
+            .is_some_and(|resident| b as usize % depth >= resident as usize)
+        {
+            io.spent.push(b);
+        }
+    }
+
+    /// Gives back the pages of the spent pool buffers that no fetched request holds now.
+    fn release_spent(&self, io: &mut RingIo) {
+        // With DEFER_TASKRUN the kernel copies a request into a buffer or a reply out of one
+        // only inside this thread's io_uring_enter, during the submit of a commit or the task
+        // work of a dispatch, and the CQEs of those enters have all been handled: a buffer no
+        // fetched request holds has no request still to be read. With the SQ empty, every
+        // pushed commit was taken, so none has a reply still to be read either. A buffer the
+        // kernel picked for a request it has yet to copy gets fresh pages when it copies. A CQE
+        // the kernel could not post to a full CQ waits in its overflow list, unhandled.
+        if !io.handled_all() {
+            return;
+        }
+        let mut spent = std::mem::take(&mut io.spent);
+        spent.sort_unstable();
+        spent.dedup();
+        spent.retain(|&b| !self.held[b as usize].load(Ordering::Relaxed));
+        for run in spent.chunk_by(|a, b| a + 1 == *b) {
+            let bufs = run[0] as usize..run[run.len() - 1] as usize + 1;
+            #[cfg(test)]
+            self.hooks.released.fetch_add(bufs.len(), Ordering::Relaxed);
+            // SAFETY: as above, nothing reads or writes these buffers until this thread enters
+            // the kernel again, and none holds a byte still wanted; `resident` is set only for
+            // pools that are not registered, whose pages are not pinned for the kernel.
+            if let Err(err) = unsafe { self.mem.release_bufs(bufs) } {
+                warn!("io_uring: ring {} madvise failed: {err}", self.index);
+            }
+        }
+        spent.clear();
+        io.spent = spent;
+    }
+
     /// Whether every entry waits in the kernel for a request: none is held by userspace, has
     /// a reply or a fixed operation queued, or is in a fixed operation.
     fn idle(&self) -> bool {
@@ -3430,8 +3558,9 @@ impl Ring {
         // holds an unread request until the next enter, and `idle` that userspace holds none.
         // `idle` counts an entry whose COMMIT was pushed as in the kernel, but an enter can
         // submit only part of the SQ (a request it cannot allocate) and return at once: an
-        // SQE still in the SQ is a reply in its buffer that the kernel has yet to read
-        if !(io.io.completion().is_empty() && io.io.submission().is_empty() && self.idle()) {
+        // SQE still in the SQ is a reply in its buffer that the kernel has yet to read, and a
+        // CQE the kernel kept in its overflow list for a full CQ a request still to be read
+        if !(io.handled_all() && self.idle()) {
             return false;
         }
         // SAFETY: as above, nothing reads or writes a payload buffer until this returns, and
@@ -3475,6 +3604,12 @@ impl Ring {
             let Flushed::Serving { quiet } = self.flush_pending(io)? else {
                 return Ok(());
             };
+            // The commits that spent pool buffers go to the kernel first, so that the buffers'
+            // pages go back before the ring waits for its next request; a failed submit is
+            // retried below
+            if !io.spent.is_empty() && io.submit().is_ok() {
+                self.release_spent(io);
+            }
             #[cfg(test)]
             self.hooks
                 .exit_checks
@@ -3609,6 +3744,9 @@ impl Ring {
                     r => self.fail_entry(e, r, last),
                 }
             }
+            if !io.spent.is_empty() {
+                self.release_spent(io);
+            }
         }
     }
 
@@ -3679,6 +3817,7 @@ impl Ring {
             }
         };
         let commit_id = fetched.commit_id;
+        self.hold(e, fetched.payload);
         {
             let mut state = e.state.lock();
             *state = EntryState::Dispatching {
@@ -3883,6 +4022,8 @@ pub(crate) mod test {
         pub(super) op_sqes: Mutex<Vec<[u8; 128]>>,
         /// Eventfd writes of `wake_task`.
         pub(crate) task_wake_writes: AtomicUsize,
+        /// Pool buffers `release_spent` gave back.
+        pub(crate) released: AtomicUsize,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5825,6 +5966,255 @@ pub(crate) mod test {
 
     fn addr(p: NonNull<u8>) -> usize {
         p.as_ptr() as usize
+    }
+
+    /// With two of four buffers resident, a pooled buffer past them gives its pages back once
+    /// its commit was pushed and the SQ is empty, unless a request holds it again; the first
+    /// two keep theirs
+    #[test]
+    fn pool_buffers_past_the_resident_give_their_pages_back_after_their_reply() {
+        let Some(mut io) = try_ring_io(8, 16) else {
+            return;
+        };
+        io.enable().unwrap();
+        io.hooks.captured = Some(Vec::new());
+        let ring = pool_ring(1, 4, 4);
+        ring.keep_resident(2);
+        let buf = ring.buf_size();
+        let base = addr(ring.entries[0].block.0);
+        let filled_with = |b: usize| {
+            let bytes = bytes_at(base + b * buf, buf);
+            let byte = bytes[0];
+            bytes.iter().all(|&x| x == byte).then_some(byte)
+        };
+        let fetch = |idx: usize, b: usize, reply: Option<u8>| {
+            let e = &ring.entries[idx];
+            fake_fetch_pooled(
+                e,
+                40 + b as u64,
+                fuse_opcode::FUSE_READ,
+                &[0; 40],
+                &[],
+                (b * buf) as u32,
+            );
+            set_in_kernel(&ring, idx, 0);
+            let mut handler = move |commit: RingCommit, _: SplitRequest<'_>| {
+                if let Some(byte) = reply {
+                    let fill = commit.fill(buf, |out: &mut [u8]| {
+                        out.fill(byte);
+                        Ok(out.len())
+                    });
+                    assert!(fill.unwrap().is_none(), "written in place");
+                } else {
+                    std::mem::forget(commit);
+                }
+            };
+            ring.handle_fetch(e, &mut handler);
+        };
+
+        // Each entry's READ gets the buffer of its index and a reply of its own byte
+        for b in 0..4 {
+            fetch(b, b, Some(b as u8 + 1));
+        }
+        ring.flush_pending(&mut io).unwrap();
+        assert_eq!(io.spent, [2, 3]);
+        // The kernel lends buffer 3 to entry 1's next request, which is still held
+        fetch(1, 3, None);
+        // A commit still in the SQ keeps every buffer
+        io.hooks.captured = None;
+        // SAFETY: a NOP names no buffer.
+        unsafe { io.io.submission().push(&nop_with_result(WAKE - 1, 0)) }.unwrap();
+        ring.release_spent(&mut io);
+        assert_eq!(filled_with(2), Some(3));
+        assert_eq!(io.spent, [2, 3], "kept for a later pass");
+        io.submit().unwrap();
+        // ...and so does a CQE not yet handled
+        ring.release_spent(&mut io);
+        assert_eq!(filled_with(2), Some(3));
+        io.io.completion().for_each(drop);
+
+        ring.release_spent(&mut io);
+        assert!(io.spent.is_empty());
+        assert_eq!(
+            (0..4).map(filled_with).collect::<Vec<_>>(),
+            [Some(1), Some(2), Some(0), Some(4)],
+            "buffer 2 released, buffer 3 held by entry 1"
+        );
+        for idx in 0..4 {
+            *ring.entries[idx].state.lock() = EntryState::Dead;
+        }
+        let mut live = ring.live.lock();
+        (live.in_kernel, live.outstanding) = (0, 0);
+    }
+
+    /// No buffer is spent without `keep_resident`, for a registered or zero-copy pool, or when
+    /// the pool is no larger than the resident buffers; a plain pool next to a buffer table
+    /// with zero-copy slots, as one that fell back from zero-copy has, spends them
+    #[test]
+    fn pools_keep_every_buffer_unless_told_and_unpinned() {
+        let Some(mut io) = try_ring_io(8, 16) else {
+            return;
+        };
+        io.hooks.captured = Some(Vec::new());
+        for (resident, registered, zero_copy, spent) in [
+            (None, false, false, false),
+            (Some(1), true, false, false),
+            (Some(1), false, true, false),
+            (Some(4), false, false, false),
+            (Some(1), false, false, true),
+        ] {
+            let ring = Ring::new(7, true, not_fuse(), &[0], 4, 8192).unwrap();
+            ring.fix_payloads(Payloads::Pool {
+                nr_bufs: 4,
+                registered,
+                zero_copy,
+            });
+            ring.ring_thread.set(thread::current().id()).ok();
+            ring.zero_copy_slots.store(true, Ordering::Relaxed);
+            if let Some(resident) = resident {
+                ring.keep_resident(resident);
+            }
+            let buf = ring.buf_size();
+            for idx in 0..4 {
+                let e = &ring.entries[idx];
+                fake_fetch_pooled(
+                    e,
+                    50,
+                    fuse_opcode::FUSE_READ,
+                    &[0; 40],
+                    &[],
+                    (idx * buf) as u32,
+                );
+                set_in_kernel(&ring, idx, 0);
+                let mut handler = |commit: RingCommit, _: SplitRequest<'_>| {
+                    let _ = commit.fill(8, |out: &mut [u8]| Ok(out.len()));
+                };
+                ring.handle_fetch(e, &mut handler);
+            }
+            ring.flush_pending(&mut io).unwrap();
+            let what = format!("{resident:?} registered {registered} zero-copy {zero_copy}");
+            assert_eq!(!io.spent.is_empty(), spent, "{what}");
+            io.spent.clear();
+            for idx in 0..4 {
+                *ring.entries[idx].state.lock() = EntryState::Dead;
+            }
+            ring.live.lock().in_kernel = 0;
+        }
+    }
+
+    /// Spent buffers are counted queue by queue, each queue's pool at its own block, also for a
+    /// pool smaller than its queue, and are released in runs of adjacent buffers
+    #[test]
+    fn buffers_past_the_resident_of_each_queue_are_released_in_runs() {
+        let Some(mut io) = try_ring_io(8, 16) else {
+            return;
+        };
+        io.hooks.captured = Some(Vec::new());
+        let ring = pool_ring(2, 4, 3);
+        ring.keep_resident(1);
+        let buf = ring.buf_size();
+        // (entry, its pool buffer): queue 0's buffers 0 and 2, queue 1's 0, 1 and 2
+        let fetches = [(0, 0), (1, 2), (4, 0), (5, 1), (6, 2)];
+        for (idx, b) in fetches {
+            let e = &ring.entries[idx];
+            fake_fetch_pooled(
+                e,
+                60,
+                fuse_opcode::FUSE_READ,
+                &[0; 40],
+                &[],
+                (b * buf) as u32,
+            );
+            set_in_kernel(&ring, idx, 0);
+            let mut handler = move |commit: RingCommit, _: SplitRequest<'_>| {
+                let fill = commit.fill(buf, |out: &mut [u8]| {
+                    out.fill(0x5a);
+                    Ok(out.len())
+                });
+                assert!(fill.unwrap().is_none(), "written in place");
+            };
+            ring.handle_fetch(e, &mut handler);
+        }
+        ring.flush_pending(&mut io).unwrap();
+        assert_eq!(
+            io.spent,
+            [2, 5, 6],
+            "by the index RingMemory::payload takes"
+        );
+        ring.release_spent(&mut io);
+        let base = addr(ring.mem.payload(0));
+        for (slot, kept) in [(0, true), (2, false), (4, true), (5, false), (6, false)] {
+            let bytes = bytes_at(base + slot * buf, buf);
+            let want = if kept { 0x5a } else { 0 };
+            assert!(bytes.iter().all(|&b| b == want), "buffer {slot}");
+        }
+        assert_eq!(ring.hooks.released.load(Ordering::Relaxed), 3);
+        for (idx, _) in fetches {
+            *ring.entries[idx].state.lock() = EntryState::Dead;
+        }
+        ring.live.lock().in_kernel = 0;
+    }
+
+    /// A CQE the kernel kept in its overflow list for a full CQ, as a fetch's could be, keeps
+    /// every spent buffer until it is handled
+    #[test]
+    fn a_cqe_in_the_kernels_overflow_list_keeps_every_spent_buffer() {
+        let Some(mut io) = try_ring_io(8, 16) else {
+            return;
+        };
+        io.enable().unwrap();
+        io.hooks.captured = Some(Vec::new());
+        let ring = pool_ring(1, 4, 4);
+        ring.keep_resident(2);
+        let buf = ring.buf_size();
+        let e = &ring.entries[0];
+        fake_fetch_pooled(
+            e,
+            70,
+            fuse_opcode::FUSE_READ,
+            &[0; 40],
+            &[],
+            (2 * buf) as u32,
+        );
+        set_in_kernel(&ring, 0, 0);
+        let mut handler = move |commit: RingCommit, _: SplitRequest<'_>| {
+            let fill = commit.fill(buf, |out: &mut [u8]| {
+                out.fill(0x77);
+                Ok(out.len())
+            });
+            assert!(fill.unwrap().is_none(), "written in place");
+        };
+        ring.handle_fetch(e, &mut handler);
+        ring.flush_pending(&mut io).unwrap();
+        assert_eq!(io.spent, [2]);
+        io.hooks.captured = None;
+        // One more NOP than the CQ holds: the last CQE goes to the overflow list
+        for _ in 0..17 {
+            io.push_or_submit(&nop_with_result(WAKE - 1, 0)).unwrap();
+        }
+        io.submit().unwrap();
+        io.io.completion().for_each(drop);
+        assert!(
+            io.io.submission().cq_overflow(),
+            "a CQE in the overflow list"
+        );
+        ring.release_spent(&mut io);
+        let kept = bytes_at(addr(e.block.0) + 2 * buf, buf);
+        assert!(
+            kept.iter().all(|&b| b == 0x77),
+            "released under an overflow"
+        );
+        io.io.submit_and_wait(1).unwrap();
+        io.io.completion().for_each(drop);
+        assert!(!io.io.submission().cq_overflow());
+        ring.release_spent(&mut io);
+        let released = bytes_at(addr(e.block.0) + 2 * buf, buf);
+        assert!(
+            released.iter().all(|&b| b == 0),
+            "kept once the overflow was handled"
+        );
+        *e.state.lock() = EntryState::Dead;
+        ring.live.lock().in_kernel = 0;
     }
 
     #[test]

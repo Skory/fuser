@@ -563,6 +563,14 @@ impl RingSet {
         }
     }
 
+    /// Has every ring keep the pages of only the first `buffers` buffers of each pool between
+    /// requests (`Config::io_uring_bufpool_resident`). Call before `start`.
+    pub(crate) fn keep_resident(&self, buffers: u32) {
+        for ring in &self.rings {
+            ring.keep_resident(buffers);
+        }
+    }
+
     /// How many rings serve the session.
     pub(crate) fn len(&self) -> usize {
         self.rings.len()

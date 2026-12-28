@@ -39,6 +39,11 @@ Breaking changes:
   `InvalidInput`, instead of by `Session::run`
 
 New features:
+* Add `Config::io_uring_bufpool_resident` (`None` by default): with buffer pools, only the first
+  that many buffers of each queue's pool keep their pages between requests. A buffer past them
+  gives its pages back (`MADV_DONTNEED`) once its reply is committed and no request holds it,
+  so a pool as deep as the queue, which never makes a request wait for a buffer, keeps about the
+  memory of a pool of that many. Registered pools and zero-copy queues keep their pages
 * Add `Config::io_uring_zero_copy_adaptive` (off by default): on zero-copy queues, a
   zero-copied READ or WRITE whose file io_uring would hand to a worker thread (buffered writes
   on ext4 and tmpfs, reads on tmpfs, a buffered write to a file that has another
