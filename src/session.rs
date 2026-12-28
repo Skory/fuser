@@ -4753,9 +4753,11 @@ pub(crate) mod uring_test {
         }
     }
 
-    /// Pools as deep as the queue with two buffers resident: many `O_DIRECT` reads at once
-    /// from one CPU spread over that queue's pool, every byte of each comes back as the file
-    /// has it, and once they end the queue's buffers past the first two hold no pages
+    /// Pools as deep as the queue with two buffers resident: many `O_DIRECT` reads and lookups
+    /// at once from one CPU spread over that queue's pool, every byte of each read comes back
+    /// as the file has it and every name is found, and once they end the queue's buffers past
+    /// the first two hold no pages. Registered pools (`FUSER_TEST_REGISTER_BUFPOOL=1`) keep
+    /// theirs
     #[test]
     fn a_deep_pool_with_two_resident_buffers_keeps_replies_whole_and_gives_the_rest_back() {
         use std::os::unix::fs::FileExt;
@@ -4763,6 +4765,7 @@ pub(crate) mod uring_test {
 
         const DEPTH: u32 = 16;
         const READERS: usize = 16;
+        const LOOKERS: usize = 4;
         const ROUNDS: usize = 64;
         const LEN: usize = 1 << 20;
         let _serial = serial();
@@ -4824,7 +4827,19 @@ pub(crate) mod uring_test {
                 })
             })
             .collect();
+        let lookers: Vec<_> = (0..LOOKERS)
+            .map(|looker| {
+                let path = m.path(["hello.txt", "other.txt"][looker % 2]);
+                thread::spawn(move || {
+                    assert!(pin_to_cpu(cpu), "pinning to CPU {cpu}");
+                    (0..ROUNDS * 4)
+                        .filter(|_| std::fs::metadata(&path).is_err())
+                        .count()
+                })
+            })
+            .collect();
         let differ: usize = readers.into_iter().map(|r| r.join().unwrap()).sum();
+        let missed: usize = lookers.into_iter().map(|l| l.join().unwrap()).sum();
         drop(file);
         // The last commits are pushed once their replier wakes the ring thread
         thread::sleep(Duration::from_millis(300));
@@ -4835,16 +4850,23 @@ pub(crate) mod uring_test {
                 (p + pages, r + released)
             });
         eprintln!(
-            "{READERS} readers x {ROUNDS} reads of {LEN} bytes from CPU {cpu}, depth {DEPTH}: \
-             {differ} bytes differ, {released} buffers given back, {pages} pages left past the \
-             first two"
+            "{READERS} readers x {ROUNDS} reads of {LEN} bytes and {LOOKERS} x {} lookups from \
+             CPU {cpu}, depth {DEPTH}: {differ} bytes differ, {missed} names missed, {released} \
+             buffers given back, {pages} pages left past the first two",
+            ROUNDS * 4
         );
         assert_eq!(differ, 0, "bytes that differ from big.bin");
-        assert!(released > 0, "no buffer past the first two carried a reply");
-        assert_eq!(
-            pages, 0,
-            "pages left in queue {cpu}'s buffers past the first two"
-        );
+        assert_eq!(missed, 0, "lookups that did not find their name");
+        if super::register_bufpool_override() {
+            assert_eq!(released, 0, "registered pools keep their pages");
+            assert!(pages > 0, "the reads left no pages past the first two");
+        } else {
+            assert!(released > 0, "no buffer past the first two carried a reply");
+            assert_eq!(
+                pages, 0,
+                "pages left in queue {cpu}'s buffers past the first two"
+            );
+        }
         umount_and_join_within(bg, Duration::from_secs(10)).unwrap();
         drop(rings);
         m.finish();

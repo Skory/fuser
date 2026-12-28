@@ -338,6 +338,16 @@ impl RingIo {
         }
     }
 
+    /// Whether the kernel has taken every pushed SQE and this thread has handled every CQE,
+    /// those in the kernel's overflow list included.
+    fn handled_all(&mut self) -> bool {
+        let taken = {
+            let sq = self.io.submission();
+            sq.is_empty() && !sq.cq_overflow()
+        };
+        taken && self.io.completion().is_empty() && self.early.is_empty()
+    }
+
     /// Pushes one SQE, making room with a `submit` when the queue is full. `Err` means the
     /// SQE was not pushed.
     fn push_or_submit(&mut self, sqe: &squeue::Entry128) -> io::Result<()> {
@@ -3447,16 +3457,19 @@ impl Ring {
     }
 
     /// The buffers of each pool that keep their pages, when the rest give theirs back after
-    /// each reply: `None` without pools, when unset or no fewer than the pool, or when the
-    /// pages are pinned for the kernel, as for `idle_release`.
+    /// each reply: `None` without pools, when unset or no fewer than the pool, or for a
+    /// registered pool, whose pages are pinned for the kernel, and a zero-copy queue.
     fn resident(&self) -> Option<u32> {
-        let Payloads::Pool { nr_bufs, .. } = self.payloads() else {
+        let Payloads::Pool {
+            nr_bufs,
+            registered: false,
+            zero_copy: false,
+        } = self.payloads()
+        else {
             return None;
         };
-        let registered = self.pools_registered.load(Ordering::Relaxed)
-            || self.zero_copy_slots.load(Ordering::Relaxed);
         let resident = *self.resident.get()?;
-        (!registered && resident < nr_bufs).then_some(resident)
+        (resident < nr_bufs).then_some(resident)
     }
 
     /// Records that entry `e`'s fetched request holds `payload`, when its pool keeps only
@@ -3495,9 +3508,9 @@ impl Ring {
         // work of a dispatch, and the CQEs of those enters have all been handled: a buffer no
         // fetched request holds has no request still to be read. With the SQ empty, every
         // pushed commit was taken, so none has a reply still to be read either. A buffer the
-        // kernel picked for a request it has yet to copy gets fresh pages when it copies.
-        if !(io.io.submission().is_empty() && io.io.completion().is_empty() && io.early.is_empty())
-        {
+        // kernel picked for a request it has yet to copy gets fresh pages when it copies. A CQE
+        // the kernel could not post to a full CQ waits in its overflow list, unhandled.
+        if !io.handled_all() {
             return;
         }
         let mut spent = std::mem::take(&mut io.spent);
@@ -3545,8 +3558,9 @@ impl Ring {
         // holds an unread request until the next enter, and `idle` that userspace holds none.
         // `idle` counts an entry whose COMMIT was pushed as in the kernel, but an enter can
         // submit only part of the SQ (a request it cannot allocate) and return at once: an
-        // SQE still in the SQ is a reply in its buffer that the kernel has yet to read
-        if !(io.io.completion().is_empty() && io.io.submission().is_empty() && self.idle()) {
+        // SQE still in the SQ is a reply in its buffer that the kernel has yet to read, and a
+        // CQE the kernel kept in its overflow list for a full CQ a request still to be read
+        if !(io.handled_all() && self.idle()) {
             return false;
         }
         // SAFETY: as above, nothing reads or writes a payload buffer until this returns, and
@@ -6033,19 +6047,33 @@ pub(crate) mod test {
         (live.in_kernel, live.outstanding) = (0, 0);
     }
 
-    /// Without `keep_resident`, and for a registered pool, no buffer is ever spent
+    /// No buffer is spent without `keep_resident`, for a registered or zero-copy pool, or when
+    /// the pool is no larger than the resident buffers; a plain pool next to a buffer table
+    /// with zero-copy slots, as one that fell back from zero-copy has, spends them
     #[test]
     fn pools_keep_every_buffer_unless_told_and_unpinned() {
         let Some(mut io) = try_ring_io(8, 16) else {
             return;
         };
         io.hooks.captured = Some(Vec::new());
-        for (resident, registered) in [(None, false), (Some(1), true), (Some(4), false)] {
-            let ring = pool_ring(1, 4, 4);
+        for (resident, registered, zero_copy, spent) in [
+            (None, false, false, false),
+            (Some(1), true, false, false),
+            (Some(1), false, true, false),
+            (Some(4), false, false, false),
+            (Some(1), false, false, true),
+        ] {
+            let ring = Ring::new(7, true, not_fuse(), &[0], 4, 8192).unwrap();
+            ring.fix_payloads(Payloads::Pool {
+                nr_bufs: 4,
+                registered,
+                zero_copy,
+            });
+            ring.ring_thread.set(thread::current().id()).ok();
+            ring.zero_copy_slots.store(true, Ordering::Relaxed);
             if let Some(resident) = resident {
                 ring.keep_resident(resident);
             }
-            ring.pools_registered.store(registered, Ordering::Relaxed);
             let buf = ring.buf_size();
             for idx in 0..4 {
                 let e = &ring.entries[idx];
@@ -6064,12 +6092,129 @@ pub(crate) mod test {
                 ring.handle_fetch(e, &mut handler);
             }
             ring.flush_pending(&mut io).unwrap();
-            assert!(io.spent.is_empty(), "{resident:?} {registered}");
+            let what = format!("{resident:?} registered {registered} zero-copy {zero_copy}");
+            assert_eq!(!io.spent.is_empty(), spent, "{what}");
+            io.spent.clear();
             for idx in 0..4 {
                 *ring.entries[idx].state.lock() = EntryState::Dead;
             }
             ring.live.lock().in_kernel = 0;
         }
+    }
+
+    /// Spent buffers are counted queue by queue, each queue's pool at its own block, also for a
+    /// pool smaller than its queue, and are released in runs of adjacent buffers
+    #[test]
+    fn buffers_past_the_resident_of_each_queue_are_released_in_runs() {
+        let Some(mut io) = try_ring_io(8, 16) else {
+            return;
+        };
+        io.hooks.captured = Some(Vec::new());
+        let ring = pool_ring(2, 4, 3);
+        ring.keep_resident(1);
+        let buf = ring.buf_size();
+        // (entry, its pool buffer): queue 0's buffers 0 and 2, queue 1's 0, 1 and 2
+        let fetches = [(0, 0), (1, 2), (4, 0), (5, 1), (6, 2)];
+        for (idx, b) in fetches {
+            let e = &ring.entries[idx];
+            fake_fetch_pooled(
+                e,
+                60,
+                fuse_opcode::FUSE_READ,
+                &[0; 40],
+                &[],
+                (b * buf) as u32,
+            );
+            set_in_kernel(&ring, idx, 0);
+            let mut handler = move |commit: RingCommit, _: SplitRequest<'_>| {
+                let fill = commit.fill(buf, |out: &mut [u8]| {
+                    out.fill(0x5a);
+                    Ok(out.len())
+                });
+                assert!(fill.unwrap().is_none(), "written in place");
+            };
+            ring.handle_fetch(e, &mut handler);
+        }
+        ring.flush_pending(&mut io).unwrap();
+        assert_eq!(
+            io.spent,
+            [2, 5, 6],
+            "by the index RingMemory::payload takes"
+        );
+        ring.release_spent(&mut io);
+        let base = addr(ring.mem.payload(0));
+        for (slot, kept) in [(0, true), (2, false), (4, true), (5, false), (6, false)] {
+            let bytes = bytes_at(base + slot * buf, buf);
+            let want = if kept { 0x5a } else { 0 };
+            assert!(bytes.iter().all(|&b| b == want), "buffer {slot}");
+        }
+        assert_eq!(ring.hooks.released.load(Ordering::Relaxed), 3);
+        for (idx, _) in fetches {
+            *ring.entries[idx].state.lock() = EntryState::Dead;
+        }
+        ring.live.lock().in_kernel = 0;
+    }
+
+    /// A CQE the kernel kept in its overflow list for a full CQ, as a fetch's could be, keeps
+    /// every spent buffer until it is handled
+    #[test]
+    fn a_cqe_in_the_kernels_overflow_list_keeps_every_spent_buffer() {
+        let Some(mut io) = try_ring_io(8, 16) else {
+            return;
+        };
+        io.enable().unwrap();
+        io.hooks.captured = Some(Vec::new());
+        let ring = pool_ring(1, 4, 4);
+        ring.keep_resident(2);
+        let buf = ring.buf_size();
+        let e = &ring.entries[0];
+        fake_fetch_pooled(
+            e,
+            70,
+            fuse_opcode::FUSE_READ,
+            &[0; 40],
+            &[],
+            (2 * buf) as u32,
+        );
+        set_in_kernel(&ring, 0, 0);
+        let mut handler = move |commit: RingCommit, _: SplitRequest<'_>| {
+            let fill = commit.fill(buf, |out: &mut [u8]| {
+                out.fill(0x77);
+                Ok(out.len())
+            });
+            assert!(fill.unwrap().is_none(), "written in place");
+        };
+        ring.handle_fetch(e, &mut handler);
+        ring.flush_pending(&mut io).unwrap();
+        assert_eq!(io.spent, [2]);
+        io.hooks.captured = None;
+        // One more NOP than the CQ holds: the last CQE goes to the overflow list
+        for _ in 0..17 {
+            io.push_or_submit(&nop_with_result(WAKE - 1, 0)).unwrap();
+        }
+        io.submit().unwrap();
+        io.io.completion().for_each(drop);
+        assert!(
+            io.io.submission().cq_overflow(),
+            "a CQE in the overflow list"
+        );
+        ring.release_spent(&mut io);
+        let kept = bytes_at(addr(e.block.0) + 2 * buf, buf);
+        assert!(
+            kept.iter().all(|&b| b == 0x77),
+            "released under an overflow"
+        );
+        io.io.submit_and_wait(1).unwrap();
+        io.io.completion().for_each(drop);
+        assert!(!io.io.submission().cq_overflow());
+        ring.release_spent(&mut io);
+        let released = bytes_at(addr(e.block.0) + 2 * buf, buf);
+        assert!(
+            released.iter().all(|&b| b == 0),
+            "kept once the overflow was handled"
+        );
+        *e.state.lock() = EntryState::Dead;
+        ring.live.lock().in_kernel = 0;
     }
 
     #[test]

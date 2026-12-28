@@ -168,6 +168,9 @@ impl RingMemory {
             "buffers {bufs:?} of {}",
             self.entries
         );
+        if bufs.is_empty() {
+            return 0;
+        }
         let page = page_size::get();
         let len = bufs.len() * self.buf;
         let mut vec = vec![0u8; len.div_ceil(page)];
